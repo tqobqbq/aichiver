@@ -606,11 +606,10 @@ def test_post_nearest_has_request_url_id_indexable_shape(
     ]
 
 
-def test_package_render_reads_graph_and_route_once_before_releasing_transaction(db, monkeypatch):
+def test_package_render_reads_graph_and_route_once_before_releasing_transaction(db):
     from fastapi import Request
     from site_package_sdk import RenderResult
     from aichiver.api import package_render
-    from aichiver.config import Settings
 
     url = "https://example.com/render-boundary"
     capture = _get_capture(
@@ -618,21 +617,16 @@ def test_package_render_reads_graph_and_route_once_before_releasing_transaction(
     )
     capture_id = str(capture.id)
     db.rollback()
-    settings = Settings(
-        _env_file=None, app_origin="http://app.example",
-        replay_origin="http://replay.example", package_render_origin="http://render.example",
-    )
-    monkeypatch.setattr(package_render, "get_settings", lambda: settings)
     request = Request({
-        "type": "http", "scheme": "http", "server": ("render.example", 80),
-        "headers": [(b"host", b"render.example")], "path": "/", "query_string": b"",
+        "type": "http", "scheme": "http", "server": ("app.example", 80),
+        "headers": [(b"host", b"app.example")], "path": "/", "query_string": b"",
     })
 
     class Runtime:
         def call(self, package_id, entry, function, kwargs, **options):
             assert package_id == 0
             assert not db.in_transaction()
-            return RenderResult.html("rendered")
+            return RenderResult(b"rendered", "text/plain; charset=utf-8")
 
     with _captured_sql(db.get_bind()) as statements:
         response = package_render.render_package_capture(

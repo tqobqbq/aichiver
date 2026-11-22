@@ -63,13 +63,11 @@ _EXPORTS: Final[dict[str, tuple[str, str | None]]] = {
     'fetch_url_hook': ('site_package_sdk.defaults.fetch', 'fetch_url_hook'),
     'normalize_request_identity': ('aichiver.request_identity', 'normalize_request_identity'),
     'parse_html': ('aichiver.parsing.html', 'parse_html'),
-    'persisted_url_identity': ('aichiver.url_identity', 'persisted_url_identity'),
     'readable_text_preview': ('aichiver.extract.readable_text', 'readable_text_preview'),
     'reconstruct_persisted_url': ('aichiver.url_identity', 'reconstruct_persisted_url'),
     'response_postprocess_hook': ('site_package_sdk.pipelines.process_url', 'response_postprocess_hook'),
     'run_process_hooks': ('site_package_sdk.hooks', 'run_process_hooks'),
     'strict_json_loads': ('aichiver.strict_json', 'strict_json_loads'),
-    'template_tree': ('site_package_sdk.template_tree', None),
 }
 
 __all__ = tuple(_EXPORTS)

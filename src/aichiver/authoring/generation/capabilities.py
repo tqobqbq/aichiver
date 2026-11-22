@@ -23,12 +23,9 @@ SITE_AI_AUTHORING_EVIDENCE_TOOL_ENV = (
 )
 SITE_AI_GLOBAL_NOTES_PATH_ENV = "AICHIVER_GLOBAL_NOTES_PATH"
 _DIRECT_PROXY_POOL = '{"routes":[]}'
-# Model-facing references: the procedure and the Template Tree API. Interface
-# semantics come from ``--api``; the human runtime documents are not inputs.
-_CURRENT_AUTHORING_DOCUMENTS = (
-    "site-ai-authoring-quickstart.md",
-    "template-tree-codec-contract-reference.md",
-)
+# The model-facing procedure. Interface semantics come from ``--api``; the human
+# runtime documents are not inputs.
+_CURRENT_AUTHORING_DOCUMENTS = ("site-ai-authoring-quickstart.md",)
 _PACKAGE_ZERO_SOURCE_FILES = ("default_site.py", "lifecycle.py", "router.py")
 
 

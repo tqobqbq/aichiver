@@ -665,23 +665,6 @@ def test_default_discovery_consumes_one_operation_keyword_snapshot() -> None:
     assert links[1].presentation_dependency and links[1].anchor_text == ""
 
 
-def test_text_only_discovery_preserves_admission_inputs_without_context_walks(monkeypatch):
-    from aichiver.parsing import links
-
-    root = parse_html('<a href="/x">topic</a><img src="/img"><a download href="/x">file</a>')
-    def project(evidence):
-        extracted = links.extract_document_references("https://example.com", root, evidence=evidence)
-        return _discovered_references(extracted.ordered, source_percentile=0.2)
-
-    expected = project(True)
-    def unwanted(*args, **kwargs):
-        pytest.fail("admission only consumes reference text")
-
-    for name in ("_context_evidence", "_link_dom_context", "_surrounding_text"):
-        monkeypatch.setattr(links, name, unwanted)
-    assert project("text") == expected
-
-
 @pytest.mark.parametrize("unmatched_terms", [0, 256])
 def test_page_value_stages_the_observed_prediction_and_passes_its_percentile(unmatched_terms: int) -> None:
     document = (

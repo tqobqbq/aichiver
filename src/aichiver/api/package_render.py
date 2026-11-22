@@ -10,13 +10,12 @@ from sqlalchemy.orm import Session
 
 from site_package_sdk import CaptureRef, RenderResult
 from aichiver.api.deps import app_resources, db_session
-from aichiver.api.origin import request_uses_origin
 from aichiver.api.render_sandbox import sandbox_headers
 from aichiver.archive.replay.capture_lookup import ReplayGraphError, capture_selection
 from aichiver.archive.replay.rewriter import rewrite_replay_html
 from aichiver.parsing.text_encoding import decode_document
 from aichiver.db.models import ApexBlacklistEntry, ApexDomain, FullDomain, SiteAiPackage
-from aichiver.config import Settings, get_settings
+from aichiver.config import get_settings
 from aichiver.packages.contracts import (
     CallDeferred,
     HostProcessingError,
@@ -37,7 +36,19 @@ def package_render_runtime(request: Request) -> PackageRuntime:
     return app_resources(request).package_runtime
 
 
+def _render_identity(capture_kind: str, capture_id: str, url: str) -> tuple[str, CaptureRef]:
+    try:
+        return canonical_wire_url(url), CaptureRef.from_public_json({"kind": capture_kind, "id": capture_id})
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="invalid_render_identity") from exc
+
+
 @router.get("/package-render/{capture_kind}/{capture_id}")
+def package_render_wrapper(capture_kind: str, capture_id: str, url: str = Query(...)) -> HTMLResponse:
+    """Console page whose opaque iframe loads the package-rendered document."""
+    return _wrapper(*_render_identity(capture_kind, capture_id, url))
+
+
 @router.get("/package-render/{capture_kind}/{capture_id}/document")
 def render_package_capture(
     capture_kind: str,
@@ -47,22 +58,7 @@ def render_package_capture(
     db: Session = Depends(db_session),
     runtime: PackageRuntime = Depends(package_render_runtime),
 ) -> Response:
-    settings = get_settings()
-    local_payload = request.url.path.endswith("/document")
-    is_render_origin = local_payload or request_uses_origin(request, settings.package_render_origin)
-    is_app_origin = request_uses_origin(request, settings.app_origin)
-    if settings.enforce_write_origin and not is_render_origin and not is_app_origin:
-        raise HTTPException(status_code=404, detail="not_found")
-
-    try:
-        canonical = canonical_wire_url(url)
-        capture = CaptureRef.from_public_json({"kind": capture_kind, "id": capture_id})
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail="invalid_render_identity") from exc
-
-    if not is_render_origin:
-        return _wrapper(canonical, capture, str(request.base_url).rstrip("/"))
-
+    canonical, capture = _render_identity(capture_kind, capture_id, url)
     try:
         try:
             selection = capture_selection(
@@ -132,21 +128,22 @@ def render_package_capture(
         ) from exc
     if isinstance(result, CallDeferred):
         result = RenderResult(
-            body=settings.package_render_maintenance_body.encode("utf-8"),
+            body=get_settings().package_render_maintenance_body.encode("utf-8"),
             media_type="text/plain; charset=utf-8", status_code=503,
         )
     if not isinstance(result, RenderResult):
         raise HTTPException(status_code=502, detail="invalid_package_render_result")
 
-    headers = sandbox_headers(str(request.base_url).rstrip("/")) if local_payload else _payload_headers(settings)
+    origin = str(request.base_url).rstrip("/")
+    headers = sandbox_headers(origin)
     headers["Content-Type"] = result.media_type
     body = result.body
-    if local_payload and route.site_ai_package_id == 0 and result.media_type.split(";", 1)[0] == "text/html":
+    if route.site_ai_package_id == 0 and result.media_type.split(";", 1)[0] == "text/html":
         body = rewrite_replay_html(
             decode_document(body, result.media_type).text,
             base_url=selection.capture.final_url_override or selection.original_url,
             parent_timestamp=selection.capture_second,
-            replay_origin=str(request.base_url).rstrip("/") + "/replay",
+            replay_origin=origin + "/replay",
         ).encode("utf-8")
         headers["Content-Type"] = "text/html; charset=utf-8"
     return Response(
@@ -156,7 +153,7 @@ def render_package_capture(
     )
 
 
-def _wrapper(url: str, capture: CaptureRef, origin: str) -> HTMLResponse:
+def _wrapper(url: str, capture: CaptureRef) -> HTMLResponse:
     query = urlencode({"url": url})
     source = (
         f"/package-render/{capture.kind}/{quote(str(capture.id), safe='')}/document?{query}"
@@ -184,23 +181,6 @@ def _wrapper(url: str, capture: CaptureRef, origin: str) -> HTMLResponse:
             "X-Content-Type-Options": "nosniff",
         },
     )
-
-
-def _payload_headers(settings: Settings) -> dict[str, str]:
-    ancestors = settings.app_origin if settings.enforce_write_origin else "*"
-    return {
-        "Cache-Control": "no-store",
-        "Content-Security-Policy": (
-            "default-src 'self' data: blob:; base-uri 'none'; object-src 'none'; "
-            "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data: blob:; media-src 'self' data: blob:; "
-            "connect-src 'self'; form-action 'self'; "
-            f"frame-ancestors {ancestors}"
-        ),
-        "Referrer-Policy": "no-referrer",
-        "X-Content-Type-Options": "nosniff",
-        "Cross-Origin-Resource-Policy": "same-site" if settings.enforce_write_origin else "cross-origin",
-    }
 
 
 __all__ = ["package_render_runtime", "router"]

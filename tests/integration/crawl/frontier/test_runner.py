@@ -5,7 +5,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, literal, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from site_package_sdk import ProcessUrlResult
@@ -22,14 +22,16 @@ from tests.helpers.crawl import HeldLeadership
 
 
 class _Runtime:
-    def __init__(self, result=None, *, failure=None, during_call=None):
+    def __init__(self, result=None, *, failure=None, during_call=None, http_status=None):
         self.result = result or ProcessUrlResult.completed()
         self.failure = failure
         self.during_call = during_call
+        self.http_status = http_status
         self.requests = []
 
-    def call(self, package_id, entry, function_name, kwargs, *, url, timeout=None, deadline_monotonic=None, observations=None):
+    def call(self, package_id, entry, function_name, kwargs, *, url, observations, timeout=None, deadline_monotonic=None):
         assert entry == "router" and function_name == "process_url"
+        observations.http_status = self.http_status
         self.requests.append(kwargs["request"])
         if self.during_call is not None:
             self.during_call(kwargs["request"])
@@ -145,14 +147,20 @@ def test_only_pages_receive_sweep_epistemic_bonus(db: Session, kind, epistemic) 
     assert seen == [epistemic]
 
 
-@pytest.mark.parametrize("outcome", ["completed", "skipped"])
-def test_settled_outcome_writes_processing_facts(db: Session, outcome: str) -> None:
+@pytest.mark.parametrize(("outcome", "http_status", "expected_successes"), [
+    ("completed", 200, 1), ("completed", None, 0), ("completed", 404, 0), ("skipped", 200, 0),
+])
+def test_settled_outcome_writes_processing_facts(
+    db: Session, outcome: str, http_status: int | None, expected_successes: int,
+) -> None:
     url = _add_url(db, apex_hostname="settled.example", path="/one")
     state = _state(db, url.id)
     state.processing_consecutive_failures = 3
     db.commit()
     result = ProcessUrlResult.completed() if outcome == "completed" else ProcessUrlResult.skipped("not-html")
-    runner = _runner(db, runtime=_Runtime(result), flush_every=1, min_sweep_interval_seconds=3_600)
+    runner = _runner(
+        db, runtime=_Runtime(result, http_status=http_status), flush_every=1, min_sweep_interval_seconds=3_600,
+    )
 
     payload = runner.run_next(db)
 
@@ -163,7 +171,7 @@ def test_settled_outcome_writes_processing_facts(db: Session, outcome: str) -> N
     assert state.last_processing_error_kind is None
     assert state.processing_completed_count == (outcome == "completed")
     success_count = db.scalar(select(ApexDomain.success_count).where(ApexDomain.apex_hostname == "settled.example"))
-    assert success_count == (outcome == "completed")
+    assert success_count == expected_successes
     assert _durable_cursor(db) == url.id
 
 
@@ -379,13 +387,13 @@ def test_soft_skip_mutates_no_url_fact(db: Session) -> None:
     assert (status["considered_count"], status["selected_count"]) == (1, 0)
 
 
-def test_new_urls_bypass_the_fixed_tail_while_recrawls_wait_for_the_next_round(db: Session) -> None:
+def test_new_urls_bypass_the_fixed_tail_while_recrawls_wait_for_the_next_round(db: Session, monkeypatch) -> None:
+    # Both completions must precede the next round, even across a wall-clock tick.
+    for module in ("aichiver.crawl.processing", "aichiver.crawl.frontier.runner"):
+        monkeypatch.setattr(f"{module}.DATABASE_PROJECT_SECOND", literal(100))
     old = _add_url(db, apex_hostname="tail-old.example", path="/one")
     runner = _runner(db, flush_every=1, min_sweep_interval_seconds=3_600, new_lane_restart_seconds=0.0)
     assert runner.execute(db, runner.reserve_next(db))["status"] == "completed"
-    # This test isolates the fixed tail, not whether execution crosses a clock second.
-    _state(db, old.id).last_processing_attempted_at = decode_project_second(runner.status()["sweep_started_at"])
-    db.commit()
     later = _add_url(db, apex_hostname="tail-new.example", path="/two")
 
     selection = runner.reserve_next(db)

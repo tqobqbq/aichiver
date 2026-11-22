@@ -1,4 +1,4 @@
-.PHONY: test test-integration productize local-install local-migrate local-bootstrap local-setup local-readiness local-reset-schema local-print-config local-gate local-topic-summary local-run-topic local-serve archive-url replay-capture frontend-install frontend-build frontend-dev frontend-test
+.PHONY: test test-integration productize local-install local-bootstrap local-readiness local-reset-schema local-print-config local-gate local-topic-summary local-run-topic local-serve archive-url replay-capture frontend-install frontend-build frontend-dev frontend-test
 
 # Helper: source local .env.local before running a aichiver subcommand.
 # Usage:  make archive-url URL='http://example.com'
@@ -9,21 +9,19 @@ FRONTEND_INSTALL_STAMP = frontend/node_modules/.aichiver-install-stamp
 test:
 	python3 -m pytest
 
+test-integration: export AICHIVER_TEST_POSTGRES_URL ?= $(shell python3 -c \
+	'from dotenv import dotenv_values; print(dotenv_values(".env.local").get("AICHIVER_TEST_POSTGRES_URL") or "")')
 test-integration:
-	@$(LOCAL_ENV_SOURCE) if [ -z "$$AICHIVER_TEST_POSTGRES_URL" ]; then echo 'AICHIVER_TEST_POSTGRES_URL is required'; exit 2; fi; python3 -m pytest -m integration
+	@: "$${AICHIVER_TEST_POSTGRES_URL:?AICHIVER_TEST_POSTGRES_URL is required}"
+	python3 -m pytest -m integration
 
 productize: test local-readiness local-gate
 
 local-install:
 	python3 -m pip install -e ../migagent -e ".[dev]"
 
-local-migrate:
-	@$(LOCAL_ENV_SOURCE) alembic upgrade head
-
 local-bootstrap:
 	@$(LOCAL_ENV_SOURCE) python3 -m aichiver.main bootstrap
-
-local-setup: local-migrate local-bootstrap
 
 local-readiness:
 	@$(LOCAL_ENV_SOURCE) python3 -m aichiver.main readiness-snapshot

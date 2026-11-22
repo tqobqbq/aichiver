@@ -24,7 +24,6 @@ PRELOAD = (
     "aichiver.packages.cell",
     "site_package_sdk.site",
     "site_package_sdk.pipelines.process_url",
-    "site_package_sdk.template_tree",
 )
 _REAP_SECONDS = 0.05
 _MAX_REQUEST_BYTES = 1 << 20

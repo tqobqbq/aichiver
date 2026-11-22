@@ -62,8 +62,6 @@ class Settings(ClientSettings):
     port: int = 8000
     enforce_write_origin: bool = True
     console_only: bool = False
-    replay_origin: str = "http://replay.localhost:8000"
-    package_render_origin: str = "http://package-render.localhost:8000"
     package_render_maintenance_body: str = "This page is temporarily unavailable while its script is being updated."
 
     database_url: str = (
@@ -133,19 +131,13 @@ class Settings(ClientSettings):
     site_ai_turn_timeout_seconds: float = Field(default=5400.0, gt=0, allow_inf_nan=False)
 
     @model_validator(mode="after")
-    def _validate_browser_origins(self) -> "Settings":
+    def _normalize_app_origin(self) -> "Settings":
         from aichiver.url_identity import canonical_origin
 
-        origins = []
-        for field_name in ("app_origin", "replay_origin", "package_render_origin"):
-            try:
-                normalized = canonical_origin(getattr(self, field_name).strip())
-            except ValueError as exc:
-                raise ValueError(f"{field_name} must be an absolute HTTP(S) origin without a path") from exc
-            setattr(self, field_name, normalized)
-            origins.append(normalized)
-        if len(set(origins)) != len(origins):
-            raise ValueError("browser origins must be pairwise distinct")
+        try:
+            self.app_origin = canonical_origin(self.app_origin.strip())
+        except ValueError as exc:
+            raise ValueError("app_origin must be an absolute HTTP(S) origin without a path") from exc
         return self
 
     @field_validator("crawl_apex_rate_limit_windows")

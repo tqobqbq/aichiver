@@ -171,11 +171,10 @@ def test_artifact_packfile_limit_matches_locator_width() -> None:
         )
 
 
-def test_browser_origins_are_canonical_before_use_in_replay_headers() -> None:
-    settings = Settings(
-        _env_file=None, app_origin=" HTTPS://Example.COM:443/ ",
-        replay_origin="http://[2001:db8::1]:80/", package_render_origin="https://render.example:8443/",
-    )
-    assert settings.app_origin == "https://example.com"
-    assert settings.replay_origin == "http://[2001:db8::1]"
-    assert settings.package_render_origin == "https://render.example:8443"
+@pytest.mark.parametrize("configured, canonical", [
+    (" HTTPS://Example.COM:443/ ", "https://example.com"),
+    ("http://[2001:db8::1]:80/", "http://[2001:db8::1]"),
+    ("https://console.example:8443/", "https://console.example:8443"),
+])
+def test_app_origin_is_canonical_before_use(configured: str, canonical: str) -> None:
+    assert Settings(_env_file=None, app_origin=configured).app_origin == canonical

@@ -4,12 +4,10 @@ from collections.abc import Iterator
 
 from selectolax.parser import HTMLParser, Node
 
-from aichiver.extract.primitives.lexical import lexical_tokens
 from aichiver.parsing.html import parse_html
 
 
 READABILITY_SIGNAL_VERSION = "2026-11-03.1"
-TEXT_BLOCK_DENSITY_PROFILE = "boilerpipe-inspired-readable-text-block-density-v1"
 MAX_REGION_COUNT = 65_535
 _REGION_TAGS = (
     "article", "aside", "footer", "form", "header", "main",
@@ -262,65 +260,7 @@ def _signal(
         "template_noise_text_length": noise_length,
         "template_noise_ratio": round(noise_length / (text_length + noise_length), 3) if text_length + noise_length else 0.0,
         "region_counts": region_counts,
-        "text_block_density_profile": _text_block_density_profile(content_blocks, noise_blocks),
     }
-
-
-def _text_block_density_profile(content_blocks: list[str], template_noise_blocks: list[str]) -> dict[str, object]:
-    normalized_blocks = [_normalize_block_text(block) for block in content_blocks]
-    normalized_blocks = [block for block in normalized_blocks if block]
-    normalized_template_blocks = [_normalize_block_text(block) for block in template_noise_blocks]
-    normalized_template_blocks = [block for block in normalized_template_blocks if block]
-    block_profiles = [_block_profile(block) for block in normalized_blocks]
-    candidate_profiles = [
-        profile
-        for profile in block_profiles
-        if int(profile["word_count"]) >= 8 and int(profile["text_length"]) >= 40
-    ]
-    short_block_count = sum(
-        1
-        for profile in block_profiles
-        if int(profile["word_count"]) < 8 or int(profile["text_length"]) < 40
-    )
-    return {
-        "profile": TEXT_BLOCK_DENSITY_PROFILE,
-        "algorithm": "shallow-text-block-length-and-token-density",
-        "source": "readability_signal.content_blocks",
-        "content_block_count": len(normalized_blocks),
-        "template_noise_block_count": len(normalized_template_blocks),
-        "candidate_content_block_count": len(candidate_profiles),
-        "short_block_count": short_block_count,
-        "max_block_text_length": max((int(profile["text_length"]) for profile in block_profiles), default=0),
-        "average_block_text_length": _rounded_average([int(profile["text_length"]) for profile in block_profiles]),
-        "average_block_word_count": _rounded_average([int(profile["word_count"]) for profile in block_profiles]),
-        "limitations": [
-            "block_density_evidence_only",
-            "not_trained_boilerplate_classifier",
-            "raw_block_text_not_returned",
-        ],
-    }
-
-
-def _block_profile(text: str) -> dict[str, object]:
-    tokens = _readable_tokens(text)
-    return {
-        "text_length": len(text),
-        "word_count": len(tokens),
-    }
-
-
-def _normalize_block_text(text: str) -> str:
-    return " ".join(text.split())
-
-
-def _rounded_average(values: list[int]) -> float:
-    if not values:
-        return 0.0
-    return round(sum(values) / len(values), 3)
-
-
-def _readable_tokens(text: str) -> list[str]:
-    return lexical_tokens(text)
 
 
 def _has_surrogate_code_point(text: str) -> bool:

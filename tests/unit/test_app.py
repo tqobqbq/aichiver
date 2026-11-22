@@ -123,12 +123,12 @@ def test_console_only_allows_post_archive_replay_without_executing_crawls() -> N
 
     app = create_app(settings=Settings(_env_file=None, console_only=True))
 
-    @app.post("/render/replay-probe")
+    @app.post("/replay/render/replay-probe")
     def replay_probe():
         return {"saved_response": True}
 
     with TestClient(app) as client:
-        assert client.post("/render/replay-probe", content="saved request body").json() == {"saved_response": True}
+        assert client.post("/replay/render/replay-probe", content="saved request body").json() == {"saved_response": True}
         assert client.post("/api/archive/captures", json={}).status_code == 503
 
 

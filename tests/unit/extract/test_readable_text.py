@@ -260,43 +260,6 @@ def test_readability_signal_records_template_noise_ratio_for_mixed_html() -> Non
     assert signal["template_noise_ratio"] == 0.333
 
 
-def test_readability_signal_records_boilerpipe_inspired_text_block_density_without_raw_blocks() -> None:
-    html = (
-        "<html><body>"
-        "<nav>Home Products Login</nav>"
-        "<main><article>"
-        "<h1>Launch report</h1>"
-        "<p>The first useful paragraph has enough words to be treated as a candidate content block.</p>"
-        "<p>The second useful paragraph gives generated crawler evaluation another dense text block.</p>"
-        "<p>Short.</p>"
-        "</article></main>"
-        "<aside class='related-links'>Related Promo Share</aside>"
-        "</body></html>"
-    )
-
-    signal = readable_text.readability_signal(html)
-
-    assert signal["text_block_density_profile"] == {
-        "profile": "boilerpipe-inspired-readable-text-block-density-v1",
-        "algorithm": "shallow-text-block-length-and-token-density",
-        "source": "readability_signal.content_blocks",
-        "content_block_count": 4,
-        "template_noise_block_count": 2,
-        "candidate_content_block_count": 2,
-        "short_block_count": 2,
-        "max_block_text_length": 88,
-        "average_block_text_length": 48.5,
-        "average_block_word_count": 7.5,
-        "limitations": [
-            "block_density_evidence_only",
-            "not_trained_boilerplate_classifier",
-            "raw_block_text_not_returned",
-        ],
-    }
-    assert "digest" not in repr(signal["text_block_density_profile"])
-    assert "first useful paragraph" not in str(signal["text_block_density_profile"])
-
-
 @pytest.mark.parametrize("value", ["", "  plain\n body  ", "plain < text", "plain > text", "word " * 30])
 def test_plain_text_shortcut_keeps_text_and_counting_without_parsing(monkeypatch, value):
     def unwanted(_value):
@@ -331,7 +294,7 @@ def test_page_text_views_parses_once_and_preview_skips_density_work(monkeypatch)
     assert calls == [document]
     assert plain == label == "Useful body."
     assert signal["content_block_count"] == 1
-    monkeypatch.setattr(readable_text, "_text_block_density_profile", unwanted)
+    monkeypatch.setattr(readable_text, "_signal", unwanted)
     assert readable_text_preview(document) == plain
 
 
@@ -365,18 +328,14 @@ def test_html5_implicit_content_block_closures_restore_readability(markup):
     assert plain == first + " " + second
     assert first in label and second in label
     assert signal["paragraph_count"] == signal["content_block_count"] == 2
-    assert signal["text_block_density_profile"]["candidate_content_block_count"] == 2
     assert signal["is_probably_readable"] is True
 
 
 def test_nested_content_blocks_assign_text_only_to_the_deepest_block():
     inner = "An inner paragraph contains enough useful words to be a candidate content block."
     _, _, signal = page_text_views(f"<ul><li>outer<p>{inner}</p>tail</li></ul>")
-    profile = signal["text_block_density_profile"]
     assert signal["paragraph_count"] == signal["content_block_count"] == 2
-    assert profile["candidate_content_block_count"] == 1
-    assert profile["max_block_text_length"] == len(inner)
-    assert profile["average_block_text_length"] == round((len(inner) + len("outer tail")) / 2, 3)
+    assert signal["text_length"] == len(inner) + len("outer tail") + 1
 
 
 @pytest.mark.parametrize("tag", ["div", "aside"])
@@ -426,7 +385,6 @@ def test_nested_landmarks_count_noise_once_at_the_outermost_boundary():
         "<nav>Outer<aside>Inner</aside>End</nav><footer>Footer</footer><p>Body</p>"
     )
     assert signal["template_noise_text_length"] == len("Outer Inner End Footer")
-    assert signal["text_block_density_profile"]["template_noise_block_count"] == 2
     assert signal["text_length"] == len("Body")
     assert signal["region_counts"]["aside"] == 1
 

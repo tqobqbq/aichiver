@@ -17,9 +17,9 @@
 
 ## 1. 部署边界与 PostgreSQL 18
 
-项目基线要求 PostgreSQL 18 或更高版本；migration 和 readiness/schema inspection 在
-`server_version_num < 180000` 时 fail closed。只接受唯一 `0001_fresh_schema`，不 upgrade、stamp 或兼容读取
-`0099_final_schema`。Capture 使用普通未分区表；设计不依赖 PostgreSQL core global index。
+项目基线要求 PostgreSQL 18 或更高版本；`create_schema` 在
+`server_version_num < 180000` 时 fail closed。schema 只由当前 ORM metadata 创建（2026-11-22 起不再使用 Alembic），
+不 upgrade、stamp 或兼容读取旧结构。Capture 使用普通未分区表；设计不依赖 PostgreSQL core global index。
 
 本机集群版本、live reset、备份与隔离 restore drill 属于 2026-08-14～15 的历史证据；
 [执行摘要](persistence-density-execution-plan.md)保留结论，原始参数和备份清单从该文件的 Git history 查阅。
@@ -343,8 +343,7 @@ packfile 当成实现细节。
 
 ### 10.2 Artifact 0 与 packfile 0
 
-项目第一次启动任何正常写入前，幂等 bootstrap 在 serve leadership 与
-`migration_bootstrap_lock` 下运行，建立以下初始事实：
+项目第一次启动任何正常写入前，幂等 bootstrap 在 serve leadership 下运行，空库先建表，再建立以下初始事实：
 
 ```text
 artifact_files(id=0, written_bytes=1)

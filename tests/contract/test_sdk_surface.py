@@ -30,7 +30,7 @@ def test_sdk_import_defers_all_runtime_and_parsing_dependencies():
 def test_default_script_import_defers_optional_features_and_pipeline_construction():
     loaded = _loaded_modules("from site_package_sdk import DefaultSiteScript")
     assert not any(name.startswith((
-        "site_package_sdk.template_tree", "playwright", "aichiver.parsing",
+        "playwright", "aichiver.parsing",
         "aichiver.learning.model", "aichiver.learning.discovery",
         "aichiver.packages.frontend",
     )) for name in loaded)
@@ -45,16 +45,10 @@ def test_every_declared_sdk_export_is_available():
     assert {
         "DefaultSiteScript", "archive", "browser", "current", "db", "http",
         "learning", "packages", "periodic", "urls",
-        "ProcessUrlResult", "CaptureRef", "HookChain", "template_tree",
+        "ProcessUrlResult", "CaptureRef", "HookChain",
         "parse_html", "strict_json_loads", "readable_text_preview",
         "normalize_request_identity",
     } <= set(sdk.__all__)
-    # Host capabilities are module functions of the current call; there is no ctx.
-    assert not {
-        "Archive", "HttpClient", "BrowserClient", "Urls", "Learning",
-        "PeriodicControl", "PackageRegistry", "readable_text_and_signal", "LearningFamilyLineage",
-        "normalize_http_body_identity", "render_http_content_type", "url_blacklist",
-    } & set(sdk.__all__)
 
 
 def test_async_modules_expose_all_sync_public_functions():
@@ -71,13 +65,9 @@ def test_async_modules_expose_all_sync_public_functions():
         assert functions == set(vars(async_module)), name
 
 
-def test_sdk_exposes_reusable_parsing_identity_and_template_tree_tools():
+def test_sdk_exposes_reusable_parsing_and_identity_tools():
     html = "<article><h1>Example</h1><p>Hello</p></article>"
     assert sdk.parse_html(html).css_first("h1").text() == "Example"
     assert sdk.readable_text_preview(html) == "Example Hello"
     assert sdk.strict_json_loads('{"items":[1,2]}') == {"items": [1, 2]}
     assert sdk.canonical_wire_url("https://EXAMPLE.com/") == "https://example.com/"
-    tree = sdk.template_tree
-    template = tree.Template(parts=["<p>", tree.Hole(field="body"), "</p>"])
-    page = tree.render(template, {"body": "example"})
-    assert tree.extract(template, page) == {"body": "example"}

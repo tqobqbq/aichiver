@@ -99,9 +99,6 @@ class AuthoringJobRepository:
             workflow.llm_job_id = None
             self.db.flush()
 
-    def llm_job(self, identity: int) -> LlmJob:
-        return self._get(LlmJob, identity, "LLM job")
-
     def list_jobs(
         self, *, states: Iterable[str] | None = None, identities: set[int] | None = None
     ) -> tuple[JobSnapshot, ...]:
@@ -498,7 +495,7 @@ class AuthoringJobRepository:
         return job_snapshot(job)
 
     def request_validation_repair(
-        self, token: ClaimToken, *, feedback: dict | None = None, failure_key: str | None = None,
+        self, token: ClaimToken, *, feedback: dict | None = None, failure: list | None = None,
     ) -> JobSnapshot:
         job = self._claimed(token, states=(STATE_GENERATING, STATE_VALIDATING))
         self.consume_llm(token)
@@ -506,8 +503,8 @@ class AuthoringJobRepository:
         job.generation_scene = "validation_repair"
         job.allow_answer = False
         job.validation_feedback = feedback
-        if failure_key is not None:
-            job.validation_failures = [*(job.validation_failures or ()), failure_key]
+        if failure is not None:
+            job.validation_failures = [*(job.validation_failures or ()), failure]
         self.db.flush()
         LlmJobRepository(self.db).create(job, LlmJobPhase.AUTHORING)
         return job_snapshot(job)

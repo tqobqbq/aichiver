@@ -29,7 +29,7 @@ const TermCard = ({ candidate, busy, onDecision }: {
     <header>
       <div><span className="eyebrow">{isManual(candidate) ? 'Manual decision' : 'Term'}</span><h3>{candidate.term}</h3></div>
       <StatusBadge status={candidate.status} tone={candidate.evidence_status === 'contrasting' && !isManual(candidate) ? 'ok' : undefined}>
-        {candidate.status === 'pin' ? 'Pinned' : candidate.status === 'veto' ? 'Excluded' : candidate.evidence_status === 'contrasting' ? 'Candidate' : 'Pending'}
+        {candidate.status === 'pin' ? 'Pinned' : candidate.status === 'veto' ? 'Excluded' : candidate.evidence_status === 'contrasting' ? 'Enabled' : 'Pending'}
       </StatusBadge>
     </header>
     <dl className="status-detail-grid term-discovery">
@@ -98,6 +98,7 @@ export const TermCandidateReview = () => {
             <p className="muted">Re-labeling the same capture does not add observations or rewrite past totals.</p>
             <p className="muted">Automatic candidates need at least {data.evidence.min_positive_hits} later positive hits, {data.evidence.min_negative_exposure} later negative observations, and a positive rank margin. Discovery is excluded.</p>
             <p className="muted">Rank margin is a conservative comparison heuristic, not a confidence estimate.</p>
+            <p className="muted">Pinned terms and automatic candidates act as topic keywords: a link whose text or URL contains one is admitted, and matches count toward the page keyword score. Excluded terms never do.</p>
             {data.evidence.positive_observations + data.evidence.negative_observations === 0 ? (
               <p className="term-evidence-empty" role="status">No new labeled evidence yet. Existing manual decisions remain available.</p>
             ) : null}

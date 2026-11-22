@@ -40,12 +40,16 @@ def surrogate_id(
     id_type: type[Integer],
     *,
     cache: int | None = None,
+    start: int = 0,
 ) -> MappedColumn[int]:
-    """Map a surrogate primary key numbered upward from zero."""
+    """Map a surrogate primary key numbered upward from zero.
+
+    ``start=1`` reserves row 0 for the explicit bootstrap insert.
+    """
 
     return mapped_column(
         id_type,
-        Identity(start=0, minvalue=0, cache=cache),
+        Identity(start=start, minvalue=0, cache=cache),
         primary_key=True,
     )
 

@@ -6,7 +6,6 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from pydantic import ValidationError
 
 from site_package_sdk import CaptureRef, RenderResult
 from aichiver.api import app as app_module
@@ -52,8 +51,6 @@ class _Runtime(PackageRuntime):
 def _settings(**changes: object) -> Settings:
     values: dict[str, object] = {
         "app_origin": "http://app.example:8000",
-        "replay_origin": "http://replay.example:8000",
-        "package_render_origin": "http://package.example:8000",
     }
     values.update(changes)
     return Settings(_env_file=None, **values)
@@ -101,12 +98,12 @@ def _client(
 
 def test_modifying_route_returns_custom_maintenance_body(monkeypatch):
     runtime = _Runtime(CallDeferred("modifying"))
-    client, _ = _client(monkeypatch, runtime=runtime, base_url="http://package.example:8000")
+    client, _ = _client(monkeypatch, runtime=runtime, base_url="http://app.example:8000")
     monkeypatch.setattr(routes_package_render, "get_settings", lambda: _settings(
         package_render_maintenance_body="脚本维护中，请稍后访问。",
     ))
     monkeypatch.setattr(routes_package_render, "capture_selection", lambda *a, **kw: _selection(kind="get", capture_id=7))
-    response = client.get("/package-render/get/7", params={"url": URL})
+    response = client.get("/package-render/get/7/document", params={"url": URL})
     assert response.status_code == 503
     assert response.content == "脚本维护中，请稍后访问。".encode()
     assert response.headers["cache-control"] == "no-store"
@@ -115,18 +112,18 @@ def test_modifying_route_returns_custom_maintenance_body(monkeypatch):
 @pytest.mark.parametrize("commit", [None, "b" * 40])
 def test_package_zero_render_pins_deployment_or_published_revision(monkeypatch, commit):
     runtime = _Runtime(RenderResult.html("rendered"))
-    client, session = _client(monkeypatch, runtime=runtime, base_url="http://package.example:8000")
+    client, session = _client(monkeypatch, runtime=runtime, base_url="http://app.example:8000")
     session.execute.return_value.one_or_none.return_value = SimpleNamespace(
         site_ai_package_id=0, current_commit_oid=commit, blacklisted=False,
     )
     monkeypatch.setattr(routes_package_render, "capture_selection",
                         lambda *a, **kw: _selection(kind="get", capture_id=7))
-    response = client.get("/package-render/get/7", params={"url": URL})
+    response = client.get("/package-render/get/7/document", params={"url": URL})
     assert response.status_code == 200
     assert runtime.calls[0]["expected_revision"] == (commit or "deployment")
 
 
-def test_app_origin_returns_cross_origin_sandbox_wrapper_without_dispatch(
+def test_wrapper_frames_the_document_route_without_dispatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runtime = _Runtime(RenderResult.html("unused"))
@@ -162,7 +159,7 @@ def test_app_origin_returns_cross_origin_sandbox_wrapper_without_dispatch(
     assert runtime.calls == []
 
 
-def test_render_origin_validates_graph_then_returns_exact_runtime_result(
+def test_document_validates_graph_then_returns_exact_runtime_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     result = RenderResult(
@@ -174,12 +171,12 @@ def test_render_origin_validates_graph_then_returns_exact_runtime_result(
     client, session = _client(
         monkeypatch,
         runtime=runtime,
-        base_url="http://package.example:8000",
+        base_url="http://app.example:8000",
     )
     lookup = MagicMock(return_value=_selection(kind="get", capture_id=7))
     monkeypatch.setattr(routes_package_render, "capture_selection", lookup)
 
-    response = client.get("/package-render/get/7", params={"url": URL})
+    response = client.get("/package-render/get/7/document", params={"url": URL})
 
     assert response.status_code == 202
     assert response.content == result.body
@@ -187,10 +184,11 @@ def test_render_origin_validates_graph_then_returns_exact_runtime_result(
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["x-content-type-options"] == "nosniff"
     assert response.headers["referrer-policy"] == "no-referrer"
-    assert response.headers["cross-origin-resource-policy"] == "same-site"
+    assert response.headers["cross-origin-resource-policy"] == "cross-origin"
     csp = response.headers["content-security-policy"]
-    assert "connect-src 'self'" in csp
-    assert "frame-ancestors http://app.example:8000" in csp
+    assert csp.startswith("sandbox allow-scripts allow-forms;")
+    assert "connect-src http://app.example:8000/replay/render/;" in csp
+    assert "frame-ancestors" not in csp
     lookup.assert_called_once_with(session, capture_kind="get", capture_id=7)
     session.rollback.assert_called_once_with()
     assert runtime.calls == [
@@ -215,16 +213,16 @@ def test_render_origin_validates_graph_then_returns_exact_runtime_result(
 def test_render_preserves_runtime_content_type_without_boundary_or_charset_rewriting(monkeypatch, media_type):
     body = b"--SourceToken123\r\nContent-Type: text/plain\r\n\r\n\x82\xa0\r\n--SourceToken123--\r\n"
     result = RenderResult(body, media_type)
-    client, _session = _client(monkeypatch, runtime=_Runtime(result), base_url="http://package.example:8000")
+    client, _session = _client(monkeypatch, runtime=_Runtime(result), base_url="http://app.example:8000")
     monkeypatch.setattr(routes_package_render, "capture_selection", lambda *a, **kw: _selection(kind="get", capture_id=7))
 
-    response = client.get("/package-render/get/7", params={"url": URL})
+    response = client.get("/package-render/get/7/document", params={"url": URL})
 
     assert response.status_code == 200
     assert response.content == body
     assert response.headers["content-type"] == result.media_type
     assert response.headers["x-content-type-options"] == "nosniff"
-    assert "connect-src 'self'" in response.headers["content-security-policy"]
+    assert "connect-src http://app.example:8000/replay/render/;" in response.headers["content-security-policy"]
 
 
 def test_get_and_post_capture_kinds_keep_separate_id_namespaces(
@@ -234,7 +232,7 @@ def test_get_and_post_capture_kinds_keep_separate_id_namespaces(
     client, _session = _client(
         monkeypatch,
         runtime=runtime,
-        base_url="http://package.example:8000",
+        base_url="http://app.example:8000",
     )
     observed: list[tuple[str, int]] = []
 
@@ -244,8 +242,8 @@ def test_get_and_post_capture_kinds_keep_separate_id_namespaces(
 
     monkeypatch.setattr(routes_package_render, "capture_selection", lookup)
 
-    get_response = client.get("/package-render/get/11", params={"url": URL})
-    post_response = client.get("/package-render/post/11", params={"url": URL})
+    get_response = client.get("/package-render/get/11/document", params={"url": URL})
+    post_response = client.get("/package-render/post/11/document", params={"url": URL})
 
     assert get_response.status_code == post_response.status_code == 200
     assert observed == [("get", 11), ("post", 11)]
@@ -277,7 +275,7 @@ def test_render_rejects_url_binding_mismatch_before_runtime(
     client, session = _client(
         monkeypatch,
         runtime=runtime,
-        base_url="http://package.example:8000",
+        base_url="http://app.example:8000",
     )
     monkeypatch.setattr(
         routes_package_render,
@@ -285,7 +283,7 @@ def test_render_rejects_url_binding_mismatch_before_runtime(
         lambda *_args, **_kwargs: selection,
     )
 
-    response = client.get("/package-render/get/7", params={"url": URL})
+    response = client.get("/package-render/get/7/document", params={"url": URL})
 
     assert response.status_code == status_code
     assert response.json() == {"detail": detail}
@@ -314,7 +312,7 @@ def test_render_fails_closed_when_capture_graph_is_missing_or_invalid(
     client, session = _client(
         monkeypatch,
         runtime=runtime,
-        base_url="http://package.example:8000",
+        base_url="http://app.example:8000",
     )
 
     def lookup(*_args, **_kwargs):
@@ -328,7 +326,7 @@ def test_render_fails_closed_when_capture_graph_is_missing_or_invalid(
         lookup,
     )
 
-    response = client.get("/package-render/get/7", params={"url": URL})
+    response = client.get("/package-render/get/7/document", params={"url": URL})
 
     assert response.status_code == status_code
     assert response.json() == {"detail": detail}
@@ -373,7 +371,7 @@ def test_runtime_failures_have_stable_http_mapping(
     client, _session = _client(
         monkeypatch,
         runtime=runtime,
-        base_url="http://package.example:8000",
+        base_url="http://app.example:8000",
     )
     monkeypatch.setattr(
         routes_package_render,
@@ -381,7 +379,7 @@ def test_runtime_failures_have_stable_http_mapping(
         lambda *_args, **_kwargs: _selection(kind="get", capture_id=7),
     )
 
-    response = client.get("/package-render/get/7", params={"url": URL})
+    response = client.get("/package-render/get/7/document", params={"url": URL})
 
     assert response.status_code == status_code
     assert response.json() == {"detail": detail}
@@ -390,11 +388,11 @@ def test_runtime_failures_have_stable_http_mapping(
 
 def test_invalid_runtime_result_is_a_contract_failure(monkeypatch):
     runtime = _Runtime({"not": "a render result"})
-    client, _session = _client(monkeypatch, runtime=runtime, base_url="http://package.example:8000")
+    client, _session = _client(monkeypatch, runtime=runtime, base_url="http://app.example:8000")
     monkeypatch.setattr(routes_package_render, "capture_selection",
                         lambda *_args, **_kwargs: _selection(kind="get", capture_id=7))
 
-    response = client.get("/package-render/get/7", params={"url": URL})
+    response = client.get("/package-render/get/7/document", params={"url": URL})
 
     assert response.status_code == 502
     assert response.json() == {"detail": "invalid_package_render_result"}
@@ -404,7 +402,7 @@ def test_invalid_runtime_result_is_a_contract_failure(monkeypatch):
 @pytest.mark.parametrize("phase", ["selection", "route"])
 def test_unexpected_database_failures_are_not_reported_as_package_failures(monkeypatch, phase):
     runtime = _Runtime(RenderResult.html("unused"))
-    client, session = _client(monkeypatch, runtime=runtime, base_url="http://package.example:8000")
+    client, session = _client(monkeypatch, runtime=runtime, base_url="http://app.example:8000")
     lookup = MagicMock(return_value=_selection(kind="get", capture_id=7))
     monkeypatch.setattr(routes_package_render, "capture_selection", lookup)
     if phase == "selection":
@@ -413,29 +411,9 @@ def test_unexpected_database_failures_are_not_reported_as_package_failures(monke
         session.execute.side_effect = RuntimeError("database unavailable")
 
     with pytest.raises(RuntimeError, match="database unavailable"):
-        client.get("/package-render/get/7", params={"url": URL})
+        client.get("/package-render/get/7/document", params={"url": URL})
 
     session.rollback.assert_called_once_with()
-    assert runtime.calls == []
-
-
-def test_unknown_origin_is_rejected_before_render_identity_parsing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = _Runtime(RenderResult.html("unused"))
-    client, _session = _client(
-        monkeypatch,
-        runtime=runtime,
-        base_url="http://unknown.example:8000",
-    )
-
-    response = client.get(
-        "/package-render/GET/01",
-        params={"url": "not-a-url"},
-    )
-
-    assert response.status_code == 404
-    assert response.json() == {"detail": "not_found"}
     assert runtime.calls == []
 
 
@@ -460,41 +438,9 @@ def test_console_only_frp_host_can_open_wrapper_and_render_saved_capture(monkeyp
         assert response.status_code == 200
         assert "<p>saved capture</p>" in response.text
         assert service.calls[0]["function_name"] == "render"
-        assert "frame-ancestors http://arbitrary-frp.example:18001" in response.headers["content-security-policy"]
+        assert "connect-src http://arbitrary-frp.example:18001/replay/render/" in response.headers["content-security-policy"]
         assert client.post("/api/archive/captures", json={}).status_code == 503
         assert client.post("/api/topic-review/llm-labels/batch", json={}).status_code == 503
-
-
-def test_package_render_origin_exposes_only_its_route_namespace(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from aichiver.api.app import create_app
-
-    settings = _settings()
-    monkeypatch.setattr(app_module, "get_settings", lambda: settings)
-    monkeypatch.setattr(routes_package_render, "get_settings", lambda: settings)
-    service = _Runtime(RenderResult.html("unused"))
-    app = create_app()
-    app.state.resources = SimpleNamespace(package_runtime=service)
-    client = TestClient(app, base_url=settings.package_render_origin)
-
-    for path in ("/", "/health", "/api/readiness", "/assets/missing.js", "/frontend/x"):
-        response = client.get(path)
-        assert response.status_code == 404, path
-        assert response.json() == {"detail": "not found"}
-
-    replay_client = TestClient(app, base_url=settings.replay_origin)
-    response = replay_client.get(
-        "/package-render/get/7",
-        params={"url": URL},
-    )
-    assert response.status_code == 404
-    assert response.json() == {"detail": "not found"}
-
-
-def test_settings_require_three_distinct_browser_origins() -> None:
-    with pytest.raises(ValidationError, match="pairwise distinct"):
-        _settings(package_render_origin="http://app.example:8000/")
 
 
 def test_render_rejects_active_package_without_current_commit(
@@ -504,7 +450,7 @@ def test_render_rejects_active_package_without_current_commit(
     client, session = _client(
         monkeypatch,
         runtime=runtime,
-        base_url="http://package.example:8000",
+        base_url="http://app.example:8000",
     )
     session.execute.return_value.one_or_none.return_value = SimpleNamespace(
         site_ai_package_id=-5, current_commit_oid=None, blacklisted=False,
@@ -515,7 +461,7 @@ def test_render_rejects_active_package_without_current_commit(
         lambda *_args, **_kwargs: _selection(kind="get", capture_id=7),
     )
 
-    response = client.get("/package-render/get/7", params={"url": URL})
+    response = client.get("/package-render/get/7/document", params={"url": URL})
 
     assert response.status_code == 409
     assert response.json() == {"detail": "render_binding_changed"}
@@ -529,7 +475,7 @@ def test_blacklisted_apex_keeps_its_archive_but_renders_nothing(
     client, session = _client(
         monkeypatch,
         runtime=runtime,
-        base_url="http://package.example:8000",
+        base_url="http://app.example:8000",
     )
     session.execute.return_value.one_or_none.return_value = SimpleNamespace(
         site_ai_package_id=0, current_commit_oid=None, blacklisted=True,
@@ -540,7 +486,7 @@ def test_blacklisted_apex_keeps_its_archive_but_renders_nothing(
         lambda *_args, **_kwargs: _selection(kind="get", capture_id=7),
     )
 
-    response = client.get("/package-render/get/7", params={"url": URL})
+    response = client.get("/package-render/get/7/document", params={"url": URL})
 
     assert response.status_code == 404
     assert response.json() == {"detail": "capture_not_found"}

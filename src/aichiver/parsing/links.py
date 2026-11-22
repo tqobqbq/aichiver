@@ -11,14 +11,6 @@ from selectolax.parser import HTMLParser, Node
 from aichiver.url_kinds import kind_from_mime, url_mime_hint
 from aichiver.http_content_type import HTML_MEDIA_TYPES, JAVASCRIPT_MEDIA_TYPES, mime_essence
 from aichiver.db.enums import UrlKind
-from aichiver.parsing.primitives.link_context import (
-    LinkDomContext,
-    MAX_DOM_PATH_LENGTH,
-    bounded_dom_tag,
-    link_count_bucket,
-    link_position,
-    text_length_bucket,
-)
 
 
 @dataclass(slots=True)
@@ -27,11 +19,6 @@ class ExtractedLink:
     target_url: str
     raw_href: str
     anchor_text: str | None
-    surrounding_text: str | None
-    dom: LinkDomContext | None
-    left_context: str | None = None
-    right_context: str | None = None
-    container_text: str | None = None
     element_tag: str = "a"
 
 
@@ -59,8 +46,6 @@ class ExtractedAsset:
     element_tag: str
     attribute: str
     semantic_text: str | None
-    surrounding_text: str | None
-    dom: LinkDomContext | None
     presentation_dependency: bool = False
 
 
@@ -79,36 +64,9 @@ class ExtractedReferences:
         return tuple(item for item in self.ordered if isinstance(item, ExtractedAsset))
 
 
-@dataclass(slots=True)
-class _ContainerMetrics:
-    link_positions: dict[int, int]
-    link_count: int
-    text_length: int
-
-
-MAX_SURROUNDING_TEXT_LENGTH = 500
 MAX_ANCHOR_TEXT_LENGTH = 256
-MAX_CONTEXT_SIDE_LENGTH = 240
-MAX_CONTAINER_TEXT_LENGTH = 500
 MAX_ASSET_TEXT_LENGTH = 256
-CONTEXT_TAGS = {"article", "aside", "blockquote", "dd", "div", "dl", "dt", "footer", "li", "main", "nav", "p", "section", "td", "th"}
 NON_PAGE_TEXT_TAGS = frozenset({"head", "script", "style", "noscript", "template"})
-TAG_REGIONS = {
-    "main": "main",
-    "article": "article",
-    "nav": "nav",
-    "footer": "footer",
-    "aside": "aside",
-}
-ROLE_REGIONS = {
-    "complementary": "sidebar",
-    "contentinfo": "footer",
-    "main": "main",
-    "navigation": "nav",
-}
-
-_NAVIGATION_SELECTOR = "a[href],area[href],link[href]"
-_ASSET_SELECTOR = "[data],[href],[poster],[src],[srcset]"
 
 
 def _normalized_or_none(text: str | None) -> str | None:
@@ -129,23 +87,11 @@ def _bounded_text(text: str | None, limit: int) -> str | None:
     return normalized[:limit].rstrip() or None
 
 
-def _meaningful_ancestor(node: Node) -> Node | None:
-    current = node.parent
-    fallback = current
-    while current is not None:
-        if current.tag in CONTEXT_TAGS:
-            return current
-        if current.tag not in {"html", "-undef"}:
-            fallback = current
-        current = current.parent
-    return fallback
-
-
 def _structural_page_text(current: Node | None) -> str:
     return " ".join(_page_text_parts(current))
 
 
-def _page_text_parts(current: Node | None, *, reverse: bool = False) -> Iterator[str]:
+def _page_text_parts(current: Node | None) -> Iterator[str]:
     ancestor = current
     while ancestor is not None:
         if ancestor.tag in NON_PAGE_TEXT_TAGS:
@@ -161,240 +107,19 @@ def _page_text_parts(current: Node | None, *, reverse: bool = False) -> Iterator
                 yield text
             return
 
-        child = subtree.last_child if reverse else subtree.child
+        child = subtree.child
         while child is not None:
             yield from _collect(child)
-            child = child.prev if reverse else child.next
+            child = child.next
 
     yield from _collect(current)
-
-
-def _context_text(
-    node: Node, ancestor: Node, direction: str, limit: int, *, from_start: bool = False,
-) -> str:
-    """Collect only the context window consumed by the bounded evidence fields."""
-    levels: list[tuple[Node | None, bool]] = []
-    current = node
-    while current.parent is not None and current.mem_id != ancestor.mem_id:
-        levels.append((
-            current.prev if direction == "prev" else current.next,
-            ancestor.tag == "body" and current.parent.mem_id == ancestor.mem_id,
-        ))
-        current = current.parent
-
-    reverse = direction == "prev" and not from_start
-    parts: list[str] = []
-    remaining = limit
-    for first, boundary in reversed(levels) if from_start else levels:
-        siblings = _context_siblings(first, direction, boundary=boundary)
-        if from_start:
-            siblings = reversed(tuple(siblings))
-        for sibling in siblings:
-            for text in _page_text_parts(sibling, reverse=reverse):
-                remaining -= bool(parts)
-                if remaining <= 0:
-                    return " ".join(reversed(parts) if reverse else parts)
-                parts.append(text[-remaining:] if reverse else text[:remaining])
-                remaining -= len(text)
-                if remaining <= 0:
-                    return " ".join(reversed(parts) if reverse else parts)
-    return " ".join(reversed(parts) if reverse else parts)
-
-
-def _context_siblings(node: Node | None, direction: str, *, boundary: bool) -> Iterator[Node]:
-    while node is not None:
-        if boundary and _is_body_level_context_boundary(node):
-            return
-        yield node
-        node = node.prev if direction == "prev" else node.next
-
-
-def _context_parts(node: Node, ancestor: Node, *, leading_before: bool = False) -> tuple[str, str]:
-    return (
-        _context_text(node, ancestor, "prev", MAX_SURROUNDING_TEXT_LENGTH, from_start=leading_before),
-        _context_text(node, ancestor, "next", MAX_SURROUNDING_TEXT_LENGTH),
-    )
-
-
-def _bounded_surrounding_text(before_text: str, anchor_text: str | None, after_text: str) -> str | None:
-    anchor = _bounded_text(anchor_text, MAX_ANCHOR_TEXT_LENGTH) or ""
-    before = _normalize_whitespace(before_text)
-    after = _normalize_whitespace(after_text)
-    combined = _normalize_whitespace(" ".join(part for part in [before, anchor, after] if part))
-    if not combined:
-        return None
-    if len(combined) <= MAX_SURROUNDING_TEXT_LENGTH or not anchor:
-        return combined[:MAX_SURROUNDING_TEXT_LENGTH].rstrip()
-
-    remaining = MAX_SURROUNDING_TEXT_LENGTH - len(anchor)
-    if remaining <= 0:
-        return anchor[:MAX_SURROUNDING_TEXT_LENGTH]
-
-    before_chars = remaining // 2
-    after_chars = remaining - before_chars
-
-    before_slice = before[-before_chars:]
-    after_slice = after[:after_chars]
-
-    if len(before_slice) < before_chars:
-        extra = before_chars - len(before_slice)
-        after_slice = after[: min(len(after), after_chars + extra)]
-    elif len(after_slice) < after_chars:
-        extra = after_chars - len(after_slice)
-        before_slice = before[-min(len(before), before_chars + extra) :]
-
-    return _normalize_whitespace(" ".join(part for part in [before_slice, anchor, after_slice] if part))[:MAX_SURROUNDING_TEXT_LENGTH].rstrip()
-
-
-def _surrounding_text(node: Node, anchor_text: str | None) -> str | None:
-    ancestor = _meaningful_ancestor(node)
-    if ancestor is None:
-        return None
-    before_text, after_text = _context_parts(node, ancestor, leading_before=not anchor_text)
-    return _bounded_surrounding_text(before_text, anchor_text, after_text)
-
-
-def _context_evidence(
-    node: Node,
-    anchor_text: str | None,
-) -> tuple[str | None, str | None, str | None, str | None]:
-    ancestor = _meaningful_ancestor(node)
-    if ancestor is None:
-        return None, None, None, None
-    before_text, after_text = _context_parts(node, ancestor, leading_before=not anchor_text)
-    left_text = before_text if anchor_text else _context_text(node, ancestor, "prev", MAX_CONTEXT_SIDE_LENGTH)
-    left = _bounded_text(left_text[-MAX_CONTEXT_SIDE_LENGTH:], MAX_CONTEXT_SIDE_LENGTH)
-    right = _bounded_text(after_text, MAX_CONTEXT_SIDE_LENGTH)
-    surrounding = _bounded_surrounding_text(before_text, anchor_text, after_text)
-
-    container = _layout_container(node)
-    if container.mem_id == ancestor.mem_id:
-        container_text = surrounding
-    else:
-        container_before, container_after = _context_parts(node, container, leading_before=not anchor_text)
-        container_text = _bounded_surrounding_text(container_before, anchor_text, container_after)
-    return left, right, surrounding, _bounded_text(
-        container_text,
-        MAX_CONTAINER_TEXT_LENGTH,
-    )
-
-
-def _attribute_tokens(node: Node) -> set[str]:
-    tokens: set[str] = set()
-    for key in ("id", "class"):
-        value = node.attributes.get(key)
-        if not value:
-            continue
-        tokens.update(token for token in re.split(r"[\s_-]+", value.lower()) if token)
-    return tokens
-
-
-def _region_from_attributes(node: Node) -> str | None:
-    role = (node.attributes.get("role") or "").lower()
-    if role in ROLE_REGIONS:
-        return ROLE_REGIONS[role]
-
-    tokens = _attribute_tokens(node)
-    if "comment" in tokens or "comments" in tokens:
-        return "comment"
-    if "related" in tokens:
-        return "related"
-    if "sidebar" in tokens:
-        return "sidebar"
-    if "nav" in tokens:
-        return "nav"
-    if "footer" in tokens:
-        return "footer"
-    if "main" in tokens:
-        return "main"
-    return None
-
-
-def _is_body_level_context_boundary(node: Node) -> bool:
-    if node.tag == "-text":
-        return False
-    return node.tag in CONTEXT_TAGS or node.tag in TAG_REGIONS or node.tag == "header" or _region_from_attributes(node) is not None
-
-
-def _dom_region(node: Node) -> str:
-    current = node.parent
-    while current.parent is not None:
-        region = _region_from_attributes(current)
-        if region is not None:
-            return region
-        if current.tag in TAG_REGIONS:
-            return TAG_REGIONS[current.tag]
-        current = current.parent
-    return "body"
-
-
-def _layout_container(node: Node) -> Node:
-    current = node.parent
-    fallback = current or node
-    while current is not None:
-        if current.tag in CONTEXT_TAGS:
-            return current
-        if current.tag == "body":
-            return fallback
-        if current.tag not in {"html", "-undef"}:
-            fallback = current
-        current = current.parent
-    return fallback
-
-
-def _tag_path(node: Node) -> tuple[str, ...]:
-    tags: list[str] = []
-    current: Node | None = node
-    while current is not None and current.tag not in {"html", "-undef"} and len(tags) < MAX_DOM_PATH_LENGTH:
-        tags.append(bounded_dom_tag(current.tag))
-        current = current.parent
-    return tuple(reversed(tags))
-
-
-def _container_metrics(
-    container: Node,
-    cache: dict[tuple[int, str], _ContainerMetrics],
-    *,
-    selector: str,
-) -> _ContainerMetrics:
-    key = (container.mem_id, selector)
-    cached = cache.get(key)
-    if cached is not None:
-        return cached
-    links = container.css(selector)
-    metrics = _ContainerMetrics(
-        link_positions={link.mem_id: index for index, link in enumerate(links)},
-        link_count=len(links),
-        text_length=len(_structural_page_text(container)),
-    )
-    cache[key] = metrics
-    return metrics
-
-
-def _link_dom_context(
-    node: Node,
-    metrics_cache: dict[tuple[int, str], _ContainerMetrics],
-    *,
-    selector: str = "a[href]",
-) -> LinkDomContext:
-    container = _layout_container(node)
-    metrics = _container_metrics(container, metrics_cache, selector=selector)
-    index = metrics.link_positions.get(node.mem_id, -1)
-    return LinkDomContext(
-        region=_dom_region(node),
-        tag_path=_tag_path(node),
-        container_tag=bounded_dom_tag(container.tag),
-        link_position=link_position(index, metrics.link_count),
-        link_count_bucket=link_count_bucket(metrics.link_count),
-        container_text_length_bucket=text_length_bucket(metrics.text_length),
-    )
 
 
 def extract_document_references(
     base_url: str,
     document: HTMLParser,
     *,
-    evidence: bool | Literal["text"] = True,
+    evidence: bool = True,
 ) -> ExtractedReferences:
     """Split bounded static HTTP(S) references into HTML and asset lanes.
 
@@ -402,11 +127,10 @@ def extract_document_references(
     anchors and navigation relations are HTML unless they explicitly download
     or name a well-known asset suffix. Embedded/replay references are assets.
     Every emitted attribute candidate belongs to exactly one lane.
-    Use evidence="text" for admission text alone or False for URL-only discovery.
-    Presentation dependencies never carry text or DOM evidence.
+    evidence=False skips anchor and semantic text for URL-only discovery.
+    Presentation dependencies never carry text.
     """
     references: list[ExtractedLink | ExtractedAsset] = []
-    metrics_cache: dict[tuple[int, str], _ContainerMetrics] = {}
 
     for node in document.root.traverse():
         tag = str(node.tag or "").lower()
@@ -424,8 +148,6 @@ def extract_document_references(
                         node,
                         raw,
                         target,
-                        metrics_cache,
-                        selector=_NAVIGATION_SELECTOR,
                         evidence=evidence,
                     )
                 )
@@ -438,7 +160,6 @@ def extract_document_references(
                         target,
                         "src" if tag == "iframe" else "href",
                         asset_kind,
-                        metrics_cache,
                         evidence=evidence,
                     )
                 )
@@ -462,8 +183,6 @@ def extract_document_references(
                         node,
                         raw,
                         target,
-                        metrics_cache,
-                        selector=_NAVIGATION_SELECTOR,
                         evidence=evidence,
                     )
                 )
@@ -476,7 +195,6 @@ def extract_document_references(
                         target,
                         "href",
                         _asset_kind(node, target),
-                        metrics_cache,
                         evidence=evidence,
                     )
                 )
@@ -494,7 +212,6 @@ def extract_document_references(
                     target,
                     attribute,
                     _asset_kind(node, target, attribute=attribute),
-                    metrics_cache,
                     evidence=evidence,
                 )
             )
@@ -507,27 +224,14 @@ def _extracted_html_link(
     node: Node,
     raw_href: str,
     target: str,
-    metrics_cache: dict[tuple[int, str], _ContainerMetrics],
     *,
-    selector: str,
-    evidence: bool | Literal["text"],
+    evidence: bool,
 ) -> ExtractedLink:
-    anchor_text = left = right = surrounding = container_text = dom = None
-    if evidence:
-        anchor_text = _bounded_text(_structural_page_text(node), MAX_ANCHOR_TEXT_LENGTH)
-    if evidence is True:
-        left, right, surrounding, container_text = _context_evidence(node, anchor_text)
-        dom = _link_dom_context(node, metrics_cache, selector=selector)
     return ExtractedLink(
         source_url=base_url,
         target_url=target,
         raw_href=raw_href,
-        anchor_text=anchor_text,
-        surrounding_text=surrounding,
-        dom=dom,
-        left_context=left,
-        right_context=right,
-        container_text=container_text,
+        anchor_text=_bounded_text(_structural_page_text(node), MAX_ANCHOR_TEXT_LENGTH) if evidence else None,
         element_tag=str(node.tag or "a").lower(),
     )
 
@@ -539,14 +243,10 @@ def _extracted_asset(
     target: str,
     attribute: str,
     kind: AssetKind,
-    metrics_cache: dict[tuple[int, str], _ContainerMetrics],
     *,
-    evidence: bool | Literal["text"],
+    evidence: bool,
 ) -> ExtractedAsset:
     dependency = kind not in {"attachment", "embed"} and str(node.tag).lower() not in {"a", "area"}
-    if dependency:
-        evidence = False
-    semantic_text = _asset_semantic_text(node) if evidence else None
     return ExtractedAsset(
         source_url=base_url,
         target_url=target,
@@ -554,12 +254,7 @@ def _extracted_asset(
         kind=kind,
         element_tag=str(node.tag or "").lower(),
         attribute=attribute,
-        semantic_text=semantic_text,
-        surrounding_text=_surrounding_text(node, semantic_text) if evidence is True else None,
-        dom=(
-            _link_dom_context(node, metrics_cache, selector=_ASSET_SELECTOR)
-            if evidence is True else None
-        ),
+        semantic_text=_asset_semantic_text(node) if evidence and not dependency else None,
         presentation_dependency=dependency,
     )
 
@@ -760,9 +455,6 @@ __all__ = [
     "ExtractedReferences",
     "MAX_ANCHOR_TEXT_LENGTH",
     "MAX_ASSET_TEXT_LENGTH",
-    "MAX_CONTAINER_TEXT_LENGTH",
-    "MAX_CONTEXT_SIDE_LENGTH",
-    "MAX_SURROUNDING_TEXT_LENGTH",
     "extract_document_references",
     "srcset_url_spans",
 ]

@@ -138,10 +138,7 @@ def test_project_capabilities_have_one_startup_and_preflight_definition(
         path.name
         for path in capabilities.source_read_paths
         if path.parent == project / "docs"
-    } == {
-        "site-ai-authoring-quickstart.md",
-        "template-tree-codec-contract-reference.md",
-    }
+    } == {"site-ai-authoring-quickstart.md"}
     assert capabilities.proxy_tool_path == proxy_tool
     assert capabilities.candidate_tool_path == candidate_tool
     assert capabilities.evidence_tool_path == evidence_tool

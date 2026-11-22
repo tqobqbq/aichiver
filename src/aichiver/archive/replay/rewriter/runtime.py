@@ -97,9 +97,6 @@ def _runtime_core(*, base_url: str, parent_timestamp: int, replay_origin: str) -
       return nativeOpen.call(this, method, toReplayUrl(url), ...rest);
     };
   }
-  const wrapWorker = (NativeWorker) => function(url, options) { return new NativeWorker(toReplayUrl(url), options); };
-  if (self.Worker) { const NativeWorker = self.Worker; self.Worker = wrapWorker(NativeWorker); self.Worker.prototype = NativeWorker.prototype; }
-  if (self.SharedWorker) { const NativeSharedWorker = self.SharedWorker; self.SharedWorker = wrapWorker(NativeSharedWorker); self.SharedWorker.prototype = NativeSharedWorker.prototype; }
   for (const name of ['WebSocket', 'EventSource', 'WebTransport', 'RTCPeerConnection', 'webkitRTCPeerConnection']) {
     if (self[name]) self[name] = blocked(name);
   }
@@ -241,13 +238,8 @@ def replay_runtime_script(*, base_url: str, parent_timestamp: int, replay_origin
     window.Audio.prototype = NativeAudio.prototype;
   }
 
-  if (navigator.serviceWorker) navigator.serviceWorker.register = blocked('ServiceWorker');
+  // Chromium throws on reading this property inside a sandboxed document.
+  try { if (navigator.serviceWorker) navigator.serviceWorker.register = blocked('ServiceWorker'); } catch (_) {}
 })();
 </script>"""
 
-def replay_worker_runtime_script(*, base_url: str, parent_timestamp: int, replay_origin: str) -> str:
-    core = _runtime_core(base_url=base_url, parent_timestamp=parent_timestamp, replay_origin=replay_origin)
-    return "(() => {" + core + """
-  const nativeImportScripts = self.importScripts;
-  if (nativeImportScripts) self.importScripts = (...urls) => nativeImportScripts(...urls.map(toReplayUrl));
-})();\n"""

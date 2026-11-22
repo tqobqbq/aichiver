@@ -34,13 +34,11 @@ const Dashboard = ({ data, busy, onRecompute }: { data: OperatorPayload; busy: b
     },
     onError: (error) => pushError('Could not stop script run', error),
   });
-  const { db_schema: schema, execution_readiness: executionReadiness, authoring_preflight: preflight, counts } = data;
+  const { execution_readiness: executionReadiness, authoring_preflight: preflight, counts } = data;
   const runtime = data.runtime.package_runtime;
   const { frontier, site_ai_packages: packages } = counts;
-  const schemaRows = [
-    { primary: 'DB schema', secondary: [schema.current_revision, schema.expected_revision].filter(Boolean).join(' / ') },
-    ...(schema.status !== 'ready' ? [{ primary: 'Schema diagnostics', secondary: schema.reasons.join(' · ') }] : []),
-    { primary: 'Execution readiness', secondary: executionReadiness.reasons[0] },
+  const readinessRows = [
+    { primary: 'Execution readiness', secondary: executionReadiness.reasons.join(' · ') },
     { primary: 'Authoring preflight', secondary: preflight.reasons.join(' · ') || preflight.status },
   ];
   const frontierRows = [
@@ -60,8 +58,8 @@ const Dashboard = ({ data, busy, onRecompute }: { data: OperatorPayload; busy: b
 
   return (
     <section className="workspace operator-dashboard" aria-label="Operator dashboard">
-      <PageSection title="Schema & Gate" actions={<StatusBadge status={schema.status} />}>
-        <KeyValueList rows={schemaRows} emptyLabel="Schema data unavailable" />
+      <PageSection title="Readiness" actions={<StatusBadge status={executionReadiness.status} />}>
+        <KeyValueList rows={readinessRows} emptyLabel="Readiness data unavailable" />
       </PageSection>
       <PageSection title="Runtime" actions={<StatusBadge tone={runtime.closed ? 'warn' : 'info'}>{runtime.closed ? 'Closed' : 'Open'}</StatusBadge>}>
         <KeyValueList rows={runtimeRows} emptyLabel="Runtime data unavailable" />

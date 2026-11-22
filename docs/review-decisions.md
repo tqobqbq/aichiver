@@ -5,7 +5,7 @@
 
 ## Fresh 与最小事实面
 
-- 项目未投入运行，只维护 PostgreSQL 18 与唯一 `0001_fresh_schema`，不增加迁移兼容、双写或回填层。
+- 项目未投入运行，只维护 PostgreSQL 18 与当前 ORM metadata 建出的 fresh schema，不增加迁移链、双写或回填层。
 - 平台数据库由当前代码创建，修改 schema 后重建，创建后不随意修改平台定义；删除生产深度 schema 审计。
   主项目表名由代码注入 authoring prompt，禁止生成脚本及工具改变其结构，package 可管理自建业务表。
 - ProjectSecond、typed GET/POST Capture、完整 XXH3-128 URL identity、packed Artifact locator 是持久化基线。
@@ -68,7 +68,8 @@
 - 归档列表先合并候选、排序、截页，再验证展示条目；落选及 lookahead 的损坏不阻断当前页。
 - CaptureRef(kind, id) 是跨层 Capture identity；render 先验证 URL/Capture graph。Crawl plan 由 package 拥有，apex 为可选 context。
 - Frontend registration 只来自 exact revision 的 `frontend.json`；读取必需的 name/static_root，activation 不运行 build。
-  Package frontend 与控制台同源，依赖可信部署及 Origin/CSRF；render 与 archive replay 各用独立 origin。
+  Package frontend 与控制台同源，依赖可信部署及 Origin/CSRF；render 与 archive replay 的 payload 在同地址沙箱 iframe 内运行
+  （2026-11-22 起不再配置独立 origin）。
 - 2026-10-04 确认保留独立 `apex_blacklist`，不合并到 `apex_domains.status`；撤回此前合并决定，保留现有 `banned` 状态。
 - LLM 页面 provider、审核页手动批次与人工标注接口收窄已实施；实际模型质量与 Learning Gate 另行验收。
 - ORM 单一 schema 来源、frontend 取消旧版本保留且直接使用 source revision 均已实施；
@@ -85,6 +86,6 @@
   不建立 notes hash、manifest 或历史版本。
 - 实验控制 LLM 依据证据维护共享 notes baseline；原始 round notes 不自动继承，复杂控制器只在 `local_experiments/site_ai/`。
   Clean room 防止前轮答案污染，初始 URL 不定义整个站点范围或逐项验收。
-- Template Tree 通过 SDK 作为可选 authoring 能力保留，不能按旧“无 production consumer”结论删除。
+- Template Tree 曾作为可选 authoring 能力保留；2026-11-22 依据 179 个归档生成包与 1504 次 agent 运行均未使用的证据，经确认后删除。
 
 新决定先更新最高权威需求，再同步相关合同与债务。失效决定从现行正文移除，历史过程从 Git history 查阅。

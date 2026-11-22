@@ -12,7 +12,7 @@ from aichiver.packages.routing import APEX_PROCESSABLE, RouteReader
 def test_creation_waits_only_for_its_apex_while_repair_waits_for_shared_package(postgres_session_factory):
     sessions = postgres_session_factory
     with sessions() as db:
-        db.add(SiteAiPackage())
+        db.add(SiteAiPackage(id=0))
         db.add_all([ApexDomain(id=1, apex_hostname="example.com", site_ai_package_id=0),
                     ApexDomain(id=2, apex_hostname="example.org", site_ai_package_id=0)])
         db.commit()

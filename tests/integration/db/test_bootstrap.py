@@ -111,6 +111,23 @@ def test_bootstrap_restores_missing_rows_without_replacing_existing_ones(
     assert AuthoringPolicyRepository().read(db) == customized
 
 
+def test_cli_bootstrap_creates_the_schema_on_an_empty_database_and_is_repeatable(
+    postgres_engine: Engine, storage: LocalArtifactStorage, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy.orm import sessionmaker
+
+    from aichiver.cli.offline_commands import _bootstrap
+
+    monkeypatch.setattr("aichiver.db.session.SessionLocal", sessionmaker(postgres_engine))
+    monkeypatch.setattr("aichiver.archive.artifacts.factory.build_artifact_storage", lambda: storage)
+    with postgres_engine.connect() as connection:
+        for _ in range(2):  # the second run finds the schema and only re-seeds
+            assert _bootstrap(connection)["default_package_id"] == 0
+    with Session(postgres_engine) as session:
+        assert bootstrap_complete(session, storage=storage) is True
+        assert _count(session, SiteAiPackage) == 1
+
+
 def test_bootstrap_does_not_consume_or_rewind_generated_ids(db: Session, tmp_path) -> None:
     storage = LocalArtifactStorage(tmp_path / "artifacts", packfile_max_bytes=1)
     bootstrap_database(db, storage=storage)
@@ -151,7 +168,7 @@ def test_bootstrap_can_retry_after_its_first_transaction_rolls_back(
 
 
 @pytest.mark.parametrize("model", [ArtifactFile, SiteAiPackage])
-def test_bootstrap_does_not_reset_a_populated_table_missing_zero(
+def test_bootstrap_restores_row_zero_without_touching_generated_ids(
     db: Session, storage: LocalArtifactStorage, model: type,
 ) -> None:
     bootstrap_database(db, storage=storage)
@@ -162,9 +179,9 @@ def test_bootstrap_does_not_reset_a_populated_table_missing_zero(
     db.commit()
     assert first.id == 1
 
-    with pytest.raises(RuntimeError, match="row 0 is missing from a populated table"):
-        bootstrap_database(db, storage=storage)
-    db.rollback()
+    bootstrap_database(db, storage=storage)
+    db.expire_all()
+    assert db.get(model, 0) is not None
 
     second = model(**values)
     db.add(second)

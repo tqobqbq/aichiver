@@ -19,8 +19,8 @@ README 只提供入口和导航，产品需求与运行合同由下面的文档�
 package 是可信应用代码。普通 live 调用按 SDK 阶段提交，异常只回滚未完成阶段，调用方随后独立结算；系统接受至少一次执行。
 validation 保留业务根事务回滚；中性主域身份登记与 HTTP 配额独立提交。发布后的 current source 由数据库 commit OID 决定；Package 0 首次修复发布前使用应用部署源码。
 
-项目只支持 PostgreSQL 18 和唯一 fresh migration，不保留历史数据库、API、import 或 package 入口兼容层。
-SDK 只有 `site_package_sdk` 一个公共命名空间，保留默认 hooks、Learning 和 Template Tree。
+项目只支持 PostgreSQL 18，schema 由当前 ORM metadata 直接创建，不保留历史数据库、API、import 或 package 入口兼容层。
+SDK 只有 `site_package_sdk` 一个公共命名空间，保留默认 hooks 和 Learning。
 
 页面模型、首抓分层、自动标注和复抓参数由 [policy](config/topic-learning-policy.json) 定义，实际加载状态以服务 API 为准。
 模型效果和运行容量仍需实际测量，见[现状与债务](docs/current-state-and-architecture-debt.md)。
@@ -44,7 +44,7 @@ SDK 只有 `site_package_sdk` 一个公共命名空间，保留默认 hooks、Le
 - [第四轮精简决定与执行状态](docs/2026-10-10-fourth-simplification-audit-and-decisions.md)、[第二轮决定](docs/2026-09-24-second-simplification-audit-and-decisions.md)
 - [主线三实验计划](docs/site-ai-authoring-cli-progressive-disclosure-plan.md)、[现行 Learning 与主题调度](docs/g2-topic-frontier-loop.md)
 - [域名身份与表密度调整](docs/2026-11-05-schema-density-and-domain-identity.md)：整数主域引用、数字账号、当前标签与展示统计
-- [Template Tree](docs/template-tree-codec-contract-reference.md)、[API 清单](docs/api-route-inventory.md)、[研究与历史](docs/research-index.md)
+- [API 清单](docs/api-route-inventory.md)、[研究与历史](docs/research-index.md)
 
 ## 本机启动
 
@@ -52,7 +52,6 @@ SDK 只有 `site_package_sdk` 一个公共命名空间，保留默认 hooks、Le
 
 ```bash
 make local-install
-make local-migrate
 make local-bootstrap
 make frontend-build
 make local-serve
@@ -66,5 +65,5 @@ make archive-url URL="https://example.com/"
 make local-run-topic ARGS="--max-iterations 15 --max-seconds 240"
 ```
 
-bootstrap/reset 与 migration 在服务停止时执行。后端使用 `make test`，真实 PostgreSQL 集成使用
+bootstrap/reset 在服务停止时执行；bootstrap 在空库上先建表再写入初始行。后端使用 `make test`，真实 PostgreSQL 集成使用
 `make test-integration`，前端使用 `make frontend-test`；运行结果必须针对同一工作树解释。

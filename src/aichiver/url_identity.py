@@ -41,20 +41,6 @@ def canonical_wire_url(value: str) -> str:
     return urlunsplit((parts.scheme.lower(), netloc, path, query, ""))
 
 
-def persisted_url_identity(value: str) -> tuple[str, str, str]:
-    """Return ``(scheme, hostname, persisted request target)`` for ``value``.
-
-    The request-target identity includes the query string.  A non-default
-    origin port is encoded in a prefix outside the path-abempty namespace, so
-    it cannot collide with a path on the scheme's default port.
-    """
-
-    canonical = canonical_wire_url(value)
-    parts = urlsplit(canonical)
-    hostname = parts.hostname
-    return parts.scheme.lower(), hostname, _identity_path(parts)
-
-
 def path_digest(path: str) -> UUID:
     """Return the full XXH3-128 digest in PostgreSQL's native UUID container.
 

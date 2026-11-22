@@ -11,8 +11,7 @@ import { ToastProvider } from '@/shared/lib/toast';
 const COUNTED_AT = 1_700_000_000;
 
 const operatorPayload = (): OperatorPayload => ({
-  db_schema: { status: 'ready', current_revision: 'abc123', expected_revision: 'abc123', reasons: [] },
-  execution_readiness: { reasons: ['execution is ready'] },
+  execution_readiness: { status: 'ready', reasons: ['execution is ready'] },
   authoring_preflight: { status: 'ready', reasons: [] },
   runtime: { package_runtime: {
     closed: false, cell_target: 4, active_count: 1, blocked_package_ids: [9],
@@ -109,13 +108,13 @@ describe('operator overview counts', () => {
 });
 
 describe('shared Runtime', () => {
-  it('shows schema diagnostics and existing runtime facts', async () => {
+  it('shows readiness diagnostics and existing runtime facts', async () => {
     const payload = operatorPayload();
-    payload.db_schema = { ...payload.db_schema, status: 'not_ready', current_revision: null, reasons: ['Alembic revision is missing'] };
+    payload.execution_readiness = { status: 'not_ready', reasons: ['db_schema_ready is false'] };
     payload.authoring_preflight = { status: 'not_ready', reasons: ['CLI provider unavailable'] };
     vi.spyOn(overviewApi, 'operator').mockResolvedValue(payload);
     renderOverview();
-    expect(await screen.findByText('Alembic revision is missing')).toBeVisible();
+    expect(await screen.findByText('db_schema_ready is false')).toBeVisible();
     expect(screen.getByText('CLI provider unavailable')).toBeVisible();
     expect(rowValue('Cell target')).toBe('4');
     expect(rowValue('Active runs')).toBe('1');

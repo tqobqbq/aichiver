@@ -78,6 +78,10 @@ def wilson(hits: int, total: int) -> tuple[float, float]:
     return max(0.0, center - radius), min(1.0, center + radius)
 
 
+def _contrast_order(row: Mapping[str, object]) -> tuple:
+    return -row["contrast_margin"], -row["positive_hits"], -len(row["term"]), row["term"]
+
+
 class TermCandidateEvidence:
     def __init__(self, fixed: Iterable[str] = (), parameters: EvidenceParameters | None = None):
         self.fixed = tuple(sorted(set(fixed)))
@@ -146,6 +150,11 @@ class TermCandidateEvidence:
             "rate_difference": difference, "contrast_margin": margin,
         }
 
+    def contrasting_terms(self) -> tuple[str, ...]:
+        """Terms whose later labels separate positives from negatives, strongest first."""
+        rows = [row for term in self.terms if (row := self.evidence(term))["evidence_status"] == "contrasting"]
+        return tuple(row["term"] for row in sorted(rows, key=_contrast_order))
+
     def candidates(self, decisions: Mapping[str, str] | None = None, limit: int = 50) -> dict[str, object]:
         decisions = decisions or {}
         manual, contrasting, pending = [], [], []
@@ -160,9 +169,7 @@ class TermCandidateEvidence:
             else:
                 pending.append(row)
         manual.sort(key=lambda row: row["term"])
-        contrasting.sort(key=lambda row: (
-            -row["contrast_margin"], -row["positive_hits"], -len(row["term"]), row["term"],
-        ))
+        contrasting.sort(key=_contrast_order)
         pending.sort(key=lambda row: (
             -self.terms[row["term"]].priority,
             -(row["contrast_margin"] if row["contrast_margin"] is not None else -1.),

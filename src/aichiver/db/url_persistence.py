@@ -74,6 +74,7 @@ def get_or_create_urls(
     creations: Sequence[UrlCreation],
     *,
     lock_state: bool = False,
+    assume_missing: bool = False,
 ) -> list[PersistedUrl]:
     """Resolve every canonical GET URL, returning rows aligned to ``creations``.
 
@@ -84,6 +85,8 @@ def get_or_create_urls(
     never discards the rows this batch already wrote.  Inserting, verifying
     and seeding state form one SAVEPOINT, so any failure discards this batch's
     new GET URLs with it and leaves the root usable without a stateless row.
+    A caller that has just read these identities as absent sets ``assume_missing``
+    to skip the lookup; a concurrent winner is still absorbed by the insert.
     """
 
     unique: dict[str, UrlCreation] = {}
@@ -99,7 +102,7 @@ def get_or_create_urls(
         (int(domain.id), identity.is_https, identity.digest)
         for identity, domain in zip(identities, domains, strict=True)
     ]
-    rows = _select_get_urls(db, keys)
+    rows = {} if assume_missing else _select_get_urls(db, keys)
     missing = [key for key in dict.fromkeys(keys) if key not in rows]
     resolved = (
         _insert_and_settle(db, ordered, keys, rows, missing, lock_state=lock_state)

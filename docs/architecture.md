@@ -197,15 +197,13 @@ modify 进入修复、重新验证和重审；轮数达到配置上限后转人�
 正式共享 GLOBAL_NOTES 的 AUTO 在 turn 后直接替换，MANUAL 只做独立的 approve/reject。实验 round 的冻结输入及跨轮
 notes 控制位于 `local_experiments/`；实验服务复用正式 lifespan，在 coordinator 启动前冻结配置。
 
-## Frontier、Learning 与 Template Tree
+## Frontier 与 Learning
 
 协调器维护首抓和复抓两个内存队列，并跨队列排除已在途的 URL。首抓按分层 rank 与 URL ID 从持久事实重建；复抓保存固定 tail、策略、阈值和安全完成水位。两者都有工作时由 `recrawl_share` 分配复抓比例。默认发现一次提交规范化的整页链接，按来源页分位、关键词和抽样决定网页准入。
 
 应用进程拥有唯一页面模型及 checkpoint，Cell 的 SDK 通过 Pipe 查询预测与 lineage，每次调用复用首次取得的快照。有效分类在当前标签提交后训练，自动采样以有界 FIFO 派发，人工标注优先。详细调度、分层和故障恢复见 [G2](g2-topic-frontier-loop.md)；模型和标注参数见[运行合同](site-ai-package-runtime-contract.md#urldiscoverylearning-与-frontier)。
 
-SDK 保留 HTML、JSON、text 处理、默认 hooks 与显式 archive/render，也保留
-[Template Tree](template-tree-codec-contract-reference.md) 的归纳、抽取、render 和 drift 检查。
-Template Tree 是正文表示工具，与 package source revision 无关。
+SDK 保留 HTML、JSON、text 处理、默认 hooks 与显式 archive/render。
 
 ## 可信代码边界
 

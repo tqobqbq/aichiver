@@ -1,12 +1,10 @@
 from __future__ import annotations
-from tests.helpers.routing import route
 from tests.helpers.crawl import HeldLeadership
 
 import pytest
 from sqlalchemy import event, select
 
-from aichiver.application.domains.service import _domain_item
-from aichiver.authoring.policy import AuthoringPolicyRepository
+from aichiver.application.domains.service import list_domains
 from aichiver.crawl.frontier.runner import FrontierRunner
 from aichiver.db.models import (
     ApexDomain, FullDomain, GetUrl, GetUrlState, AuthoringWorkflow, SiteAiAuthoringPolicy, SiteAiPackage,
@@ -45,6 +43,11 @@ def _seed(sessions, *, package_id=0, successes=0, failures=0):
             path = f"/item/{identity}"
             db.add(GetUrl(id=identity, full_domain_id=1, is_https=True, path=path, path_digest=path_digest(path)))
             db.add(GetUrlState(url_id=identity))
+
+
+def _domain_score(db):
+    [domain], _ = list_domains(db, query_text="example.com", before=None, limit=1)
+    return domain["score"]
 
 
 @pytest.mark.parametrize("successes,automatic_count", [(1, 0), (2, 1)])
@@ -92,9 +95,7 @@ def test_zero_failures_never_select_and_later_success_uses_only_success_threshol
             assert db.scalar(select(AuthoringWorkflow.id)) is None
         apex = db.get(ApexDomain, 1, populate_existing=True)
         assert (apex.success_count, apex.failure_count, apex.automatic_authoring_count) == (0, 3, 0)
-        assert _domain_item(
-            apex, AuthoringPolicyRepository().read(db), route(apex), has_writer=False, blacklisted=False,
-        )["score"] == 0
+        assert _domain_score(db) == 0
 
         runtime.failure = None
         first_success = runner.run_next(db)
@@ -103,9 +104,7 @@ def test_zero_failures_never_select_and_later_success_uses_only_success_threshol
         assert db.scalar(select(AuthoringWorkflow.id)) is None
         apex = db.get(ApexDomain, 1, populate_existing=True)
         assert (apex.success_count, apex.failure_count) == (1, 3)
-        assert _domain_item(
-            apex, AuthoringPolicyRepository().read(db), route(apex), has_writer=False, blacklisted=False,
-        )["score"] == 5
+        assert _domain_score(db) == 5
 
         threshold_success = runner.run_next(db)
         assert threshold_success["status"] == "completed"
@@ -113,9 +112,7 @@ def test_zero_failures_never_select_and_later_success_uses_only_success_threshol
         assert job.operation == "select" and job.target_package_id is None
         apex = db.get(ApexDomain, 1, populate_existing=True)
         assert (apex.success_count, apex.failure_count, apex.automatic_authoring_count) == (2, 3, 1)
-        assert _domain_item(
-            apex, AuthoringPolicyRepository().read(db), route(apex), has_writer=False, blacklisted=False,
-        )["score"] == 10
+        assert _domain_score(db) == 10
 
 
 @pytest.mark.parametrize("error_kind", ["ReadTimeout", "AssertionError"])
@@ -134,11 +131,12 @@ def test_zero_failed_call_does_not_select_even_when_successes_already_meet_thres
         assert (apex.success_count, apex.failure_count, apex.automatic_authoring_count) == (2, 1, 0)
 
 
-def test_nonzero_failure_keeps_weighted_automatic_selection(postgres_session_factory):
+@pytest.mark.parametrize("error_kind", ["ReadTimeout", "AssertionError"])
+def test_nonzero_failure_keeps_weighted_automatic_selection(postgres_session_factory, error_kind):
     sessions = postgres_session_factory
     _seed(sessions, package_id=1, failures=1)
     runtime = _Runtime()
-    runtime.failure = PackageCallFailed("AssertionError", "failed", "source frame")
+    runtime.failure = PackageCallFailed(error_kind, "failed", "source frame")
     runner = FrontierRunner(leadership=HeldLeadership(), package_runtime=runtime, session_factory=sessions)
     with sessions() as db:
         result = runner.run_next(db)
@@ -147,6 +145,4 @@ def test_nonzero_failure_keeps_weighted_automatic_selection(postgres_session_fac
         assert job.operation == "select"
         apex = db.get(ApexDomain, 1, populate_existing=True)
         assert (apex.success_count, apex.failure_count, apex.automatic_authoring_count) == (0, 2, 1)
-        assert _domain_item(
-            apex, AuthoringPolicyRepository().read(db), route(apex), has_writer=False, blacklisted=False,
-        )["score"] == 10
+        assert _domain_score(db) == 10

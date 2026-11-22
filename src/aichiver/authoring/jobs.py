@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import logging
-import hashlib
-import json
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
@@ -42,7 +40,6 @@ from aichiver.authoring.state import (
     STATE_CANCELLED,
     STATE_CANCELLING,
     STATE_FAILED,
-    STATE_GENERATING,
     STATE_PUBLISHING,
     STATE_QUEUED,
     STATE_WAITING_DEPENDENCY,
@@ -450,14 +447,13 @@ class WorkflowService:
             self.workspaces.discard_other_claims(job.job_id, keep_claim_epoch=token.epoch)
             feedback = None if job.validation_feedback is None else ValidationFeedback.from_prompt(job.validation_feedback)
 
-            def repair(key: object, failure: ValidationFeedback) -> RepeatedValidationFailure | None:
-                fingerprint = hashlib.sha256(json.dumps(
-                    [key, failure.error_type, failure.message, failure.traceback], ensure_ascii=False,
-                ).encode()).hexdigest()
-                if fingerprint in (job.validation_failures or ()):
+            def repair(key: str | list[str], failure: ValidationFeedback) -> RepeatedValidationFailure | None:
+                # The same submission failing the same way again is not repaired a second time.
+                record = [key, failure.error_type, failure.message, failure.traceback]
+                if record in (job.validation_failures or ()):
                     return RepeatedValidationFailure(failure)
                 self._write(lambda store: store.request_validation_repair(
-                    token, feedback=failure.to_prompt(), failure_key=fingerprint))
+                    token, feedback=failure.to_prompt(), failure=record))
                 return None
 
             with self.generator.generation_conversation(job, cancel_event=cancellation):
@@ -486,7 +482,7 @@ class WorkflowService:
                         check_site_notes(workspace, package_id)
                         bindings = self._read(lambda store: store.apex_binding_plan(job, submission.bind_apexes))
                     except (PackageContractError, ApexBindingError) as exc:
-                        return repair(tuple(submission.bind_apexes), ValidationFeedback("SubmissionError", str(exc)))
+                        return repair(list(submission.bind_apexes), ValidationFeedback("SubmissionError", str(exc)))
                     committed = self.repository.commit_candidate(
                         job_id=job.job_id, claim_epoch=token.epoch, base_commit=base_commit)
                     self.generator.record_submission(committed, submission)

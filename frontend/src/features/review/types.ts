@@ -29,7 +29,6 @@ interface PageFeatureEvidence {
     is_probably_readable: boolean;
     paragraph_count: number;
     content_block_count: number;
-    candidate_content_block_count: number;
     template_noise_ratio: number;
     region_counts: Record<string, number>;
     language: string | null;

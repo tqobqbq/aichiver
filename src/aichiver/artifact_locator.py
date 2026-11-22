@@ -36,16 +36,6 @@ def unpack_artifact_id(artifact_id: int) -> tuple[int, int]:
     return artifact_id >> ARTIFACT_OFFSET_BITS, artifact_id & _ARTIFACT_OFFSET_MASK
 
 
-def artifact_file_id(artifact_id: int) -> int:
-    """Decode the 23-bit artifact-file component."""
-    return unpack_artifact_id(artifact_id)[0]
-
-
-def artifact_offset(artifact_id: int) -> int:
-    """Decode the 40-bit byte-offset component."""
-    return unpack_artifact_id(artifact_id)[1]
-
-
 def artifact_id_wire(artifact_id: int) -> str:
     """Return the lossless canonical JSON representation of an Artifact id."""
     return str(artifact_id)
@@ -57,9 +47,7 @@ __all__ = [
     "ARTIFACT_OFFSET_LIMIT",
     "EMPTY_ARTIFACT_FILE_ID",
     "EMPTY_ARTIFACT_ID",
-    "artifact_file_id",
     "artifact_id_wire",
-    "artifact_offset",
     "pack_artifact_id",
     "unpack_artifact_id",
 ]

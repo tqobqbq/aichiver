@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import pytest
-from starlette.requests import Request
 
-from aichiver.api.origin import request_uses_origin, same_origin
+from aichiver.api.origin import same_origin
 from aichiver.url_identity import canonical_origin
 
 
@@ -53,19 +52,3 @@ def test_same_origin_compares_default_ports_and_rejects_header_suffixes() -> Non
     assert same_origin("https://bücher.example", "https://xn--bcher-kva.example")
 
 
-def test_request_uses_origin_ignores_request_path_but_not_port() -> None:
-    request = Request(
-        {
-            "type": "http",
-            "scheme": "https",
-            "server": ("example.com", 443),
-            "path": "/resource",
-            "root_path": "",
-            "query_string": b"x=1",
-            "headers": [(b"host", b"example.com")],
-        }
-    )
-
-    assert request_uses_origin(request, "https://example.com")
-    assert not request_uses_origin(request, "https://example.com:8443")
-    assert not request_uses_origin(request, "not-an-origin")

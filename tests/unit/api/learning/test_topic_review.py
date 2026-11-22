@@ -53,11 +53,6 @@ def test_topic_review_queue_endpoint_returns_only_identity(client, monkeypatch) 
     assert queue.call_args.kwargs == {"limit": 25, "after": None}
 
 
-def test_removed_label_studio_routes_are_not_exposed(client) -> None:
-    assert client.get("/api/topic-review/label-studio/tasks").status_code == 404
-    assert client.post("/api/topic-review/label-studio/annotations/import", json={}).status_code in {404, 405}
-
-
 def test_topic_review_label_endpoint_returns_the_current_record(client, monkeypatch) -> None:
     record = MagicMock(return_value=_label_record())
     monkeypatch.setattr(app.state.resources.topic_review, "record_human_label", record)
@@ -268,10 +263,6 @@ def test_term_endpoints_require_the_resident_matcher(client) -> None:
     app.state.resources.keyword_matcher = None
     assert client.get("/api/topic-review/term-candidates").status_code == 503
     assert client.post("/api/topic-review/term-candidates/decision", json={"term": "foo", "decision": "pin"}).status_code == 503
-
-
-def test_topic_review_does_not_expose_batch_term_mining(client) -> None:
-    assert client.post("/api/topic-review/term-candidates/mine", json={"limit": 10}).status_code in {404, 405}
 
 
 @pytest.mark.parametrize("limit", ["0", "-1", "1001", "abc"])

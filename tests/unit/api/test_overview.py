@@ -11,14 +11,7 @@ from aichiver.api.overview import operator_dashboard
 from aichiver.api.readiness import get_readiness
 from aichiver.application.platform.display_counts import DisplayCounts
 
-_READY_SCHEMA = {
-    "status": "ready",
-    "current_revision": "0001_fresh_schema",
-    "expected_revision": "0001_fresh_schema",
-    "reasons": [],
-}
 _LIGHT_READINESS = {
-    "db_schema": _READY_SCHEMA,
     "execution_readiness": {
         "status": "ready",
         "reasons": ["execution is ready"],
@@ -81,7 +74,6 @@ def test_operator_dashboard_joins_live_readiness_with_shared_display_counts() ->
         readiness = get_readiness(request=request, db=db)  # type: ignore[arg-type]
 
     assert {key: value for key, value in result.items() if key != "counts"} == readiness
-    assert result["db_schema"] is _READY_SCHEMA
     assert result["runtime"] is _RUNTIME
     assert result["authoring_preflight"] is _PREFLIGHT
     assert result["execution_readiness"]["status"] == "ready"
@@ -108,9 +100,3 @@ def test_operator_dashboard_forwards_an_explicit_refresh_to_the_cache() -> None:
     assert cache.reads == [True]
 
 
-def test_operator_dashboard_preserves_schema_diagnostics() -> None:
-    schema = {**_READY_SCHEMA, "status": "not_ready", "current_revision": None,
-              "reasons": ["Alembic revision is missing"]}
-    with patch("aichiver.api.readiness.build_readiness_snapshot", return_value={**_LIGHT_READINESS, "db_schema": schema}):
-        result = operator_dashboard(request=_request(_CountsCache(_counts())), db=object())  # type: ignore[arg-type]
-    assert result["db_schema"] is schema

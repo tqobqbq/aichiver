@@ -23,19 +23,9 @@ def authoritative_page_labels_query(
     return db.query(TopicPageLabelRecord).filter(TopicPageLabelRecord.url_id.in_(url_ids))
 
 
-def page_label_probabilities(label: TopicPageLabel | str) -> tuple[float, float, float]:
-    """Independent categorical target in strong, weak, irrelevant order."""
-
-    selected = TopicPageLabel(label)
-    return tuple(float(selected is item) for item in (
-        TopicPageLabel.STRONG, TopicPageLabel.WEAK, TopicPageLabel.IRRELEVANT,
-    ))
-
-
 __all__ = [
     "PAGE_LABEL_TARGETS",
     "PageLabelSource",
     "authoritative_page_labels_query",
     "page_label_target",
-    "page_label_probabilities",
 ]

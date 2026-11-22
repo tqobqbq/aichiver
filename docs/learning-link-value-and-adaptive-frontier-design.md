@@ -479,7 +479,7 @@ calibration/bootstrap contract、超参数与 member 数，以及 lineage、boot
 被移除的领域词对应模型坐标立即清理并保存，不能因减少锁范围而推迟这个一致性边界。
 Page head 恢复 checkpoint 并在线消费新标签，不从历史标签重建。
 
-词典在构造时恢复一次。`lexicon.json` 损坏或与当前 profile/参数不兼容时，记录错误并将原文件改名为
+词典在构造时恢复一次。`lexicon.json` 损坏或与当前 profile 不兼容时，记录错误并将原文件改名为
 `lexicon.json.rejected`，保留原字节但不迁移旧 pin/veto；从 profile-only 词典继续，词项 API 与 LLM 标注 provider
 仍可使用。此策略不改变 `sampling.json` 或模型 checkpoint 的恢复规则。词典、sampling 与模型 checkpoint
 复用现有原子持久文件原语，成功写入后才清除 dirty 状态。
@@ -662,24 +662,28 @@ HTML 链接模型特征优先级：
 - 固定 word/phrase 边界；
 - 中日韩等无空格文字的 grapheme n-gram。
 
-挖词的候选边界、有效字素时钟、衰减、审核及存储合同统一见
-[分词与纯词统计方案](2026-09-07-term-mining-tokenization-and-streaming-statistics.md)。
-固定 Unicode 原文候选与词级统计已经实现；真实短语召回、噪声和负载仍需项目语料验证。
+词项提案的候选边界见 `learning/topic/term_proposals.py`；真实短语召回和噪声仍需项目语料验证。
+[分词与纯词统计方案](2026-09-07-term-mining-tokenization-and-streaming-statistics.md)记录的流式词级统计
+（`StreamingLexicon`、`term_tokens.py`）已于 2026-11-22 删除，该文只作历史参考。
 
 模型文本特征采用开放词表的可逆 UTF-8 frame 编码，保留 family/channel 和有界原始 feature value，不使用 feature hashing
 或 learned vocabulary。Extractor/schema/checkpoint 记录结构化合同与显式版本。关键词匹配作为高精度规则通道：
 
-- canonical name、aliases、transliterations；
-- 自动 active 或人工 pin 的领域词；
-- profile 中的负向词规则，人工 veto 的领域词不参与启用。
+- canonical name、aliases、transliterations 与 profile 的 approved terms；
+- 人工 pin 的词，以及后续标签证据达标（`TermCandidateEvidence` 的 contrasting）的自动候选；它们并入发布快照的
+  approved terms，参与链接准入的关键词命中和页面 keyword score，但不改变 `base_snapshot`（LLM 标注使用的固定主题定义）；
+- profile 中的负向词规则，人工 veto 的词不参与启用。
+
+2026-11-22 前学到的词只发布为 `domain_terms`，没有任何决策读取它；该字段已删除。`StreamingLexicon` 的词级统计
+（support、cohesion、active）只衡量“是不是一个词”，不衡量主题相关性，接上消费者后仍无读取方，已一并删除。
 
 关键词集合可以动态增加，但 tokenizer 与 feature schema 不动态变化：
 
 ```text
-合法快速反馈的当前正文与当次可用主题证据
-→ 进程内 StreamingLexicon 累积有界、衰减的词级统计
-→ 自动候选状态及人工 pin/veto/clear
-→ 同步更新词典、独立原子保存 lexicon.json 并发布 immutable matcher snapshot
+同一 Capture 首次持久化的有效分类标签及其正文
+→ 正例提出词项提案，其后的正/负标签累积每个提案的命中与曝光（TermCandidateEvidence）
+→ 证据达标的自动候选及人工 pin/veto/clear
+→ 独立原子保存 lexicon.json（人工决定与提案证据）并发布 immutable matcher snapshot
 ```
 
 这些操作不与 Capture SQL 组成同一事务。
@@ -931,7 +935,7 @@ Cell 已通过完成的响应传回确认失败，由宿主执行独立 CAS。�
 遗留 running 在启动恢复时变为 indeterminate，不自动重新执行。不新增 `GetUrlErrorKind`，也不能推断此前 package 阶段已回滚。
 这类失败仍不构成模型负样本。
 
-词统计由进程内 `StreamingLexicon` 在线维护，随合法快速反馈更新并独立写入 `lexicon.json`，不再与 Capture
+人工词项决定与提案证据由进程内 `TopicKeywordMatcherRuntime` 维护并独立写入 `lexicon.json`，不与 Capture
 共用 SQL 根事务或 SAVEPOINT，也不保存逐页贡献供回滚或历史重建。模型、词典与 sampling 各自保留恢复规则；
 Capture 已提交不等于其后的内存学习更新已持久化。进程退出可能损失训练机会，不承诺 exactly-once，也不增加样本账本。
 快速反馈训练统一由 stream observer 结算；缺少 observer 时不能退回 runtime 内联训练的第二条路径。
@@ -974,12 +978,12 @@ learning unavailable：
 - 当前人工/LLM 来源与 correction，不提供历史标签重放列表；
 - blind labeling 模式。
 
-词项审核展示当前词级统计、自动候选状态和人工决定，不展示旧窗口或逐页历史；以词项本身定位，不使用数字候选 ID。
+词项审核展示提案的后续标签证据、自动候选状态和人工决定，不展示旧窗口或逐页历史；以词项本身定位，不使用数字候选 ID。
 人工操作为 `pin/veto/clear`，自动统计门槛不阻止人工决定；清除决定后重新服从自动资格判断。
 `abstain` 是页面标签的返回值，不是词项操作。
 
 `GET /api/topic-review/term-candidates` 返回 `{items, candidate_total}`：`items` 包含全部人工 pin/veto 项，以及受 limit
-限制的未决定项；未决定项优先展示 active，`candidate_total` 是截断前的全部未决定数。人工总数从完整的 pin/veto 列表派生，
+限制的自动候选（按证据强弱排序）；`candidate_total` 是截断前的全部自动候选数，未达标提案在 `pending_items`。人工总数从完整的 pin/veto 列表派生，
 不另存 `manual_total`。即使统计过期，人工决定仍显示并可纠正；limit 只截断未决定项，不隐藏人工决定。
 limit 默认 50、范围 1..1000；matcher 不可用时返回 503，不提供搜索。
 这是当前词典的只读视图，没有数据库候选表、手动 mine/refresh 入口或逐页回填流程。
@@ -1097,7 +1101,7 @@ fixed-tail rollover、matcher generation 和事务确认丢失；历史命令与
 多线程 safe-prefix、唯一 leader 的轮次 upsert/覆盖、selected GET fetch 四字段 CAS、restart/rollover 与 evidence 释放。
 实际结果统一登记于[当前状态与债务](current-state-and-architecture-debt.md)，不在此复制易失效的总通过数。
 旧 SQL 挖词与 Capture 根事务/SAVEPOINT 原子性、多 Capture 并发锁序、阈值相等与过期读取、
-审核和完整词库输入的历史回归仍只证明对应旧实现；不为当前内存 StreamingLexicon 声称数据库原子性，
+审核和完整词库输入的历史回归仍只证明对应旧实现；不为当前内存词项状态声称数据库原子性，
 也不替代后续验证或真实语料质量、容量证据。
 
 Benchmark authority unit tests 只验证测量机制，不能证明真实数据、模型收益、F0、sealed replay 或 Gate A–E 通过。

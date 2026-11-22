@@ -35,5 +35,5 @@ def test_capture_writer_is_owned_by_package_context_and_failure_receipts() -> No
 def test_live_cli_does_not_construct_or_import_an_application_runtime() -> None:
     for path in (ROOT / "src/aichiver/cli").rglob("*.py"):
         source = path.read_text()
-        for forbidden in ("PackageRuntime", "build_app_resources", "build_execution_runtime", "build_coordinator_runtime"):
+        for forbidden in ("PackageRuntime", "build_app_resources"):
             assert forbidden not in source, path

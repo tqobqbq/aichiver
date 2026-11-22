@@ -8,7 +8,6 @@ import xxhash
 ARTIFACT_CONTENT_KEY_BYTES = 16
 ARTIFACT_SIZE_PREFIX_BYTES = 5
 ARTIFACT_HASH_BYTES = ARTIFACT_CONTENT_KEY_BYTES - ARTIFACT_SIZE_PREFIX_BYTES
-ARTIFACT_HASH_SUFFIX_BYTES = ARTIFACT_HASH_BYTES
 ARTIFACT_SIZE_LIMIT = 1 << (ARTIFACT_SIZE_PREFIX_BYTES * 8)
 MAX_ARTIFACT_SIZE_BYTES = ARTIFACT_SIZE_LIMIT - 1
 XXH3_128_DIGEST_BYTES = 16
@@ -42,8 +41,8 @@ def pack_artifact_content_key(*, size_bytes: int, content_hash: bytes) -> UUID:
             f"artifact size_bytes must be between 0 and {MAX_ARTIFACT_SIZE_BYTES}"
         )
     if len(content_hash) == XXH3_128_DIGEST_BYTES:
-        hash_suffix = content_hash[:ARTIFACT_HASH_SUFFIX_BYTES]
-    elif len(content_hash) == ARTIFACT_HASH_SUFFIX_BYTES:
+        hash_suffix = content_hash[:ARTIFACT_HASH_BYTES]
+    elif len(content_hash) == ARTIFACT_HASH_BYTES:
         hash_suffix = content_hash
     else:
         raise ValueError(

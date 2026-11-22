@@ -23,7 +23,7 @@ from scripts import site_ai_authoring_evidence_tool as tool
 @pytest.fixture
 def sessions(postgres_session_factory):
     with postgres_session_factory() as db:
-        db.add_all([SiteAiPackage(), SiteAiPackage(current_commit_oid="a" * 40)])
+        db.add_all([SiteAiPackage(id=0), SiteAiPackage(current_commit_oid="a" * 40)])
         db.flush()
         db.add_all([
             ApexDomain(id=1, apex_hostname="main.test", site_ai_package_id=0),

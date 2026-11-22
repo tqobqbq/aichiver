@@ -192,7 +192,7 @@ def platform_schema_policy() -> str:
     """Describe the platform schema from the same metadata that creates it."""
     from aichiver.db.models import Base
 
-    tables = json.dumps(sorted({*Base.metadata.tables, "alembic_version"}))
+    tables = json.dumps(sorted(Base.metadata.tables))
     return (
         "PLATFORM SCHEMA: The platform database is created by current application code; "
         "schema changes require rebuilding it, without compatibility with older definitions. "
@@ -201,8 +201,7 @@ def platform_schema_policy() -> str:
         "Do not bypass this rule through schema-wide or cascading DDL. "
         "Package-owned business tables may be created and managed normally when the current turn "
         "permits writes; intended SQL data operations remain available under the same turn policy. "
-        "Protected platform tables (generated from ORM metadata "
-        f"and the migration table): {tables}"
+        f"Protected platform tables (generated from ORM metadata): {tables}"
     )
 
 

@@ -5,7 +5,6 @@ import pytest
 from aichiver.archive.replay.rewriter import (
     archived_url,
     replay_runtime_script,
-    replay_worker_runtime_script,
     rewrite_replay_css,
     rewrite_replay_html,
     rewrite_replay_javascript,
@@ -181,8 +180,6 @@ def test_runtime_intercepts_dynamic_requests_and_blocks_unsupported_network_apis
         "navigator.sendBeacon",
         "Element.prototype.setAttribute",
         "MutationObserver",
-        "self.Worker",
-        "self.SharedWorker",
         "navigator.serviceWorker.register",
         "'WebSocket'",
         "'EventSource'",
@@ -197,10 +194,9 @@ def test_runtime_intercepts_dynamic_requests_and_blocks_unsupported_network_apis
         assert evidence in rewritten
 
 
-@pytest.mark.parametrize("runtime", [replay_runtime_script, replay_worker_runtime_script])
-def test_runtime_core_escapes_config_and_keeps_network_policy(runtime) -> None:
+def test_runtime_core_escapes_config_and_keeps_network_policy() -> None:
     base_url = "https://example.com/</script><script>"
-    rewritten = runtime(
+    rewritten = replay_runtime_script(
         base_url=base_url,
         parent_timestamp=9,
         replay_origin=REPLAY_ORIGIN + "/",
@@ -222,30 +218,12 @@ def test_runtime_core_escapes_config_and_keeps_network_policy(runtime) -> None:
         "self.Request.prototype = NativeRequest.prototype",
         "nativeFetch.call(this, mappedRequest(input, init))",
         "if (self.XMLHttpRequest)",
-        "if (self.Worker)",
-        "if (self.SharedWorker)",
         "if (self[name]) self[name] = blocked(name)",
     ):
         assert evidence in rewritten
     assert rewritten.count("const skip =") == 1
     assert rewritten.count("const mappedRequest =") == 1
     assert "__AICHIVER_CONFIG__" not in rewritten
-
-
-def test_worker_runtime_has_import_scripts_but_no_window_or_dom_hooks() -> None:
-    rewritten = replay_worker_runtime_script(
-        base_url="https://example.com/worker.js",
-        parent_timestamp=9,
-        replay_origin=REPLAY_ORIGIN,
-    )
-
-    assert "self.importScripts =" in rewritten
-    assert "urls.map(toReplayUrl)" in rewritten
-    for page_hook in (
-        "<script", "window.", "document.", "Element.prototype", "MutationObserver",
-        "CSSStyle", "navigator.sendBeacon", "navigator.serviceWorker", "mapSrcset", "mapCss",
-    ):
-        assert page_hook not in rewritten
 
 
 def test_javascript_rewriter_maps_only_proven_module_url_specifiers() -> None:
@@ -277,10 +255,9 @@ def test_javascript_rewriter_maps_only_proven_module_url_specifiers() -> None:
 
 
 def test_rewriter_reuses_configured_origin_for_every_link(monkeypatch) -> None:
-    from aichiver.config import Settings
     from aichiver import url_identity
 
-    origin = Settings(replay_origin="https://BÜCHER.example:443/").replay_origin
+    origin = url_identity.canonical_origin("https://BÜCHER.example:443/")
     observed = []
     validate = url_identity._validated_url
 

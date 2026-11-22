@@ -13,7 +13,6 @@
 | `scripts/site_packages/knowledge/` | 共享通用 notes 与索引 |
 | `scripts/` | 本机运维、authoring 辅助和数据处理入口 |
 | `frontend/` | React/TypeScript/Vite 运维控制台及其测试 |
-| `migrations/` | 唯一 `0001_fresh_schema` Alembic baseline |
 | `config/` | 版本化非秘密策略 |
 | `tests/` | 后端 unit、contract 与显式启用的 PostgreSQL integration |
 | `benchmarks/g2/` | 独立 benchmark 和历史 sealed evidence，实现不进入生产 wheel |
@@ -82,7 +81,6 @@ Package 执行与 source 归属 `src/aichiver/packages/`，生成和 jobs 归属
 | `src/aichiver/authoring/generation/`、`src/aichiver/authoring/preflight/` | Prompt、生成输入与 authoring 可用性检查 |
 | `src/aichiver/authoring/global_notes.py` | 正式 GLOBAL_NOTES AUTO/MANUAL |
 | `src/aichiver/authoring/adapters/` | Codex / Claude CLI adapter：每个 turn 直接运行本机 `codex exec` / `claude --print` |
-| `src/site_package_sdk/template_tree/` | HTML template 归纳、抽取、render 和 drift 检查 |
 
 公共 SDK 位于 `src/site_package_sdk/`，默认站点基类在 `site.py`，当前调用事实在 `current.py`。
 宿主能力模块用 `f = expose("name")` 声明函数，`rpc.py` 统一调用并绑定当前调用，导入不连接；不生成 `.pyi`。
@@ -95,8 +93,8 @@ Package 0 的 `router.py` 导出 `select(url, function_name, kwargs)`，`lifecyc
 ## 数据、网络与文件
 
 `src/aichiver/db/` 拥有 ORM models、codebooks、Session factory、bootstrap、角色、建库与显式重建。
-`src/aichiver/db/models/` 保留内聚子包，`models/__init__.py` 聚合 metadata；`db/schema.py` 是迁移与测试共用的建表入口，
-`db/reset.py` 负责显式重建；生产不扫描 schema 漂移，修改定义后按当前代码重建。数据库维护互斥位于 `src/aichiver/infra/database_maintenance.py`，
+`src/aichiver/db/models/` 保留内聚子包，`models/__init__.py` 聚合 metadata；`db/schema.py` 是 bootstrap、reset 与测试共用的建表入口，
+`db/reset.py` 负责显式重建；生产不扫描 schema 漂移，修改定义后按当前代码重建。bootstrap/reset 以 coordinator leadership 互斥，
 通用持久文件原语位于 `src/aichiver/infra/durable_fs.py`：可信文件树使用临时文件、fsync、rename 与父目录 fsync，
 不使用文件锁、ready marker，也不逐层验证发布树的 inode/fingerprint。
 

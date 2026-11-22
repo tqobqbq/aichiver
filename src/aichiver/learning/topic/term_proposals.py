@@ -8,6 +8,7 @@ label. The downstream learner must validate every proposed string separately.
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -15,7 +16,6 @@ import regex
 
 from aichiver.extract.primitives.lexical import grapheme_spans, lexical_words, normalize_text
 from aichiver.extract.primitives.unicode_scripts import has_no_space_content
-from aichiver.learning.topic.streaming_lexicon import _bounded_text
 
 
 _LETTER_NUMBER = regex.compile(r"[\p{L}\p{N}]")
@@ -51,11 +51,22 @@ class _Token:
 
 
 def prepare_text(text: str, limit: int = 8192) -> str:
-    """Normalize and use the same four-region word-aligned crop as the baseline."""
+    """Normalize, then keep four word-aligned regions spread over a longer text."""
 
-    if limit <= 0:
+    text = normalize_text(text, preserve_newlines=True)
+    if len(text) <= limit:
+        return text
+    if limit < 4:
         return ""
-    return _bounded_text(normalize_text(text, preserve_newlines=True), limit)
+    width = max(1, (limit - 3) // 4)
+    words = lexical_words(text, preserve_newlines=True)
+    starts, ends = [word.start for word in words], [word.end for word in words]
+    parts = []
+    for start in (0, (len(text) - width) // 3, 2 * (len(text) - width) // 3, len(text) - width):
+        first, last = bisect_left(starts, start), bisect_right(ends, start + width) - 1
+        if first <= last:
+            parts.append(text[starts[first]:ends[last]])
+    return "\n".join(parts)
 
 
 def _tokens(text: str) -> list[_Token]:

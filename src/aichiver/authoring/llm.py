@@ -27,10 +27,6 @@ class LLMConfig:
     def executable(self) -> str:
         return self.command or {"codex": "codex", "claude": "claude1"}[self.adapter]
 
-    def can_resume(self, other: LLMConfig) -> bool:
-        return (self.adapter == other.adapter and self.executable == other.executable
-                and self.extra_args == other.extra_args)
-
 
 @dataclass(frozen=True, slots=True)
 class LLMRequest:

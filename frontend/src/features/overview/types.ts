@@ -1,13 +1,7 @@
 import type { DisplayCounts } from '@/shared/api/wire';
 
 export interface OperatorPayload {
-  db_schema: {
-    status: string;
-    current_revision: string | null;
-    expected_revision: string;
-    reasons: string[];
-  };
-  execution_readiness: { reasons: string[] };
+  execution_readiness: { status: string; reasons: string[] };
   authoring_preflight: { status: string; reasons: string[] };
   runtime: {
     package_runtime: {

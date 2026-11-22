@@ -15,7 +15,6 @@
 | Learning 算法与评估 | [当前合同](g2-topic-frontier-loop.md)、[早期设计](learning-link-value-and-adaptive-frontier-design.md)、[早期执行与证据](learning-link-value-and-adaptive-frontier-execution-plan.md) |
 | 流式挖词 | [分词、统计合同与历史测量](2026-09-07-term-mining-tokenization-and-streaming-statistics.md) |
 | 主线三当前实验 | [真实 LLM 实验计划](site-ai-authoring-cli-progressive-disclosure-plan.md) |
-| Template Tree | [格式参考](template-tree-codec-contract-reference.md) |
 | 未批准研究方向 | [开放问题](open-questions.md) |
 
 Runtime 重构方案保存对应时期的决定和证据；后续已批准变更及未完成工作见第二轮精简决定。

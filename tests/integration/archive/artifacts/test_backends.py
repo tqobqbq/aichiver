@@ -14,7 +14,7 @@ import aichiver.archive.artifacts.local_backend as local_backend
 import aichiver.artifact_identity as artifact_identity
 from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
 from aichiver.archive.artifacts.shared import store_artifact
-from aichiver.artifact_locator import artifact_file_id, pack_artifact_id
+from aichiver.artifact_locator import pack_artifact_id, unpack_artifact_id
 from aichiver.db.bootstrap import bootstrap_database
 from aichiver.db.models import Artifact, ArtifactFile
 
@@ -49,7 +49,7 @@ def test_appends_and_reads_packfile_bytes(tmp_path, factory) -> None:
         second = storage.put_bytes(b"beta", db=db)
         db.commit()
 
-    assert (first, second) == (pack_artifact_id(0, 0), pack_artifact_id(0, 5))
+    assert (first, second) == (pack_artifact_id(1, 0), pack_artifact_id(1, 5))
     assert storage.get_bytes(first, 5) == b"alpha"
     assert storage.get_bytes(second, 4) == b"beta"
 
@@ -88,8 +88,8 @@ def test_each_dirty_packfile_is_synced_once_at_root_commit(tmp_path, factory, sy
         db.commit()
         db.commit()  # a later no-write commit syncs nothing
 
-    packfile = first_storage.path(0)
-    assert artifact_file_id(first) == artifact_file_id(second) == 0
+    packfile = first_storage.path(1)
+    assert unpack_artifact_id(first)[0] == unpack_artifact_id(second)[0] == 1
     assert syncs == {"files": [packfile], "directories": [packfile.parent]}
 
 
@@ -103,9 +103,9 @@ def test_rollback_leaves_an_unsynced_orphan_and_the_next_file_gets_a_new_id(tmp_
         adopted = storage.put_bytes(b"committed", db=db)
         db.commit()
 
-    assert (artifact_file_id(orphan), artifact_file_id(adopted)) == (0, 1)
-    assert storage.path(0).read_bytes() == b"rollback orphan"
-    assert syncs == {"files": [storage.path(1)], "directories": [storage.packfiles]}
+    assert (unpack_artifact_id(orphan)[0], unpack_artifact_id(adopted)[0]) == (1, 2)
+    assert storage.path(1).read_bytes() == b"rollback orphan"
+    assert syncs == {"files": [storage.path(2)], "directories": [storage.packfiles]}
 
 
 def test_nested_rollback_keeps_the_parents_pending_sync(tmp_path, factory, syncs) -> None:
@@ -116,7 +116,7 @@ def test_nested_rollback_keeps_the_parents_pending_sync(tmp_path, factory, syncs
         db.begin_nested().rollback()
         db.commit()
 
-    assert syncs["files"] == [storage.path(0)]
+    assert syncs["files"] == [storage.path(1)]
 
 
 @pytest.mark.parametrize("failure", ["files", "directories"])
@@ -148,7 +148,7 @@ def test_content_addressed_reuse_writes_the_payload_once(tmp_path, factory) -> N
         assert first.id == second.id
         assert db.query(Artifact).count() == 1
         assert db.query(ArtifactFile).one().written_bytes == len(b"same payload")
-    assert storage.packfile_sizes() == {0: len(b"same payload")}
+    assert storage.packfile_sizes() == {1: len(b"same payload")}
 
 
 def test_concurrent_managed_allocations_write_one_artifact(tmp_path, factory) -> None:
@@ -261,7 +261,7 @@ def test_packfiles_roll_over_without_scanning_older_space(tmp_path, factory) -> 
         db.commit()
 
     assert ids == [
-        pack_artifact_id(0, 0), pack_artifact_id(1, 0), pack_artifact_id(1, 4),
-        pack_artifact_id(2, 0), pack_artifact_id(3, 0), pack_artifact_id(4, 0),
+        pack_artifact_id(1, 0), pack_artifact_id(2, 0), pack_artifact_id(2, 4),
+        pack_artifact_id(3, 0), pack_artifact_id(4, 0), pack_artifact_id(5, 0),
     ]
     assert storage.get_bytes(ids[-1], 13) == b"larger-than-8"

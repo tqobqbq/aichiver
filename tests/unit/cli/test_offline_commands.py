@@ -11,12 +11,12 @@ import pytest
 from aichiver.main import main
 
 
-def test_bootstrap_holds_leadership_and_the_migration_lock_without_a_runtime(
-    monkeypatch: pytest.MonkeyPatch, capsys,
+@pytest.mark.parametrize("schema_present", [False, True])
+def test_bootstrap_holds_leadership_and_creates_only_a_missing_schema(
+    monkeypatch: pytest.MonkeyPatch, capsys, schema_present: bool,
 ) -> None:
     events = []
     db = object()
-    connection = object()
 
     @contextmanager
     def sessions():
@@ -31,18 +31,11 @@ def test_bootstrap_holds_leadership_and_the_migration_lock_without_a_runtime(
         finally:
             events.append("leadership released")
 
+    connection = SimpleNamespace(commit=lambda: events.append("schema committed"))
+
     @contextmanager
     def connect():
         yield connection
-
-    @contextmanager
-    def migration_lock(value):
-        assert value is connection
-        events.append("migration lock acquired")
-        try:
-            yield
-        finally:
-            events.append("migration lock released")
 
     def bootstrap(session, *, storage):
         assert (session, storage) == (db, "storage")
@@ -53,15 +46,21 @@ def test_bootstrap_holds_leadership_and_the_migration_lock_without_a_runtime(
     monkeypatch.setattr("aichiver.db.session.SessionLocal", sessions)
     monkeypatch.setattr("aichiver.db.session.get_default_engine", lambda: SimpleNamespace(connect=connect))
     monkeypatch.setattr("aichiver.infra.postgres_locks.CoordinatorLeadership.acquire", lambda factory: leader())
-    monkeypatch.setattr("aichiver.infra.database_maintenance.migration_bootstrap_lock", migration_lock)
+    monkeypatch.setattr("sqlalchemy.inspect", lambda value: SimpleNamespace(
+        has_table=lambda name: schema_present if (value, name) == (connection, "site_ai_packages") else None,
+    ))
+    monkeypatch.setattr(
+        "aichiver.db.schema.create_schema",
+        lambda value: events.append("schema created") if value is connection else None,
+    )
     monkeypatch.setattr("aichiver.db.bootstrap.bootstrap_database", bootstrap)
     monkeypatch.setattr("aichiver.archive.artifacts.factory.build_artifact_storage", lambda: "storage")
 
     main()
 
     assert events == [
-        "leadership acquired", "migration lock acquired", "session", "bootstrap",
-        "migration lock released", "leadership released",
+        "leadership acquired", *(() if schema_present else ("schema created",)), "schema committed",
+        "session", "bootstrap", "leadership released",
     ]
     assert json.loads(capsys.readouterr().out) == {"default_package_id": 0}
 

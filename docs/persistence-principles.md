@@ -359,11 +359,11 @@ activated prepare 或独立人工操作完成。Authoring LLM 在正式数据库
 ## Fresh-schema 规则
 
 项目尚未投入运行，只维护一个以 PostgreSQL 18 为最低版本的 fresh baseline。
-ORM metadata 是结构唯一来源；迁移与隔离测试通过 `db/schema.py:create_schema` 建表，
+ORM metadata 是结构唯一来源；bootstrap、reset 与隔离测试通过 `db/schema.py:create_schema` 建表，
 额外 SQL 只负责 PostgreSQL 版本门和 ProjectSecond 函数。平台数据库由当前代码创建，修改 schema 后重建，
-创建后不随意修改平台定义。readiness 只核对 Alembic revision，不保留生产侧 schema 漂移巡检或自动修复。
+创建后不随意修改平台定义。readiness 只核对平台表是否存在，不保留生产侧 schema 漂移巡检或自动修复。
 生成的脚本及工具不得删除、重命名或修改主项目表的结构、列、约束、索引及所属序列；受保护名称由 ORM metadata
-和迁移表名称自动注入现有 prompt，package 可以管理自建业务表。不增加 SQL 拦截。不维护旧数据
+自动注入现有 prompt，package 可以管理自建业务表。不增加 SQL 拦截。不维护旧数据
 upgrade/downgrade chain，baseline 也不提供反向删除整个 schema 的 `downgrade()`。开发环境需要重建时显式重建库；
 不要增加旧表兼容读取、双写、backfill、shadow index、同义注册表或旧目录迁移工具。删除一个持久概念时应同时删除其 model、route、service、
 test和现行文档消费者，而不是换个名字保留。

@@ -5,7 +5,6 @@ import pytest
 from aichiver.fixed_point import (
     clamp_fixed_point,
     clamp_unit_interval,
-    normalize_one_hop_score,
     normalize_url_score,
     unit_to_url_score,
 )
@@ -20,13 +19,6 @@ def test_persisted_scores_are_clamped_only_at_formula_boundaries(
     expected: float,
 ) -> None:
     assert normalize_url_score(value) == expected
-
-
-def test_unknown_one_hop_is_distinct_from_known_zero() -> None:
-    assert normalize_one_hop_score(None) is None
-    assert normalize_one_hop_score(0) == 0.0
-    assert normalize_one_hop_score(-32_768) == 0.0
-    assert normalize_one_hop_score(32_767) == 1.0
 
 
 def test_fixed_point_rounds_once_and_clamps_to_inclusive_bounds() -> None:

@@ -210,8 +210,6 @@ class UrlProcessState:
     _request: ProcessUrlRequest
     fetch_request: FetchRequest | None = None
     response: FetchedResponse | None = None
-    decoded_text: str | None = None
-    document: object | None = None
     capture_refs: list[CaptureRef] = field(default_factory=list)
 
     @property
@@ -224,8 +222,6 @@ class UrlProcessState:
 
     def replace_response(self, response: FetchedResponse) -> None:
         self.response = response
-        self.decoded_text = None
-        self.document = None
 
 
 def create_url_process_state(request: ProcessUrlRequest) -> UrlProcessState:

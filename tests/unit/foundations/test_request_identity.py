@@ -726,12 +726,6 @@ def test_external_empty_boundary_is_not_a_source_marker() -> None:
         )
 
 
-def test_settings_require_distinct_pathless_browser_origins() -> None:
-    with pytest.raises(ValidationError, match="browser origins must be pairwise distinct"):
-        Settings(
-            _env_file=None,
-            app_origin="https://archive.example",
-            replay_origin="https://archive.example:443",
-        )
+def test_settings_require_a_pathless_app_origin() -> None:
     with pytest.raises(ValidationError, match="without a path"):
-        Settings(_env_file=None, replay_origin="https://replay.example/payload")
+        Settings(_env_file=None, app_origin="https://console.example/payload")

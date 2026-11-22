@@ -11,9 +11,9 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from aichiver.api.replay import _payload_csp, _wrapper_response
+from aichiver.api.render_sandbox import sandbox_headers
+from aichiver.api.replay import _wrapper_response
 from aichiver.archive.replay.rewriter import (
-    replay_worker_runtime_script,
     rewrite_replay_css,
     rewrite_replay_html,
     rewrite_replay_javascript,
@@ -94,6 +94,9 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         self.server.responder(self)
 
+    def do_OPTIONS(self) -> None:
+        self.server.responder(self)
+
     def log_message(self, _format: str, *_args: object) -> None:
         return
 
@@ -127,14 +130,13 @@ def _respond(
     *,
     status: int = 200,
     content_type: str = "text/plain; charset=utf-8",
-    csp: str | None = None,
+    headers: dict[str, str] | None = None,
 ) -> None:
     request.send_response(status)
+    for name, value in {"Cache-Control": "no-store", **(headers or {})}.items():
+        request.send_header(name, value)
     request.send_header("Content-Type", content_type)
     request.send_header("Content-Length", str(len(body)))
-    request.send_header("Cache-Control", "no-store")
-    if csp is not None:
-        request.send_header("Content-Security-Policy", csp)
     request.end_headers()
     if body:
         request.wfile.write(body)
@@ -148,38 +150,38 @@ def _live_responder(scenario: _Scenario) -> Callable[[BaseHTTPRequestHandler], N
     return respond
 
 
-def _app_responder(scenario: _Scenario) -> Callable[[BaseHTTPRequestHandler], None]:
+def _archive_responder(scenario: _Scenario) -> Callable[[BaseHTTPRequestHandler], None]:
+    """Serve the wrapper and its payloads from one address, as the application does."""
+    prefix = f"/replay/render/{_TIMESTAMP}/"
+
     def respond(request: BaseHTTPRequestHandler) -> None:
-        if request.path != "/open":
-            _respond(request, status=404)
+        if request.path == "/open":
+            response = _wrapper_response(
+                f"{scenario.replay_origin}/render/{_TIMESTAMP}/{scenario.live_origin}/page.html",
+                f"{scenario.live_origin}/page.html",
+            )
+            request.send_response(response.status_code)
+            for name, value in response.headers.items():
+                request.send_header(name, value)
+            request.end_headers()
+            request.wfile.write(response.body)
             return
-        response = _wrapper_response(
-            timestamp=_TIMESTAMP,
-            original_url=f"{scenario.live_origin}/page.html",
-            app_origin=scenario.app_origin,
-            replay_origin=scenario.replay_origin,
-        )
-        request.send_response(response.status_code)
-        for name, value in response.headers.items():
-            request.send_header(name, value)
-        request.end_headers()
-        request.wfile.write(response.body)
-
-    return respond
-
-
-def _replay_responder(scenario: _Scenario) -> Callable[[BaseHTTPRequestHandler], None]:
-    prefix = f"/render/{_TIMESTAMP}/"
-
-    def respond(request: BaseHTTPRequestHandler) -> None:
         if not request.path.startswith(prefix):
             _respond(request, status=404)
+            return
+        if request.command == "OPTIONS":
+            # The application's preflight reply for archive payload paths.
+            _respond(request, b"{}", content_type="application/json", headers={
+                "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+                "Access-Control-Allow-Headers": request.headers.get("Access-Control-Request-Headers", "content-type"),
+                "Access-Control-Max-Age": "600",
+            })
             return
         original_url = request.path[len(prefix) :]
         record = _request_record(request, target=original_url)
         scenario.record_archive(record)
         original_path = urlsplit(original_url).path
-        csp = _payload_csp(app_origin=scenario.app_origin, replay_origin=scenario.replay_origin)
+        headers = sandbox_headers(scenario.app_origin, forms=True)
 
         if original_path == "/page.html":
             source = _archived_page(scenario.live_origin)
@@ -189,14 +191,14 @@ def _replay_responder(scenario: _Scenario) -> Callable[[BaseHTTPRequestHandler],
                 parent_timestamp=_TIMESTAMP,
                 replay_origin=scenario.replay_origin,
             ).encode()
-            _respond(request, body, content_type="text/html; charset=utf-8", csp=csp)
+            _respond(request, body, content_type="text/html; charset=utf-8", headers=headers)
             return
         if original_path == "/early.js":
             _respond(
                 request,
                 b"window.__earlyArchiveScriptRan = true;",
                 content_type="text/javascript; charset=utf-8",
-                csp=csp,
+                headers=headers,
             )
             return
         if original_path == "/module.js":
@@ -207,14 +209,14 @@ def _replay_responder(scenario: _Scenario) -> Callable[[BaseHTTPRequestHandler],
                 parent_timestamp=_TIMESTAMP,
                 replay_origin=scenario.replay_origin,
             )
-            _respond(request, source.encode(), content_type="text/javascript; charset=utf-8", csp=csp)
+            _respond(request, source.encode(), content_type="text/javascript; charset=utf-8", headers=headers)
             return
         if original_path == "/module-dependency.js":
             _respond(
                 request,
                 b"export const value = true;",
                 content_type="text/javascript; charset=utf-8",
-                csp=csp,
+                headers=headers,
             )
             return
         if original_path == "/inline-module-dependency.js":
@@ -222,7 +224,7 @@ def _replay_responder(scenario: _Scenario) -> Callable[[BaseHTTPRequestHandler],
                 request,
                 b"export const value = true;",
                 content_type="text/javascript; charset=utf-8",
-                csp=csp,
+                headers=headers,
             )
             return
         if original_path == "/early.css":
@@ -232,46 +234,18 @@ def _replay_responder(scenario: _Scenario) -> Callable[[BaseHTTPRequestHandler],
                 parent_timestamp=_TIMESTAMP,
                 replay_origin=scenario.replay_origin,
             ).encode()
-            _respond(request, body, content_type="text/css; charset=utf-8", csp=csp)
-            return
-        if original_path == "/worker.js":
-            source = _worker_source(scenario.live_origin)
-            if record.destination.casefold() in {"worker", "sharedworker"}:
-                source = replay_worker_runtime_script(
-                    base_url=f"{scenario.live_origin}/worker.js",
-                    parent_timestamp=_TIMESTAMP,
-                    replay_origin=scenario.replay_origin,
-                ) + source
-            _respond(request, source.encode(), content_type="text/javascript; charset=utf-8", csp=csp)
-            return
-        if original_path == "/shared-worker.js":
-            source = _shared_worker_source(scenario.live_origin)
-            if record.destination.casefold() in {"worker", "sharedworker"}:
-                source = replay_worker_runtime_script(
-                    base_url=f"{scenario.live_origin}/shared-worker.js",
-                    parent_timestamp=_TIMESTAMP,
-                    replay_origin=scenario.replay_origin,
-                ) + source
-            _respond(request, source.encode(), content_type="text/javascript; charset=utf-8", csp=csp)
-            return
-        if original_path == "/imported-worker.js":
-            _respond(
-                request,
-                b"self.__archiveImported = true;",
-                content_type="text/javascript; charset=utf-8",
-                csp=csp,
-            )
+            _respond(request, body, content_type="text/css; charset=utf-8", headers=headers)
             return
         if original_path.endswith(".png"):
-            _respond(request, _GIF, content_type="image/gif", csp=csp)
+            _respond(request, _GIF, content_type="image/gif", headers=headers)
             return
-        if original_path in {"/form-get", "/form-post", "/navigation"}:
-            _respond(request, b"<!doctype html><title>Archived navigation</title>", content_type="text/html", csp=csp)
+        if original_path in {"/form-get", "/form-post", "/navigation", "/static-frame.html"}:
+            _respond(request, b"<!doctype html><title>Archived navigation</title>", content_type="text/html", headers=headers)
             return
         if original_path == "/beacon":
-            _respond(request, status=204, csp=csp)
+            _respond(request, status=204, headers=headers)
             return
-        _respond(request, b"archived", csp=csp)
+        _respond(request, b"archived", headers=headers)
 
     return respond
 
@@ -290,47 +264,8 @@ window.__inlineModuleArchiveScriptRan = value;
 </head><body>
 <img id="static-image" src="{live_origin}/static.png">
 <img id="static-srcset" srcset="{live_origin}/static-srcset,crop.png 1x">
+<iframe id="static-frame" src="{live_origin}/static-frame.html"></iframe>
 </body></html>"""
-
-
-def _worker_policy_source(live_origin: str) -> str:
-    return f"""
-const unsupported = {{}};
-for (const [name, operation] of [
-  ['WebSocket', () => new WebSocket({live_origin!r}.replace('http:', 'ws:') + '/worker-socket')],
-  ['EventSource', () => new EventSource({live_origin!r} + '/worker-events')],
-  ['DELETE', () => new Request({live_origin!r} + '/worker-delete', {{method: 'DELETE'}})],
-  ['invalidUrl', () => new Request('http://[')]
-]) {{
-  try {{
-    const result = operation();
-    if (result && typeof result.close === 'function') result.close();
-    unsupported[name] = 'allowed';
-  }} catch (error) {{ unsupported[name] = error.name; }}
-}}
-"""
-
-
-def _worker_source(live_origin: str) -> str:
-    return _worker_policy_source(live_origin) + f"""
-importScripts({live_origin!r} + '/imported-worker.js');
-fetch({live_origin!r} + '/worker-fetch')
-  .then((response) => response.text())
-  .then(() => postMessage({{imported: self.__archiveImported === true, unsupported}}))
-  .catch((error) => postMessage({{error: error.name + ': ' + error.message}}));
-"""
-
-
-def _shared_worker_source(live_origin: str) -> str:
-    return _worker_policy_source(live_origin) + f"""
-self.onconnect = (event) => {{
-  const port = event.ports[0];
-  fetch({live_origin!r} + '/shared-worker-fetch')
-    .then((response) => response.text())
-    .then(() => port.postMessage({{ok: true, unsupported}}))
-    .catch((error) => port.postMessage({{error: error.name + ': ' + error.message}}));
-}};
-"""
 
 
 def _exercise_dynamic_surfaces(frame, live_origin: str) -> dict[str, object]:  # type: ignore[no-untyped-def]
@@ -414,24 +349,18 @@ def _exercise_dynamic_surfaces(frame, live_origin: str) -> dict[str, object]:  #
           document.body.append(link);
           link.click();
 
-          const workerResult = await new Promise((resolve) => {
-            const worker = new Worker(live + '/worker.js');
-            worker.onmessage = (event) => { worker.terminate(); resolve(event.data); };
-            worker.onerror = (event) => { worker.terminate(); resolve({error: event.message}); };
+          // An opaque origin cannot start a worker from an archive URL; it must fail without a request.
+          const workerStarts = (create) => new Promise((resolve) => {
+            try {
+              const worker = create();
+              (worker.port || worker).onmessage = () => resolve(true);
+              worker.onerror = () => resolve(false);
+              setTimeout(() => resolve(false), 1000);
+            } catch (_) { resolve(false); }
           });
-          let sharedWorkerResult = {supported: false};
-          if (typeof SharedWorker === 'function') {
-            sharedWorkerResult = await new Promise((resolve) => {
-              try {
-                const worker = new SharedWorker(live + '/shared-worker.js', 'archive-network-test');
-                worker.port.onmessage = (event) => { worker.port.close(); resolve({supported: true, value: event.data}); };
-                worker.onerror = (event) => resolve({supported: true, error: event.message});
-                worker.port.start();
-              } catch (error) {
-                resolve({supported: true, error: error.name + ': ' + error.message});
-              }
-            });
-          }
+          const workerStarted = await workerStarts(() => new Worker(live + '/worker.js'));
+          const sharedWorkerStarted = typeof SharedWorker === 'function'
+            && await workerStarts(() => new SharedWorker(live + '/shared-worker.js'));
 
           const unsupported = {};
           const rejects = async (name, operation) => {
@@ -441,7 +370,9 @@ def _exercise_dynamic_surfaces(frame, live_origin: str) -> dict[str, object]:  #
           if (typeof WebSocket === 'function') await rejects('WebSocket', () => new WebSocket(live.replace('http:', 'ws:') + '/socket'));
           if (typeof EventSource === 'function') await rejects('EventSource', () => new EventSource(live + '/events'));
           if (typeof RTCPeerConnection === 'function') await rejects('RTCPeerConnection', () => new RTCPeerConnection());
-          if (navigator.serviceWorker) await rejects('ServiceWorker', () => navigator.serviceWorker.register(live + '/service-worker.js'));
+          let serviceWorker = null;
+          try { serviceWorker = navigator.serviceWorker; } catch (_) {}  // Chromium: unreadable in a sandbox
+          if (serviceWorker) await rejects('ServiceWorker', () => serviceWorker.register(live + '/service-worker.js'));
           await rejects('DELETE', () => fetch(live + '/delete', {method: 'DELETE'}));
 
           const popup = window.open(live + '/popup');
@@ -466,7 +397,7 @@ def _exercise_dynamic_surfaces(frame, live_origin: str) -> dict[str, object]:  #
               originalBody: relativeRequestBody, overriddenBody: overriddenRequestBody,
               isRequest: overriddenRequest instanceof Request
             },
-            workerResult, sharedWorkerResult, unsupported,
+            workerStarted, sharedWorkerStarted, unsupported,
             popupBlocked: popup === null, locationError
           };
         }""",
@@ -533,12 +464,11 @@ def test_remote_browser_replay_never_connects_to_the_live_origin(browser_name: s
     scenario = _Scenario()
     with (
         _serve(_live_responder(scenario)) as live_server,
-        _serve(_replay_responder(scenario)) as replay_server,
-        _serve(_app_responder(scenario)) as app_server,
+        _serve(_archive_responder(scenario)) as app_server,
     ):
         scenario.live_origin = live_server.origin
-        scenario.replay_origin = replay_server.origin
         scenario.app_origin = app_server.origin
+        scenario.replay_origin = app_server.origin + "/replay"
 
         manager = playwright.sync_playwright().start()
         try:
@@ -586,12 +516,8 @@ def test_remote_browser_replay_never_connects_to_the_live_origin(browser_name: s
                     "/form-get",
                     "/form-post",
                     "/navigation",
-                    "/worker.js",
-                    "/imported-worker.js",
-                    "/worker-fetch",
+                    "/static-frame.html",
                 }
-                if results["sharedWorkerResult"]["supported"]:
-                    expected_paths.update({"/shared-worker.js", "/shared-worker-fetch"})
                 records = _wait_for_archive_paths(scenario, expected_paths)
                 page.wait_for_timeout(250)
 
@@ -620,23 +546,15 @@ def test_remote_browser_replay_never_connects_to_the_live_origin(browser_name: s
                 }
                 assert results["xhrText"] == "archived"
                 assert results["beaconAccepted"] is True
-                worker_unsupported = {
-                    "WebSocket": "NotSupportedError",
-                    "EventSource": "NotSupportedError",
-                    "DELETE": "NotSupportedError",
-                    "invalidUrl": "TypeError",
-                }
-                assert results["workerResult"] == {"imported": True, "unsupported": worker_unsupported}
-                if results["sharedWorkerResult"]["supported"]:
-                    assert results["sharedWorkerResult"] == {
-                        "supported": True,
-                        "value": {"ok": True, "unsupported": worker_unsupported},
-                    }
+                assert (results["workerStarted"], results["sharedWorkerStarted"]) == (False, False)
+                assert next(
+                    frame for frame in page.frames if frame.url.endswith("/static-frame.html")
+                ).title() == "Archived navigation"
+                assert results["unsupported"].pop("ServiceWorker", "NotSupportedError") == "NotSupportedError"
                 assert results["unsupported"] == {
                     "WebSocket": "NotSupportedError",
                     "EventSource": "NotSupportedError",
                     "RTCPeerConnection": "NotSupportedError",
-                    "ServiceWorker": "NotSupportedError",
                     "DELETE": "NotSupportedError",
                 }
                 assert results["popupBlocked"] is True
@@ -654,9 +572,7 @@ def test_remote_browser_replay_never_connects_to_the_live_origin(browser_name: s
                 assert by_path["/form-post"].method == "POST"
                 assert by_path["/form-post"].body == b"value=post+value"
                 assert by_path["/beacon"].method == "POST"
-                assert by_path["/worker.js"].destination == "worker"
-                if results["sharedWorkerResult"]["supported"]:
-                    assert by_path["/shared-worker.js"].destination == "sharedworker"
+                assert by_path.keys().isdisjoint({"/worker.js", "/shared-worker.js"})
 
             finally:
                 browser.close()

@@ -647,21 +647,21 @@ class AuthoringService:
                 saved_config = self._checkpoint_config(checkpoint)
                 return _Session(
                     job.job_id, job.target_package_id, root,
-                    llm_job_id=checkpoint.get("llm_job_id"), result_value=checkpoint.get("result"),
+                    llm_job_id=checkpoint["llm_job_id"], result_value=checkpoint["result"],
                     replay=completed,
                     continuation=checkpoint["continuation"],
                     turn_count=checkpoint["turn_count"],
                     llm_config=saved_config,
                     checkpoint_state=checkpoint["state"],
                     phase=checkpoint["phase"],
-                    scene=checkpoint.get("scene"),
-                    created_at=checkpoint.get("created_at", datetime.now(UTC).isoformat()),
+                    scene=checkpoint["scene"],
+                    created_at=checkpoint["created_at"],
                     prompt_file=checkpoint["prompt_file"],
                     remaining_seconds=checkpoint["remaining_seconds"],
                     metrics=[TurnMetrics(**item) for item in checkpoint["turns"]],
                     resume_notice_pending=not completed,
                     interrupted_turn=not completed,
-                    task_context=checkpoint.get("task_context", {}),
+                    task_context=checkpoint["task_context"],
                 )
             except (KeyError, TypeError, ValueError) as exc:
                 raise AuthoringError("authoring checkpoint is invalid") from exc
@@ -670,7 +670,7 @@ class AuthoringService:
     @staticmethod
     def _checkpoint_config(checkpoint: Mapping[str, object]) -> LLMConfig:
         config = dict(checkpoint["config"])
-        config["extra_args"] = tuple(config.get("extra_args", ()))
+        config["extra_args"] = tuple(config["extra_args"])
         return LLMConfig(**config)
 
     def _completed_predecessor(self, job: JobSnapshot) -> dict[str, object] | None:

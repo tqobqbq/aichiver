@@ -194,7 +194,7 @@ def build_app_resources(settings: Settings | None = None) -> AppResources:
             checkpoint_every_updates=settings.learning_checkpoint_every_updates,
             encoder_dir=settings.page_encoder_dir,
             profile=topic_profile if isinstance(topic_profile, TopicProfile) else None,
-            lexicon=keyword_matcher,
+            keyword_matcher=keyword_matcher,
         )
         cleanup.callback(learning.close)
         throttle = build_apex_throttle(engine, settings)

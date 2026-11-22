@@ -6,8 +6,6 @@ from sqlalchemy.engine import Connection
 from aichiver.db.models import Base
 from aichiver.time import PROJECT_EPOCH_UTC, PROJECT_SECOND_MAX
 
-FINAL_SCHEMA_REVISION = "0001_fresh_schema"
-
 REQUIRE_POSTGRESQL_18_SQL = """
 DO $aichiver_postgresql_version$
 BEGIN
@@ -55,11 +53,7 @@ $aichiver_project_second$
 
 
 def create_schema(connection: Connection) -> None:
-    """Create an empty PostgreSQL 18+ schema in the caller's transaction.
-
-    Alembic also supplies an offline connection, so always emit the full DDL
-    rather than inspecting a possibly existing schema.
-    """
+    """Create the platform schema in the caller's transaction on PostgreSQL 18+."""
     connection.execute(text(REQUIRE_POSTGRESQL_18_SQL))
     connection.execute(text(PROJECT_SECOND_FUNCTION_SQL))
     Base.metadata.create_all(connection, checkfirst=False)

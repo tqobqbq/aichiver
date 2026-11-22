@@ -63,7 +63,7 @@ Python 语法由实际导入路径检查；不递归编译未使用的 `.py` 文
 缺失表示不注册 frontend。结构检查不执行候选代码，也不写入发布目录。
 
 平台表定义由当前代码创建，修改 schema 后重建。生成脚本和工具不得删除、重命名或修改主项目表结构
-（包括列、约束、索引与所属序列）；当前表名由 metadata 与迁移表自动注入 prompt。package 可管理自建业务表。
+（包括列、约束、索引与所属序列）；当前表名由 metadata 自动注入 prompt。package 可管理自建业务表。
 
 package 可以直接 import 标准库、第三方依赖和 `aichiver.*`。推荐通过 `site_package_sdk` 使用稳定接口；内部导入
 由 package 自行承担变更成本。平台不建立 AST import 闭包、静态签名适配或逐文件注册表。
@@ -178,7 +178,7 @@ validation/prepare/admission 的 SDK 业务工作限定在入口任务，保留�
 表中描述调用方业务事务。中性主域身份登记和已预约 HTTP 配额不随该事务回滚，账号、限速策略、业务数据和发布事实仍由表中边界控制。
 
 `completed`、`skipped`、`deferred` 都是正常返回，均提交 package 数据。`deferred` 由调用方安排重试：frontier 延后调度，显式请求保存下次执行时间并返回 pending。
-HTTP 配额不足时，`process_url` 与 periodic 立即抛出 `RateLimitDeferred`，不占用 worker 等待。未捕获的限流在 Cell 往返中保留类型和重试时间，宿主转为对应的 deferred 结果；periodic 据此延期且保留原间隔，不暂停包或触发脚本修复。此前已提交阶段保留，未完成事务回滚；真实脚本错误和执行超时仍进入原诊断流程。
+HTTP 配额不足时，`process_url` 与 periodic 立即抛出 `RateLimitDeferred`，不占用 worker 等待。未捕获的限流在 Cell 往返中保留类型和重试时间，宿主转为对应的 deferred 结果；periodic 据此延期且保留原间隔，不暂停包或触发脚本修复。此前已提交阶段保留，未完成事务回滚。
 
 默认 package 的 `process_url` 获取并保存原始响应，返回 `ProcessUrlResult.completed(..., page=response)`。
 宿主消费可选的 `page: FetchedResponse`，完成解压/解析、页面特征与价值评估、网页及资源链接提交；
@@ -270,15 +270,17 @@ Pipe EOF、异常退出或无效消息同样进入本次调用的清理路径，
 
 ## 运行错误处置
 
-生产 Runtime 在最外层任务事务退出、释放 FIFO 执行位置之前，将未处理异常及调用的 entry/function、URL/URL ID、
-错误类型、消息、traceback 和 source revision 保存到 `LlmJob.runtime_error`，立即排队或合并到已有未完成 workflow。
+生产 Runtime 在最外层任务事务退出、释放 FIFO 执行位置之前，对未知脚本异常和进程崩溃发起诊断。
+非零包将故障分类、调用的 entry/function、URL/URL ID、错误类型、消息、traceback、source revision 和可用的进程退出信息
+保存到 `AuthoringWorkflow.runtime_error`，立即排队或合并到已有未完成 workflow。
 保留首次错误证据，不受成功/失败次数阈值限制，也不消耗阈值自动生成次数。跨包调用错误若未被处理，随外层任务
 进入诊断，避免另开诊断事务等待尚未结束的父事务；validation/prepare 的错误仍走候选验证和发布错误流程。
 主动取消、drain、不可用或 revision 改变不触发新的运行错误诊断。
 
 非零 package 设置 `runtime_paused=true`，故障只交给同目标包的 writer；没有 writer 时创建包级 repair。
 apex 可作为诊断上下文，但不决定包级暂停或修复资格。所有绑定域名及无 apex 的定时任务都读取同一包状态。
-package 0 的已知网络/解压错误不送 LLM；未知错误完整保存在 `runtime_failure_events`，按一小时窗口批量创建原位修复任务。
+所有包的已知网络错误（含 HTTP 读超时）和正文解压错误只结算本次失败。package 0 的未知脚本异常和进程崩溃
+保存在 `runtime_failure_events`，按一小时窗口批量创建原位修复任务。
 该表只服务默认包，不保存恒为 0 的 package_id。诊断证据流式按错误签名（异常类型与最内层帧）聚合，
 每组保留计数、起止时间和两条限长 traceback 样本，全部事件可用证据中的 `evidence_query` 读取。
 批次排队时由 writer 进入 waiting，drain 完成后进入 modifying；没有可用 apex 也能诊断。
@@ -287,7 +289,7 @@ package 0 的已知网络/解压错误不送 LLM；未知错误完整保存在 `
 `timeout` 只预算取得 FIFO 执行权后的执行；`deadline_monotonic` 单独限制包含排队的整个调用，嵌套调用继承父取消。
 排队时到期只释放/保留待办，不建立 Capture、失败计数或诊断记录。已开始脚本的执行超时会结算失败：
 已有本次 Capture 标错并保留原始 Artifact；未归档则建失败 Capture（有正文则保留）；复用的历史成功 Capture 不改写。
-主域 failure_count 由 receipt 结算一次，调用方不重复累计。整个运行时期限耗尽仍属于未知诊断，不等同于已知 HTTP 网络超时。
+主域 failure_count 由 receipt 结算一次，调用方不重复累计。运行时将执行超时作为 `timeout` 写入调用退出诊断日志。
 
 LLM 获得实际错误后可以：
 
@@ -301,7 +303,8 @@ LLM 获得实际错误后可以：
 ## URL、discovery、Learning 与 frontier
 
 URL 使用唯一 `canonical_wire_url` identity。GET 的冷身份存入 `get_urls`，processing、fetch、suppression 和 score
-保存在对应 state。默认 `process_url` 返回 `ProcessUrlResult`；completed 增加 apex success，失败增加 failure，
+保存在对应 state。默认 `process_url` 返回 `ProcessUrlResult`。completed 增加 URL 的处理完成次数，
+同时观察到 HTTP 2xx 时才增加 apex success。站点处理失败增加 failure，
 skipped/deferred/cancel 不增加这两个计数。计数与自动 authoring 判断在调用方同一短事务内、apex 行锁下完成。
 
 自动策略默认使用 `5 * success + 1 * failure` 和阈值 `50,200,500`。只有自动创建增加 automatic count；人工 job
@@ -426,6 +429,4 @@ action 的超时保留 504 + `action_outcome_indeterminate`，Cell/宿主/结算
 Package 0 首次修复发布前使用 `deployment`，应用取得 leadership 后在启动时重新物化文件；该 revision 的静态响应使用 `no-store` 且不发送 ETag。
 修复发布后使用数据库记录的 Git OID，与其他 package 共用 revision 与缓存规则。
 
-SDK 的 HTML、JSON、text 默认管线和
-[Template Tree](template-tree-codec-contract-reference.md) 仍可按需使用。Template Tree 提供 HTML template
-归纳、抽取、render 与 drift 检查；它既不替代 Capture，也不定义 package source revision。
+SDK 的 HTML、JSON、text 默认管线仍可按需使用。

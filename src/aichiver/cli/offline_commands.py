@@ -59,12 +59,19 @@ def run_reset_local_schema(args: Namespace) -> None:
 
 
 def _bootstrap(connection: Connection) -> dict[str, object]:
+    """Create the schema on an empty database, then seed its required rows."""
+    from sqlalchemy import inspect
+
     from aichiver.archive.artifacts.factory import build_artifact_storage
     from aichiver.db.bootstrap import bootstrap_database
+    from aichiver.db.models import SiteAiPackage
+    from aichiver.db.schema import create_schema
     from aichiver.db.session import SessionLocal
-    from aichiver.infra.database_maintenance import migration_bootstrap_lock
 
-    with migration_bootstrap_lock(connection), SessionLocal() as db:
+    if not inspect(connection).has_table(SiteAiPackage.__tablename__):
+        create_schema(connection)
+    connection.commit()
+    with SessionLocal() as db:
         return bootstrap_database(db, storage=build_artifact_storage())
 
 

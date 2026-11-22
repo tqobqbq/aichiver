@@ -166,7 +166,7 @@ def test_application_owns_one_runtime_and_releases_runs_resources_and_leadership
             assert lexicon_path.with_name("lexicon.json.rejected").read_bytes() == saved_lexicon
             resources.keyword_matcher.review("delta", "pin")
         else:
-            assert resources.keyword_matcher.snapshot().domain_terms == ("watershed",)
+            assert "watershed" in resources.keyword_matcher.snapshot().approved_terms
         enabled = learning_state == "enabled"
         assert resources.learning.enabled is enabled
         assert (resources.label_sampler is not None) is (enabled and not console_only)
@@ -252,7 +252,7 @@ def test_application_owns_one_runtime_and_releases_runs_resources_and_leadership
         assert refreshes == [resources.keyword_matcher, replacement.keyword_matcher]
         assert policy_reads == [None, None]
         if rejected_lexicon:
-            assert replacement.keyword_matcher.snapshot().domain_terms == ("delta",)
+            assert "delta" in replacement.keyword_matcher.snapshot().approved_terms
             assert lexicon_path.with_name("lexicon.json.rejected").read_bytes() == saved_lexicon
         assert len(runtimes) == 2
         assert replacement.package_runtime is not runtime

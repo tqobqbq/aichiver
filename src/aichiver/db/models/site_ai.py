@@ -120,8 +120,8 @@ class SiteAiPackage(Base):
         ),
     )
 
-    # Bootstrap consumes 0 for the default package before normal allocation.
-    id: Mapped[int] = surrogate_id(SignedInt32)
+    # Bootstrap inserts the default package 0; generated packages start at 1.
+    id: Mapped[int] = surrogate_id(SignedInt32, start=1)
     current_commit_oid: Mapped[str | None] = mapped_column(
         String(64),
         nullable=True,

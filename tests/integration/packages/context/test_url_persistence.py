@@ -133,9 +133,9 @@ def test_discovery_reuses_verified_identities_before_persisting_new_urls(
     persisted = []
     original = context_urls.get_or_create_urls
 
-    def record_creations(db, creations):
+    def record_creations(db, creations, **options):
         persisted.extend(item.identity.canonical_url for item in creations)
-        return original(db, creations)
+        return original(db, creations, **options)
 
     monkeypatch.setattr(context_urls, "get_or_create_urls", record_creations)
     with postgres_session_factory() as db:
@@ -147,8 +147,10 @@ def test_discovery_reuses_verified_identities_before_persisting_new_urls(
     assert persisted == creating
     assert [item.url_id for item in result.submissions[:2]] == [item.url_id for item in saved]
     assert [item.outcome for item in result.submissions] == ["existing"] * 2 + ["inserted"] * len(creating)
+    reads = [statement for statement in statements if statement.lstrip().startswith("SELECT")]
+    # URLs just read as absent are inserted without a second identity lookup.
+    assert sum("FROM get_urls" in statement for statement in reads) == 1, reads
     if not include_new:
-        reads = [statement for statement in statements if statement.lstrip().startswith("SELECT")]
         # Admission reads current routing state, not a second copy of URL identity.
         routing_reads = [statement for statement in reads if "JOIN site_ai_packages" in statement]
         assert len(routing_reads) == 1

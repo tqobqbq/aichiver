@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from site_package_sdk import FrontendActionResult, RenderResult
 from aichiver.api.app import create_app
 from aichiver.api.deps import db_session
+from aichiver.config import Settings
 from aichiver.db.models import SiteAiPackage
 from aichiver.packages.frontend.materialize import (
     FRONTEND_BASE_PLACEHOLDER,
@@ -119,7 +120,9 @@ def _fixture(
     )
     package_runtime = _PackageRuntime(db, runtime_failure)
     runtime = FrontendRuntime(package_zero=deployment, storage=storage)
-    app = create_app()
+    app = create_app(settings=Settings(
+        _env_file=None, app_origin="http://localhost:8000", enforce_write_origin=True,
+    ))
     app.state.resources = SimpleNamespace(frontend_runtime=runtime, package_runtime=package_runtime)
 
     def override_db():

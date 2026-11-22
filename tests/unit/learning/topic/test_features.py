@@ -34,19 +34,16 @@ def test_page_features_are_content_only_and_deterministic() -> None:
     assert first_extraction.has_sufficient_label_evidence is True
 
 
-@pytest.mark.parametrize("text,approved,negative,domain", [
-    ("River archive and flood plain; casinos are separate.", ("ＲＩＶＥＲ", "flood  plain"), ("casino",), ("archive",)),
-    ("福沢祐巳と小笠原祥子の物語。", ("福沢祐巳",), ("無関係",), ("小笠原祥子",)),
-    ("C++ and cafe\u0301 articles explain naïve tokenization.", (" C++ ", "CAFÉ"), ("spam",), ("naïve",)),
+@pytest.mark.parametrize("text,approved,negative", [
+    ("River archive and flood plain; casinos are separate.", ("ＲＩＶＥＲ", "flood  plain"), ("casino",)),
+    ("福沢祐巳と小笠原祥子の物語。", ("福沢祐巳",), ("無関係",)),
+    ("C++ and cafe\u0301 articles explain naïve tokenization.", (" C++ ", "CAFÉ"), ("spam",)),
 ])
-def test_prepared_vocabulary_matches_content_across_languages(text, approved, negative, domain):
-    vocabulary = KeywordMatcherSnapshot(
-        version="prepared", approved_terms=approved, negative_terms=negative, domain_terms=domain,
-    )
+def test_prepared_vocabulary_matches_content_across_languages(text, approved, negative):
+    vocabulary = KeywordMatcherSnapshot(version="prepared", approved_terms=approved, negative_terms=negative)
     document = f"<main><p>{text}</p></main>"
     result = extract_vocabulary_page_features(document, vocabulary)
-    assert result.keyword_matches
-    assert result.domain_terms
+    assert [match.kind for match in result.keyword_matches] == ["approved"] * len(approved)
 
 
 @pytest.mark.parametrize("oversize", [False, True])
@@ -71,8 +68,8 @@ def test_full_tree_reuse_preserves_the_learning_source_limit(monkeypatch, oversi
 
 
 def test_unencodable_page_text_keeps_matching_valid_vocabulary():
-    extraction = extract_page_features("alpha \udcff beta gamma", domain_terms=("beta",))
-    assert extraction.domain_terms == ("beta",)
+    extraction = extract_page_features("alpha \udcff beta gamma", approved_terms=("beta",))
+    assert extraction.keyword_matches == (PageKeywordMatch("beta", "approved", 1),)
 
 
 @pytest.mark.parametrize("text", [
@@ -87,7 +84,7 @@ def test_complete_unspaced_articles_have_sufficient_label_evidence(text: str) ->
     assert extraction.token_count >= 5
 
 
-def test_keyword_and_domain_views_share_one_match(monkeypatch):
+def test_approved_and_negative_terms_share_one_match(monkeypatch):
     from aichiver.learning.topic import features as module
 
     counts = module._term_occurrence_counts_normalized
@@ -100,10 +97,9 @@ def test_keyword_and_domain_views_share_one_match(monkeypatch):
     monkeypatch.setattr(module, "_term_occurrence_counts_normalized", counted)
     result = extract_page_features(
         '<p>Aurora aurora and unrelated casino content.</p>',
-        approved_terms=("Aurora",), negative_terms=("casino",), domain_terms=("aurora", "content"),
+        approved_terms=("Aurora",), negative_terms=("casino",),
     )
     assert len(calls) == 1
-    assert result.domain_terms == ("content",)
     assert result.keyword_matches == (
         PageKeywordMatch("aurora", "approved", 2), PageKeywordMatch("casino", "negative", 1),
     )
@@ -292,26 +288,25 @@ def test_keyword_matching_reuses_every_readable_word(monkeypatch):
     monkeypatch.setattr(module, "_term_occurrence_counts_normalized", counted)
     result = extract_page_features(
         "filler " * 5000 + "late sentinel",
-        approved_terms=("late sentinel",), domain_terms=("sentinel",),
+        approved_terms=("late sentinel",),
     )
     assert len(supplied_words) == 1
     assert len(supplied_words[0]) == result.token_count == 5002
     assert [word.value for word in supplied_words[0][-2:]] == ["late", "sentinel"]
     assert result.keyword_matches == (PageKeywordMatch("late sentinel", "approved", 1),)
-    assert result.domain_terms == ("sentinel",)
 
 
-@pytest.mark.parametrize("text,approved,negative,domain", [
-    ("Ｒｉｖｅｒ archive and flood plain; casinos are separate.", ("river", "flood plain"), ("casino",), ("archive",)),
-    ("福沢祐巳と小笠原祥子の物語。𠀀𠀁の資料もあります。", ("福沢祐巳",), ("無関係",), ("小笠原祥子",)),
-    ("ภาษาไทยเป็นภาษาที่มีคำศัพท์หลายรูปแบบ", ("ภาษาไทย",), ("spam",), ("คำศัพท์",)),
-    ("C++ and café articles explain naïve tokenization.", ("c++", "café"), ("spam",), ("naïve",)),
+@pytest.mark.parametrize("text,approved,negative", [
+    ("Ｒｉｖｅｒ archive and flood plain; casinos are separate.", ("river", "flood plain"), ("casino",)),
+    ("福沢祐巳と小笠原祥子の物語。𠀀𠀁の資料もあります。", ("福沢祐巳",), ("無関係",)),
+    ("ภาษาไทยเป็นภาษาที่มีคำศัพท์หลายรูปแบบ", ("ภาษาไทย",), ("spam",)),
+    ("C++ and café articles explain naïve tokenization.", ("c++", "café"), ("spam",)),
 ])
-def test_token_reuse_preserves_multilingual_extraction(monkeypatch, text, approved, negative, domain):
+def test_token_reuse_preserves_multilingual_extraction(monkeypatch, text, approved, negative):
     from aichiver.learning.topic import features as module
 
     document = f"<main><p>{text}</p></main>"
-    options = {"approved_terms": approved, "negative_terms": negative, "domain_terms": domain}
+    options = {"approved_terms": approved, "negative_terms": negative}
     reused = extract_page_features(document, **options)
     count_terms = module._term_occurrence_counts_normalized
     with monkeypatch.context() as previous:

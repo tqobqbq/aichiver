@@ -76,7 +76,6 @@ def _page_evidence(features: PageFeatureExtraction | None) -> dict[str, object] 
             "is_probably_readable": dom.is_probably_readable,
             "paragraph_count": dom.paragraph_count,
             "content_block_count": dom.content_block_count,
-            "candidate_content_block_count": dom.candidate_content_block_count,
             "template_noise_ratio": dom.template_noise_ratio,
             "region_counts": dict(dom.region_counts),
             "language": dom.language,

@@ -54,14 +54,13 @@ AICHIVER_DATABASE_URL=postgresql+psycopg://aichiver_app:change-me@localhost:5432
 AICHIVER_DATABASE_OWNER_ROLE=aichiver_owner
 AICHIVER_LOCAL_ARTIFACT_ROOT=.artifacts
 AICHIVER_APP_ORIGIN=http://localhost:8000
-AICHIVER_REPLAY_ORIGIN=http://replay.localhost:8000
-AICHIVER_PACKAGE_RENDER_ORIGIN=http://package-render.localhost:8000
 ```
 
 Package 0 首次原位修复发布前的 revision 为 `deployment`，不计算部署源码摘要；修复发布后使用数据库中的 commit OID。
 部署目录由应用版本管理，生成修复发布到独立候选和 Git 源码存储；发布应用或 SDK 新代码后重启服务。
 
-三个 origin 必须不同；package static/action frontend 与 operator console 共用 APP origin。反向代理应保留 Host、
+归档回放与 package render 的 payload 由同一地址在沙箱 iframe 内提供，不需要额外 origin；package static/action frontend 与
+operator console 共用 APP origin。反向代理应保留 Host、
 scheme、raw path 和 query，避免改变嵌入 URL 的 `%2F`、`%23` 或 `//` 身份。
 归档列表支持 4096 字符的搜索，游标携带精确筛选条件。部署反向代理时，请求行需能容纳最长约 72 KiB 的编码 URL；本机服务与开发代理为请求头部预留 96 KiB。
 
@@ -86,15 +85,14 @@ packfile、package resources 和仍可访问的 frontend release 文件。源码
 在服务停止时执行：
 
 ```bash
-make local-migrate
 make local-bootstrap
 make local-gate
 make frontend-build
 make local-serve
 ```
 
-唯一 migration 为 `0001_fresh_schema`。bootstrap 建立 active Package 0、authoring policy 和 Artifact/packfile
-sentinel。bootstrap/reset 通过 coordinator leadership 确认服务未运行；migration 使用独立的维护互斥。
+schema 由 ORM metadata 经 `db/schema.py:create_schema` 直接创建，没有迁移链。bootstrap 在空库上先建表，再建立
+active Package 0、authoring policy 和 Artifact/packfile sentinel。bootstrap/reset 通过 coordinator leadership 确认服务未运行。
 
 `serve` 使用官方 `aichiver.app:app`，一个 Uvicorn worker 同时提供 HTTP API、常驻 frontier/periodic 调度及独立 workflow
 线程，拥有唯一 AppResources 和 PackageRuntime。第二个连接同一数据库的 serve 或多 worker 配置会被拒绝。
@@ -187,7 +185,8 @@ CREATE DATABASE aichiver_test OWNER aichiver_test;
 REVOKE ALL ON DATABASE aichiver_test FROM PUBLIC;
 ```
 
-交互设置密码，并在 `.env.local` 中配置测试入口后运行 `make test-integration`。fixture 清理其创建的隔离数据库和角色，
+交互设置密码后运行 `make test-integration`。该目标优先使用环境中的 `AICHIVER_TEST_POSTGRES_URL`，
+未设置时只从 `.env.local` 导入这一项。fixture 清理其创建的隔离数据库和角色，
 不能用应用库自身替代测试库。缺少入口或必要权限时显式 integration 失败；skip 不能当作验证通过。
 
 需要丢弃尚未投入使用的开发 schema 时，先停止 serve，然后明确执行：

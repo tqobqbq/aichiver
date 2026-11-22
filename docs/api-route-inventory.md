@@ -83,7 +83,6 @@ GET    /package-render/{capture_kind}/{capture_id}
 GET    /package-render/{capture_kind}/{capture_id}/document
 GET    /redoc
 GET    /render/{timestamp_text}/{original_url:path}
-POST   /render/{timestamp_text}/{original_url:path}
 GET    /replay/render/{timestamp_text}/{original_url:path}
 POST   /replay/render/{timestamp_text}/{original_url:path}
 GET    /{spa_path:path}

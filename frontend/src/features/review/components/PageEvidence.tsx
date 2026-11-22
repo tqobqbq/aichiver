@@ -72,7 +72,6 @@ export const PageEvidence = ({ item, blind }: { item: TopicReviewItem; blind: bo
         <div><dt>Probably readable</dt><dd>{item.page_evidence.dom.is_probably_readable ? 'Yes' : 'No'}</dd></div>
         <div><dt>Paragraphs</dt><dd>{item.page_evidence.dom.paragraph_count}</dd></div>
         <div><dt>Content blocks</dt><dd>{item.page_evidence.dom.content_block_count}</dd></div>
-        <div><dt>Candidate blocks</dt><dd>{item.page_evidence.dom.candidate_content_block_count}</dd></div>
         <div><dt>Template noise</dt><dd>{formatPercent(item.page_evidence.dom.template_noise_ratio)}</dd></div>
         <div><dt>Language</dt><dd>{item.page_evidence.dom.language ?? 'Unknown'}</dd></div>
         {Object.entries(item.page_evidence.dom.region_counts).map(([region, count]) => (

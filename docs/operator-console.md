@@ -9,14 +9,9 @@
 常驻 frontier/periodic coordinator、workflow 和唯一 PackageRuntime；在线 CLI 通过 HTTP 使用这些资源。
 服务启动先取得数据库 leadership，不能额外启动独立在线 coordinator。
 
-浏览器使用三个不同的 origin：
-
-- `APP_ORIGIN`：控制台、package frontend 和分享 replay wrapper；
-- `REPLAY_ORIGIN`：iframe 内的归档 payload；
-- `PACKAGE_RENDER_ORIGIN`：package render namespace。
-
-它们可以指向同一 ASGI 进程，但任意两个 origin 的 scheme/host/port 组合必须不同。部署应使用可信网络和反向代理认证，并保留 Host、scheme、
-raw path 与 query。三个 origin 的 DNS/TLS 配置见启动文档。
+浏览器只使用 `APP_ORIGIN` 一个地址：控制台、package frontend、回放与 package render 的 wrapper 都在其上；归档 payload
+（`/replay/render/…`）和 package render 结果（`/package-render/…/document`）由同一地址提供，运行在 wrapper 的沙箱 iframe 内
+（opaque origin，见[安全边界](security.md)）。部署应使用可信网络和反向代理认证，并保留 Host、scheme、raw path 与 query。
 
 ## 六个页面
 
@@ -138,7 +133,7 @@ Capture 完成时间由 ID 高位解码，低位 duration tick 只用于近似�
 
 POST 没有独立分享页面。Replay 中的 POST 按 URL、Content-Type 和规范化 request bytes 查找历史 capture。
 持久 Content-Type 末尾的裸 `; boundary` 是内部身份 marker，不应当作原始 HTTP header 发送。
-HTML/CSS/module 和常见动态请求改写到 REPLAY origin；缺失归档资源返回本地错误，不回源。
+HTML/CSS/module 和常见动态请求改写到本地址的 `/replay/render/`；缺失归档资源返回本地错误，不回源。
 
 ## Crawl 与调度
 
@@ -336,9 +331,10 @@ LLM 标注审计单独保存到 package store 状态目录的 `label-usage.jsonl
 人工标签、LLM batch 和术语决定使用严格请求模型；
 错误字段或类型返回 422，数组或对象等错误输入不会进入业务处理。
 
-术语决定接受 `pin/veto/clear`；统计达标的领域词自动启用，人工固定与否决仍受容量约束。
-列表返回全部人工决定，包括已无支持的词；`limit` 只限制未决定词，未决定词中 active 优先，然后沿用原排序。
-页面分别显示人工决定数与已显示/总未决定数（`candidate_total`），不提供搜索，也不承诺超过 limit 的 active 未决定词全部可见。
+术语决定接受 `pin/veto/clear`；人工 pin 的词和后续标签证据达标的自动候选作为主题关键词启用（链接文本或 URL 命中即准入，
+并计入页面 keyword score），veto 的词不启用；启用词受 matcher 容量约束，pin 优先。
+列表返回全部人工决定，包括已无证据的词；`limit` 只限制自动候选，按证据强弱排序。
+页面分别显示人工决定数与已显示/总自动候选数（`candidate_total`），不提供搜索。
 八项词项统计都按两位小数显示；一项决定及其后续刷新完成前，所有术语行的操作都保持禁用。
 
 Learning Status 读取服务已加载的 policy、各 head 持久 checkpoint header 和 SweepState，显示 lineage/schema/calibration、计数和
@@ -359,6 +355,7 @@ AppResources 组装页面 provider，手动标注与自动标注分别读取对�
 新词仅由有效正例标签提出，优先完整引用标题和完整词单元；发现当次不进入后续命中/曝光。
 自动候选要求后续正例命中至少2次、后续负例曝光至少8次，且Wilson保守差值为正；该分数是排序启发式，不是置信概率。
 界面显示来源、发现次数、正负后续命中/曝光、比例及差值，未有某类曝光时显示No data；人工仍使用pin/veto/clear调整。
+自动候选在界面标为 Enabled：它与 pin 的词一起进入发布的关键词快照，下一次 package 调用起生效。
 
 术语标签独立于页面分类模型。同 Capture 仅首次持久化结果为有效分类时计入术语证据；其他 Capture 或 URL 的重复正文可以分别贡献观察。
 
@@ -374,7 +371,7 @@ make local-gate
 make local-readiness
 ```
 
-Frontend 未构建时先运行 build；replay iframe 失败时核对三个 origin 与代理转发；归档资源 404 时核对 Capture/Artifact。
+Frontend 未构建时先运行 build；replay iframe 失败时核对代理是否原样转发 Host、raw path 与 query；归档资源 404 时核对 Capture/Artifact。
 Site AI 审核 409 时刷新 job，核对审核权、candidate commit 与 review epoch 后重新决定；页面主题标注 409 时重新读取当前 Capture 证据，
 不能直接重放旧判断。Job 不推进时查看共享 coordinator/workflow 状态、authoring preflight、current commit、
 claim epoch 与 source export；不要依靠目录 mtime 猜测成功。

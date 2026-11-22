@@ -99,7 +99,7 @@ describe('page review evidence and shared detail', () => {
     expect(screen.queryByText('high-epistemic')).not.toBeInTheDocument();
     expect(screen.queryByText('archive')).not.toBeInTheDocument();
     const dom = screen.getByRole('region', { name: 'DOM evidence' });
-    for (const text of ['Probably readable', 'Paragraphs', 'Content blocks', 'Candidate blocks', 'Template noise', 'Language', 'main regions', 'navigation regions']) {
+    for (const text of ['Probably readable', 'Paragraphs', 'Content blocks', 'Template noise', 'Language', 'main regions', 'navigation regions']) {
       expect(within(dom).getByText(text)).toBeVisible();
     }
     expect(within(dom).getByText('10%')).toBeVisible();

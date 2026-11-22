@@ -73,10 +73,11 @@ def test_fresh_baseline_installs_exact_identity_sequences(
 
     assert status["status"] == "ready", status
     uncached = ("i", "d", 0, 0, 1)
+    reserved = ("i", "d", 1, 0, 1)  # bootstrap inserts row 0 explicitly
     with postgres_engine.begin() as connection:
         assert _owned_sequence_policy(connection) == {
             "apex_domains.id": uncached,
-            "artifact_files.id": uncached,
+            "artifact_files.id": reserved,
             "content_type_codes.id": uncached,
             "capture_requests.id": uncached,
             "runtime_failure_events.id": uncached,
@@ -87,7 +88,7 @@ def test_fresh_baseline_installs_exact_identity_sequences(
             "llm_conversations.id": uncached,
             "llm_conversation_messages.id": uncached,
             "post_urls.id": ("i", "d", 0, 0, 1024),
-            "site_ai_packages.id": uncached,
+            "site_ai_packages.id": reserved,
         }
         assert connection.scalar(
             sa.text(
@@ -99,13 +100,13 @@ def test_fresh_baseline_installs_exact_identity_sequences(
             sa.text(
                 "INSERT INTO artifact_files (written_bytes) VALUES (0) RETURNING id"
             )
-        ) == 0
+        ) == 1
         assert connection.scalar(
             sa.text("INSERT INTO site_ai_packages DEFAULT VALUES RETURNING id")
-        ) == 0
+        ) == 1
 
 
-def test_all_fresh_identity_sequences_allocate_zero_then_one(
+def test_all_fresh_identity_sequences_allocate_from_their_declared_start(
     postgres_database_engine: sa.Engine,
 ) -> None:
     with postgres_database_engine.begin() as connection:
@@ -113,5 +114,6 @@ def test_all_fresh_identity_sequences_allocate_zero_then_one(
             if "id" not in table.c or table.c.id.identity is None:
                 continue
             statement = sa.text("SELECT nextval(pg_get_serial_sequence(:table_name, 'id'))")
-            for expected in (0, 1):
+            start = table.c.id.identity.start
+            for expected in (start, start + 1):
                 assert connection.scalar(statement, {"table_name": table.name}) == expected, table.name

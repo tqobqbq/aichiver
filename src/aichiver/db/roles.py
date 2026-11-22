@@ -20,12 +20,6 @@ def quoted_database_role(value: object) -> str:
     return f'"{role}"'
 
 
-def set_sqlalchemy_owner_role(connection: Any, owner_role: str) -> None:
-    """Make objects created through an application connection share one owner."""
-
-    connection.exec_driver_sql(f"SET ROLE {quoted_database_role(owner_role)}")
-
-
 def set_dbapi_owner_role(
     dbapi_connection: Any,
     _connection_record: Any,
@@ -51,6 +45,5 @@ def set_dbapi_owner_role(
 __all__ = [
     "quoted_database_role",
     "set_dbapi_owner_role",
-    "set_sqlalchemy_owner_role",
     "validate_database_role_name",
 ]

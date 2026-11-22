@@ -14,7 +14,7 @@ from aichiver.artifact_identity import (
     artifact_content_hash,
     artifact_size_bytes,
 )
-from aichiver.artifact_locator import artifact_file_id, artifact_offset
+from aichiver.artifact_locator import unpack_artifact_id
 from aichiver.db.enums import GetUrlErrorKind, UrlKind
 from aichiver.db.models.base import (
     Base,
@@ -31,8 +31,8 @@ class ArtifactFile(Base):
 
     written_bytes: Mapped[int] = mapped_column(SignedInt64, default=0, nullable=False)
     # File numbers are packed into non-negative Artifact locators. Bootstrap
-    # consumes file 0; subsequent files count upward from 1.
-    id: Mapped[int] = surrogate_id(SignedInt32)
+    # inserts file 0; generated files count upward from 1.
+    id: Mapped[int] = surrogate_id(SignedInt32, start=1)
 
 
 class Artifact(Base):
@@ -53,11 +53,11 @@ class Artifact(Base):
 
     @property
     def file_id(self) -> int:
-        return artifact_file_id(self.id)
+        return unpack_artifact_id(self.id)[0]
 
     @property
     def offset(self) -> int:
-        return artifact_offset(self.id)
+        return unpack_artifact_id(self.id)[1]
 
     @property
     def size_bytes(self) -> int:

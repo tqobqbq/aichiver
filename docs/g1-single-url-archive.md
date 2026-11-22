@@ -96,8 +96,8 @@ URL 只有 `canonical_wire_url` 一种身份。GET key 为 `(full_domain_id, is_
 
 GET/POST 始终用 `CaptureRef(kind, id)` 区分。Capture ID 允许 0，浏览器 JSON 使用规范非负十进制字符串，避免精度损失。
 
-分享入口为 `{APP_ORIGIN}/render/{unix_second}/{canonical_wire_url}`。APP origin 的 wrapper 仅支持 GET，独立 REPLAY origin
-提供 payload。GET 按 URL 与目标时间选已存 Capture，归档 POST 表单仍可经 REPLAY origin 的 `/render/` 读取：
+分享入口为 `{APP_ORIGIN}/render/{unix_second}/{canonical_wire_url}`。wrapper 仅支持 GET，同地址的
+`/replay/render/…` 在沙箱 iframe 内提供 payload。GET 按 URL 与目标时间选已存 Capture，归档 POST 表单经 `/replay/render/` 读取：
 匹配规范 Content-Type 和完整 request bytes，必须提供 Content-Type，流式请求正文上限同为 1 MiB。
 这条归档读取路径豁免 APP 写入 Origin 检查，不向源站再次发送 POST；它与禁止自动重试不确定的实时 Capture POST 是不同含义。
 HTML/CSS/JavaScript 资源重写到归档读取路径，缺失或损坏的 graph 返回失败，不回源。

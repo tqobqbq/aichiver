@@ -190,10 +190,6 @@ def test_every_persisted_time_point_uses_project_second() -> None:
     assert defaults == {"topic_page_labels.created_at", "runtime_failure_events.occurred_at", "capture_requests.created_at"}
 
 
-def test_generic_soft_delete_columns_are_absent() -> None:
-    assert all("is_deleted" not in table.c for table in Base.metadata.tables.values())
-
-
 def test_every_integer_column_has_its_reviewed_signed_width() -> None:
     actual = {integer_type: set() for integer_type in EXPECTED_SIGNED_INTEGER_COLUMNS}
     for table in Base.metadata.sorted_tables:

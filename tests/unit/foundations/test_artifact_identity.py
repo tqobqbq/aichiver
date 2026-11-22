@@ -19,9 +19,7 @@ from aichiver.artifact_locator import (
     ARTIFACT_FILE_ID_BITS,
     ARTIFACT_OFFSET_BITS,
     ARTIFACT_OFFSET_LIMIT,
-    artifact_file_id,
     artifact_id_wire,
-    artifact_offset,
     pack_artifact_id,
     unpack_artifact_id,
 )
@@ -139,8 +137,6 @@ def test_artifact_id_has_exact_23_40_bit_layout() -> None:
 
     assert artifact_id == (file_id << ARTIFACT_OFFSET_BITS) | offset
     assert unpack_artifact_id(artifact_id) == (file_id, offset)
-    assert artifact_file_id(artifact_id) == file_id
-    assert artifact_offset(artifact_id) == offset
 
 
 def test_all_zero_artifact_locator_is_valid() -> None:

@@ -48,29 +48,6 @@ def test_parser_includes_readiness_snapshot_command() -> None:
     assert args.command == "readiness-snapshot"
 
 
-def test_parser_excludes_retired_commands(capsys) -> None:
-    parser = build_parser()
-
-    for command in (
-        "frontier-loop",
-        "ai-response-cache-maintenance",
-        "ai-response-cache-clear",
-        "background-maintenance-daemon",
-        "codec-hot-path-profile",
-        "generate-secret-key",
-        "script-doctor",
-        "mine-topic-terms-content",
-    ):
-        try:
-            parser.parse_args([command])
-        except SystemExit as exc:
-            assert exc.code == 2
-        else:  # pragma: no cover - assertion clarity
-            raise AssertionError(f"legacy command {command!r} is still registered")
-
-    assert "invalid choice" in capsys.readouterr().err
-
-
 def test_parser_run_topic_has_bounded_product_parameters() -> None:
     parser = build_parser()
 

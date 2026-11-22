@@ -15,7 +15,7 @@ from aichiver.authoring.runtime_failures import runtime_failure_handler
 from aichiver.authoring.state import STATE_SUCCEEDED
 from aichiver.db.enums import ApexDomainStatus
 from aichiver.db.models import ApexDomain, AuthoringWorkflow, RuntimeFailureEvent, SiteAiPackage
-from aichiver.packages.contracts import Invocation, PackageCallFailed
+from aichiver.packages.contracts import Invocation, PackageCallFailed, PackageCellCrashed
 from aichiver.packages.source.contracts import RuntimeSnapshot
 from site_package_sdk import ProcessUrlRequest
 
@@ -256,6 +256,7 @@ def test_unknown_runtime_failure_keeps_detailed_evidence_without_immediate_job(f
     with failure_store() as db:
         event = db.scalars(select(RuntimeFailureEvent)).one()
         assert event.context == {
+            "category": "unknown", "exit_diagnostic": None,
             "type": "AssertionError", "message": "ordering violated", "traceback": "complete remote traceback",
             "entry": "router", "function": "process_url", "url": request.url, "url_id": 7,
         }
@@ -266,7 +267,12 @@ def test_unknown_runtime_failure_keeps_detailed_evidence_without_immediate_job(f
         assert not db.get(SiteAiPackage, 0).runtime_paused
 
 
-def test_nonzero_package_keeps_its_existing_immediate_diagnosis_policy(failure_store, tmp_path):
+@pytest.mark.parametrize(("error", "diagnosis_category"), [
+    (PackageCallFailed("ReadTimeout", "timeout", "source frame"), None),
+    (PackageCallFailed("AssertionError", "ordering violated", "source frame"), "unknown"),
+    (PackageCellCrashed("cell exited"), "process_crash"),
+])
+def test_nonzero_package_immediate_diagnosis(failure_store, tmp_path, error, diagnosis_category):
     revision = "b" * 40
     with failure_store.begin() as db:
         db.add(SiteAiPackage(id=1, current_commit_oid=revision))
@@ -274,10 +280,14 @@ def test_nonzero_package_keeps_its_existing_immediate_diagnosis_policy(failure_s
     runtime_failure_handler(failure_store)(
         RuntimeSnapshot(1, tmp_path, revision),
         Invocation(1, "periodic", "refresh", {"apex_id": 1}),
-        PackageCallFailed("ReadTimeout", "timeout", "source frame"),
+        error,
     )
     with failure_store() as db:
-        job = db.scalars(select(AuthoringWorkflow)).one()
-        assert job.target_package_id == 1
-        assert db.get(SiteAiPackage, 1).runtime_paused
+        job = db.scalars(select(AuthoringWorkflow)).one_or_none()
+        assert db.get(SiteAiPackage, 1).runtime_paused is (diagnosis_category is not None)
         assert db.scalar(select(func.count()).select_from(RuntimeFailureEvent)) == 0
+        if diagnosis_category is None:
+            assert job is None
+        else:
+            assert job.target_package_id == 1 and job.generation_scene == "runtime_diagnosis"
+            assert json.loads(job.runtime_error)["category"] == diagnosis_category

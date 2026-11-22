@@ -118,7 +118,7 @@ def test_platform_protection_tracks_metadata(package_id: int) -> None:
     added = Table("test_new_platform_table", Base.metadata, schema="platform_test")
     try:
         full = _prompts(target_package_id=package_id).full
-        for name in (*Base.metadata.tables, "alembic_version"):
+        for name in Base.metadata.tables:
             assert json.dumps(name) in full
     finally:
         Base.metadata.remove(added)

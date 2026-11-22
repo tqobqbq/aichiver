@@ -8,7 +8,6 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from site_package_sdk import CaptureRef
-from aichiver.api.app import create_app
 from aichiver.api.deps import db_session
 from aichiver.api.archive import routes as archive_routes
 from aichiver.api.archive.history import _history_item
@@ -22,13 +21,6 @@ CAPTURE_ID_TEXT = "9007199254740993"
 CAPTURE_SECOND = PROJECT_EPOCH_UNIX_SECOND + 2_097_152
 ARTIFACT_ID = pack_artifact_id(8_192, 1)
 ARTIFACT_ID_TEXT = "9007199254740993"
-
-
-def test_standalone_capture_detail_route_is_removed() -> None:
-    app = create_app()
-    assert "/api/captures/{capture_kind}/{capture_id}" not in app.openapi()["paths"]
-    with TestClient(app) as client:
-        assert client.get(f"/api/captures/get/{CAPTURE_ID_TEXT}").status_code == 404
 
 
 def test_capture_serializers_preserve_bigint_and_keep_other_scalars_numeric() -> None:

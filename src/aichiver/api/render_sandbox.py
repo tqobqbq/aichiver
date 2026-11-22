@@ -11,7 +11,9 @@ def sandbox_headers(origin: str, *, forms: bool = False) -> dict[str, str]:
             f"img-src data: blob: {archive}; media-src data: blob: {archive}; font-src data: {archive}; "
             f"connect-src {archive}; frame-src {archive}; "
             f"form-action {form_action}; "
-            f"base-uri 'none'; object-src 'none'; frame-ancestors {origin}"
+            # No frame-ancestors: a sandboxed ancestor is opaque, so any value would block
+            # the frames nested inside an archived page.
+            "base-uri 'none'; object-src 'none'"
         ),
         "Access-Control-Allow-Origin": "*",
         "Cross-Origin-Resource-Policy": "cross-origin",

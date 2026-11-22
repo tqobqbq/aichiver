@@ -20,15 +20,6 @@ def test_spa_routes_refresh_without_swallowing_api_or_render_paths() -> None:
     assert missing_render.status_code == 404
 
 
-def test_replay_origin_exposes_only_render_namespace() -> None:
-    client = TestClient(create_app())
-
-    for path in ("/", "/archive", "/api/readiness", "/health", "/assets/missing.js"):
-        response = client.get(path, headers={"host": "replay.localhost:8000"})
-        assert response.status_code == 404, path
-        assert response.json() == {"detail": "not found"}
-
-
 def test_app_factory_uses_the_explicit_lifespan() -> None:
     events = []
 

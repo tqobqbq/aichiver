@@ -1,32 +1,19 @@
 from __future__ import annotations
 
-from pathlib import Path
-
 import sqlalchemy as sa
-from alembic import command
-from alembic.config import Config
 from sqlalchemy.engine import Connection
 
-from aichiver.db.schema import FINAL_SCHEMA_REVISION
-from aichiver.infra.database_maintenance import migration_bootstrap_lock
+from aichiver.db.schema import create_schema
 
 
 def reset_schema(connection: Connection) -> dict[str, object]:
-    with migration_bootstrap_lock(connection):
-        _drop_existing_tables(connection)
-        with connection.begin():
-            # Drop the old function after its dependent table defaults are gone.
-            connection.execute(sa.text("DROP FUNCTION IF EXISTS public.aichiver_project_second(timestamptz)"))
-            _upgrade_to_head(connection)
-    return {"status": "ready", "current_revision": FINAL_SCHEMA_REVISION}
-
-
-def _upgrade_to_head(connection: Connection) -> None:
-    project_root = Path(__file__).resolve().parents[3]
-    config = Config(str(project_root / "alembic.ini"))
-    config.set_main_option("script_location", str(project_root / "migrations"))
-    config.attributes["connection"] = connection
-    command.upgrade(config, "head")
+    """Drop every table of the current schema, then create the fresh one."""
+    _drop_existing_tables(connection)
+    with connection.begin():
+        # Drop the old function after its dependent table defaults are gone.
+        connection.execute(sa.text("DROP FUNCTION IF EXISTS public.aichiver_project_second(timestamptz)"))
+        create_schema(connection)
+    return {"status": "ready"}
 
 
 def _drop_existing_tables(connection: Connection) -> None:

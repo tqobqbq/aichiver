@@ -11,12 +11,6 @@ def normalize_url_score(value: int) -> float:
     return max(0, min(SCORE_MAX, value)) / SCORE_MAX
 
 
-def normalize_one_hop_score(value: int | None) -> float | None:
-    """Preserve unknown E1 as ``None`` and normalize every known value."""
-
-    return None if value is None else normalize_url_score(value)
-
-
 def clamp_unit_interval(value: float) -> float:
     return max(0.0, min(1.0, value))
 
@@ -37,7 +31,6 @@ __all__ = [
     "SCORE_MAX",
     "clamp_fixed_point",
     "clamp_unit_interval",
-    "normalize_one_hop_score",
     "normalize_url_score",
     "unit_to_url_score",
 ]

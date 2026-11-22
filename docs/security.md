@@ -64,24 +64,33 @@ baseline；停止前已确认的失败可以单独结算。未取得确认时不
 
 | 浏览器执行面 | Origin 与权限 |
 |---|---|
-| Archive replay | 独立 REPLAY origin，只提供已验证归档 payload；APP origin 返回 wrapper |
-| Package capture render | 独立 PACKAGE_RENDER origin，APP origin 返回 wrapper |
+| Archive replay | 与控制台同一地址：`/render/…` 返回 wrapper，`/replay/render/…` 提供已验证归档 payload |
+| Package capture render | 与控制台同一地址：`/package-render/{kind}/{id}` 返回 wrapper，`…/document` 提供渲染结果 |
 | Package static/action frontend | 与 operator console 同处 APP origin |
 
-统一 HTTP 入口先隔离 host：REPLAY origin 只允许 `/render/`，PACKAGE_RENDER origin 只允许 `/package-render/`；
-其余路径返回 404，包括 operator API。随后对所有非 `GET/HEAD/OPTIONS` 请求检查 `Origin`，不限于 `/api`：
-除 `/render/` 外，必须与本次应用工厂使用的 APP origin（`AICHIVER_APP_ORIGIN`）同源。缺失、`null`、跨源或带路径的
-Origin 返回 403；通用 detail 为 `request origin rejected`，frontend action 保留 `frontend_action_origin_rejected`，
-均带 `Cache-Control: no-store`。这些校验使用配置的 origin，不把请求的任意 `Host` 当作信任来源。
+归档与 package render 的 payload 只有一种隔离方式：wrapper 用 `sandbox="allow-scripts allow-forms"` 的 iframe 加载同地址
+payload，payload 响应自带 `Content-Security-Policy: sandbox …`，因此无论经 wrapper 还是被直接打开，文档都运行在 opaque
+origin：读不到控制台的 cookie、存储和 DOM，`Origin: null` 的请求只能访问 `/replay/render/`、`/package-render/` 与候选预览
+payload，访问其他路径一律 403。payload 的 CSP 把脚本、样式、图片、媒体、字体、连接、子 frame 和表单目标都限制在
+`/replay/render/` 之下，缺失的归档资源不回源。不需要为回放另配 host、DNS 或证书，FRP 等不固定外网地址下同样可用。
+
+opaque origin 的代价由浏览器决定：归档页面里的 cookie、localStorage/IndexedDB、Service Worker、从 URL 启动的
+Worker/SharedWorker 不可用；payload 不带 `frame-ancestors`，因为沙箱内的祖先文档是 opaque origin，任何取值都会拦掉归档页面
+自身嵌套的 frame。归档 payload 的 CORS 预检回显请求声明的头（归档脚本常带 `X-Requested-With` 等），这些头不参与选取数据。
+
+对所有非 `GET/HEAD/OPTIONS` 请求检查 `Origin`，不限于 `/api`：除 `/replay/render/` 与候选预览 payload 外，必须与本次应用
+工厂使用的 APP origin（`AICHIVER_APP_ORIGIN`）同源。缺失、`null`、跨源或带路径的 Origin 返回 403；通用 detail 为
+`request origin rejected`，frontend action 保留 `frontend_action_origin_rejected`，均带 `Cache-Control: no-store`。
+这些校验使用配置的 origin，不把请求的任意 `Host` 当作信任来源。
 
 `AICHIVER_ENFORCE_WRITE_ORIGIN` 默认为 `true`。部署显式设为 `false` 时，跳过上述写请求 Origin 校验，
-允许通过 FRP 的任意外网 Host/Origin 操作控制台、API 和 package frontend；请求体检查与独立 replay/render
-origin 的路由隔离仍生效。此模式的访问控制由部署入口负责。
+允许通过 FRP 的任意外网 Host/Origin 操作控制台、API 和 package frontend；请求体检查与沙箱 `Origin: null` 的拒绝仍生效。
+此模式的访问控制由部署入口负责。
 
-`/render/` 的写请求例外只用于归档 POST 表单回放，不允许访问 operator API，也不回源执行表单。APP origin 的 wrapper
-仍只接受 GET；真实 REPLAY origin 上的 POST 依照 Content-Type、原始请求体和时间匹配已存 Capture，另受请求体上限及
-直接文档导航限制。PACKAGE_RENDER origin 没有这项 POST 例外。Web 层继续提供 CSP、nosniff、referrer 和 frame policy；
-缺失归档资源不回源。GET/POST 使用 `CaptureRef(kind, id)`，浏览器大整数以 canonical decimal string 传递。
+`/replay/render/` 的写请求例外只用于归档 POST 表单回放，不允许访问 operator API，也不回源执行表单：POST 依照
+Content-Type、原始请求体和时间匹配已存 Capture，另受请求体上限限制；`/render/` 的 wrapper 只接受 GET。顶层直接导航到
+payload 的 GET 会 307 到 wrapper。Web 层继续提供 CSP、nosniff 和 referrer policy。GET/POST 使用 `CaptureRef(kind, id)`，
+浏览器大整数以 canonical decimal string 传递。
 
 同源 package frontend 可以携带 operator cookie、读取同源存储并访问 API，这是单用户可信运维面的既定权限。
 registered name 和 revision 是 locator，不是 credential；stale action/read 返回 409，撤销或过期静态 manifest 返回 410。
@@ -103,7 +112,7 @@ CLI 的 `AICHIVER_OPERATOR_AUTHORIZATION` 只转发给已有认证层，应用�
 | 入口 | 按字节计算的上限 | 超限响应 |
 |---|---|---|
 | `POST /api/archive/captures` 的 POST 采集 `body` | 字符串编码后的 UTF-8 字节不超过 1 MiB；不是字符数，也不是整个 JSON envelope 的长度 | 413 `POST capture body must not exceed 1 MiB`，在 submit 前拒绝 |
-| REPLAY origin 上 `POST /render/...` | 原始回放请求体不超过 1 MiB，与 Capture 入口共用 `MAX_CAPTURE_BODY_BYTES` | 413 `replay_post_body_too_large` |
+| `POST /replay/render/...` | 原始回放请求体不超过 1 MiB，与 Capture 入口共用 `MAX_CAPTURE_BODY_BYTES` | 413 `replay_post_body_too_large` |
 | `POST /frontend/{name}/_rev/{revision}/_action` | 整个 JSON 请求体不超过 1 MiB，保留独立的 action 上限 | 413 `frontend_action_body_too_large` |
 
 流式入口同时检查声明的 Content-Length 和实际逐块累积的字节数，缺失或低报长度不会放宽应用上限。
@@ -116,8 +125,8 @@ Content-Length 的协议语法由 HTTP parser 负责；应用不另建畸形头�
 | 状态 | 边界含义 |
 |---|---|
 | 400 | 非法 cursor、replay/render 身份语法、源码内容 offset/UTF-8 边界或 frontend action 的严格 JSON/shape 校验；不是所有请求形状错误的统一状态 |
-| 403 | APP Origin 拒绝，或 replay 的直接 payload 文档导航拒绝 |
-| 404 | 资源不存在、render 身份不匹配、黑名单 render，或独立 origin 的路径隔离 |
+| 403 | APP Origin 拒绝、沙箱 `Origin: null` 访问控制台路径，或 replay payload 的直接 POST 文档导航 |
+| 404 | 资源不存在、render 身份不匹配或黑名单 render |
 | 409 | 当前业务事实冲突：revision/binding、审核 commit/epoch、证据版本、并行任务或 coordinator 控制锁冲突 |
 | 413 | 流式请求体或声明的字节数超过该入口上限 |
 | 415 | 独立的媒体类型要求未满足；归档 POST replay 缺失 Content-Type 也属于此类 |

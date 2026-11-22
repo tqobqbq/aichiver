@@ -10,7 +10,6 @@ store；benchmark 输入中的 link graph 也不构成产品持久化需求。
 - `crawl_plans` 是 package-owned scheduler fact。它的 `(package_id, apex_id-or-NULL, task_name)` identity 表示任务
   所有权和可选 execution context，不是 link graph，也不经过 `router` 的 request dispatcher。
 - archive graph 是 capture、URL、request identity、Artifact 和 response metadata 的验证关系；它不等于页面链接图。
-- template/codec 关系只属于可选的 `src/site_package_sdk/template_tree/` 算法，不是 package binding 或 route identity。
 
 Capture 的 GET/POST 查询、投影与验证统一由 `src/aichiver/archive/persistence/graph.py` 承担，replay 只适配选择结果，
 writer 额外比较本次写入 intent。后续 API 不重新验证同一次查询已保证的 JOIN 等式和字段形状。

@@ -4,9 +4,6 @@ from aichiver.parsing.html import parse_html
 from aichiver.parsing.links import (
     MAX_ANCHOR_TEXT_LENGTH,
     MAX_ASSET_TEXT_LENGTH,
-    MAX_CONTAINER_TEXT_LENGTH,
-    MAX_CONTEXT_SIDE_LENGTH,
-    MAX_SURROUNDING_TEXT_LENGTH,
     extract_document_references,
     srcset_url_spans,
 )
@@ -14,257 +11,6 @@ from aichiver.parsing.links import (
 
 def _html_links(base_url: str, html: str):
     return extract_document_references(base_url, parse_html(html)).html_links
-
-
-def test_extract_links_returns_anchor_context_and_dom_region() -> None:
-    html = """
-    <html>
-      <body>
-        <main>
-          <p>Read the <a href="/article/1" rel="bookmark">first article</a> for context.</p>
-        </main>
-        <footer>
-          <a href="https://example.org/about">About</a>
-        </footer>
-      </body>
-    </html>
-    """
-
-    links = _html_links("https://example.com/start", html)
-
-    assert len(links) == 2
-    assert links[0].source_url == "https://example.com/start"
-    assert links[0].target_url == "https://example.com/article/1"
-    assert links[0].raw_href == "/article/1"
-    assert links[0].anchor_text == "first article"
-    assert links[0].surrounding_text == "Read the first article for context."
-    assert links[0].dom.region == "main"
-    assert links[0].dom.link_position == "only"
-    assert links[0].dom.container_tag == "p"
-    assert links[1].target_url == "https://example.org/about"
-    assert links[1].dom.region == "footer"
-
-
-def test_extract_links_uses_meaningful_ancestor_for_nested_context() -> None:
-    html = """
-    <main>
-      <p>
-        This article introduces
-        <span><a href="/article/deep">deep
-          topic context</a></span>
-        for scoring.
-      </p>
-    </main>
-    """
-
-    links = _html_links("https://example.com/", html)
-
-    assert links[0].anchor_text == "deep topic context"
-    assert links[0].surrounding_text == "This article introduces deep topic context for scoring."
-    assert len(links[0].surrounding_text or "") <= 500
-
-
-def test_extract_links_includes_inline_wrapper_branch_context() -> None:
-    html = '<main><p><span>before <a href="/x">link</a> after</span></p></main>'
-
-    links = _html_links("https://example.com/", html)
-
-    assert links[0].surrounding_text == "before link after"
-
-
-def test_extract_links_includes_multilevel_inline_wrapper_context() -> None:
-    html = '<main><p><span>before <em><a href="/x">link</a></em> after</span></p></main>'
-
-    links = _html_links("https://example.com/", html)
-
-    assert links[0].surrounding_text == "before link after"
-
-
-def test_extract_links_includes_body_level_wrapper_context() -> None:
-    html = '<body>before <span><a href="/x">link</a></span> after</body>'
-
-    links = _html_links("https://example.com/", html)
-
-    assert links[0].surrounding_text == "before link after"
-
-
-def test_extract_links_includes_non_whitelisted_container_wrapper_context() -> None:
-    html = '<div>before <span><a href="/x">link</a></span> after</div>'
-
-    links = _html_links("https://example.com/", html)
-
-    assert links[0].surrounding_text == "before link after"
-
-
-def test_extract_links_excludes_body_level_page_chrome_from_wrapper_context() -> None:
-    html = '<body><nav>Home</nav>before <span><a href="/topic">topic</a></span> after<footer>Copyright</footer></body>'
-
-    links = _html_links("https://example.com/", html)
-
-    assert links[0].surrounding_text == "before topic after"
-
-
-def test_extract_links_excludes_body_level_header_from_wrapper_context() -> None:
-    html = '<body><header>Home</header>before <span><a href="/topic">topic</a></span> after</body>'
-
-    links = _html_links("https://example.com/", html)
-
-    assert links[0].surrounding_text == "before topic after"
-
-
-def test_extract_links_centers_long_context_window_around_anchor() -> None:
-    prior_text = " ".join(f"prior{i}" for i in range(90))
-    html = f"""
-    <main>
-      <p>{prior_text} <a href="/late">important anchor text</a> nearby trailing context for scoring.</p>
-    </main>
-    """
-
-    links = _html_links("https://example.com/", html)
-
-    assert links[0].surrounding_text is not None
-    assert len(links[0].surrounding_text) <= 500
-    assert "important anchor text" in links[0].surrounding_text
-    assert "nearby trailing context" in links[0].surrounding_text
-    assert "prior0" not in links[0].surrounding_text
-
-
-def test_extract_links_uses_actual_anchor_position_for_repeated_text() -> None:
-    repeated_text = "important anchor text"
-    prior_text = " ".join(f"prior{i}" for i in range(140))
-    middle_text = " ".join(f"middle{i}" for i in range(60))
-    html = f"""
-    <main>
-      <p>{prior_text} {repeated_text} appears earlier in plain text before the actual link. {middle_text}
-      <a href="/real-link">{repeated_text}</a> REAL-LINK-CONTEXT after the real anchor.</p>
-    </main>
-    """
-
-    links = _html_links("https://example.com/", html)
-
-    assert links[0].surrounding_text is not None
-    assert "REAL-LINK-CONTEXT" in links[0].surrounding_text
-
-
-def test_extract_links_detects_role_class_and_id_regions() -> None:
-    html = """
-    <body>
-      <section role="navigation"><a href="/nav">Nav link</a></section>
-      <aside><a href="/aside">Aside link</a></aside>
-      <div class="right-sidebar"><a href="/side">Side link</a></div>
-      <section id="user-comments"><p><a href="/comment">Comment link</a></p></section>
-      <div class="related-articles"><a href="/related">Related link</a></div>
-    </body>
-    """
-
-    links = _html_links("https://example.com/", html)
-
-    assert [link.dom.region for link in links] == ["nav", "aside", "sidebar", "comment", "related"]
-
-
-@pytest.mark.parametrize("attributes, region", [
-    ("role", "body"),
-    ("id", "body"),
-    ("class", "body"),
-    ("role id class", "body"),
-    ('role="" id="" class=""', "body"),
-    ('role id class="sidebar"', "sidebar"),
-    ('role class id="comments"', "comment"),
-    ('role="navigation" id class', "nav"),
-])
-def test_valueless_region_attributes_preserve_links_context_and_landmark_fallback(attributes, region):
-    links = _html_links(
-        "https://example.com/",
-        f'<div {attributes}>before <a href="/article">link</a> after</div>',
-    )
-    assert len(links) == 1
-    assert links[0].target_url == "https://example.com/article"
-    assert links[0].surrounding_text == "before link after"
-    assert links[0].dom.region == region
-
-
-def test_valueless_region_attributes_do_not_end_body_level_sibling_context():
-    links = _html_links(
-        "https://example.com/",
-        '<body><span role id class>before</span> <span><a href="/article">link</a></span> after</body>',
-    )
-    assert links[0].surrounding_text == "before link after"
-    assert links[0].dom.region == "body"
-
-
-def test_extract_links_avoids_false_positive_region_substring_matches() -> None:
-    html = """
-    <body>
-      <div class="maintainers"><a href="/maintainers">Maintainers</a></div>
-      <div id="commentary"><a href="/commentary">Commentary</a></div>
-      <section class="navy"><a href="/navy">Navy</a></section>
-      <aside id="unrelatedness-score"><a href="/unrelatedness">Unrelatedness</a></aside>
-    </body>
-    """
-
-    links = _html_links("https://example.com/", html)
-
-    assert [link.dom.region for link in links] == ["body", "body", "body", "aside"]
-
-
-def test_extract_links_prefers_landmark_ancestor_over_anchor_class() -> None:
-    html = '<main><p><a class="footer-link" href="/inside-main">Inside main</a></p></main>'
-
-    links = _html_links("https://example.com/", html)
-
-    assert links[0].dom.region == "main"
-
-
-def test_extract_links_marks_article_as_content_region() -> None:
-    links = _html_links(
-        "https://example.com/",
-        '<article><p><a href="/story">Story</a></p></article>',
-    )
-
-    assert links[0].dom.region == "article"
-
-
-def test_extract_links_uses_body_region_fallback() -> None:
-    links = _html_links("https://example.com/", '<div><a href="/plain">Plain link</a></div>')
-
-    assert links[0].dom.region == "body"
-
-
-def test_extract_links_excludes_script_like_sibling_text_from_surrounding_text() -> None:
-    html = """
-    <main>
-      <p>
-        Before
-        <script>window.__noise = "ignore me";</script>
-        <style>.noise { color: red; }</style>
-        <noscript>no js fallback</noscript>
-        <template><span>template noise</span></template>
-        <a href="/topic">Topic link</a>
-        <script>console.log("after");</script>
-        after
-      </p>
-    </main>
-    """
-
-    links = _html_links("https://example.com/", html)
-
-    assert links[0].surrounding_text == "Before Topic link after"
-
-
-def test_extract_links_excludes_hidden_descendants_inside_visible_siblings() -> None:
-    html = """
-    <main>
-      <p>
-        <span>Before <script>window.__noise = "ignore me";</script> context</span>
-        <a href="/topic">Topic link</a>
-        <span>after <style>.noise { color: red; }</style> context</span>
-      </p>
-    </main>
-    """
-
-    links = _html_links("https://example.com/", html)
-
-    assert links[0].surrounding_text == "Before context Topic link after context"
 
 
 def test_extract_links_excludes_non_text_tags_inside_anchor() -> None:
@@ -278,7 +24,6 @@ def test_extract_links_excludes_non_text_tags_inside_anchor() -> None:
     links = _html_links("https://example.com/", html)
 
     assert links[0].anchor_text == "Visible anchor"
-    assert links[0].surrounding_text == "Visible anchor"
 
 
 def test_extract_links_excludes_text_from_non_page_text_ancestors() -> None:
@@ -310,8 +55,6 @@ def test_extract_links_excludes_text_from_non_page_text_ancestors() -> None:
         "/visible",
     ]
     assert [link.anchor_text for link in links] == [None, None, None, "visible link"]
-    assert links[-1].surrounding_text == "Before visible link after"
-    assert links[-1].dom.container_text_length_bucket == "1-39"
 
 
 def test_extract_links_does_not_interpret_visibility_attributes_or_css() -> None:
@@ -340,7 +83,6 @@ def test_extract_links_does_not_interpret_visibility_attributes_or_css() -> None
         "inline style",
         "plain link",
     ]
-    assert [link.dom.link_position for link in links] == ["first", "middle", "middle", "last"]
 
 
 def test_extract_links_ignores_non_visible_link_attributes() -> None:
@@ -512,7 +254,7 @@ def test_long_inline_srcset_image_never_becomes_a_relative_http_url():
     assert not references.html_links
 
 
-def test_extracted_reference_text_and_dom_evidence_are_bounded() -> None:
+def test_extracted_reference_text_is_bounded() -> None:
     before = "before " * 300
     anchor = "Ａ" * 500
     alt = "asset " * 200
@@ -527,15 +269,8 @@ def test_extracted_reference_text_and_dom_evidence_are_bounded() -> None:
     link = references.html_links[0]
     asset = references.assets[0]
 
-    assert len(link.anchor_text or "") <= MAX_ANCHOR_TEXT_LENGTH
-    assert len(link.left_context or "") <= MAX_CONTEXT_SIDE_LENGTH
-    assert len(link.right_context or "") <= MAX_CONTEXT_SIDE_LENGTH
-    assert len(link.surrounding_text or "") <= MAX_SURROUNDING_TEXT_LENGTH
-    assert len(link.container_text or "") <= MAX_CONTAINER_TEXT_LENGTH
-    assert link.dom.tag_path == ("main", "section", "div", "p", "a")
-    assert len(asset.semantic_text or "") <= MAX_ASSET_TEXT_LENGTH
-    assert len(asset.surrounding_text or "") <= MAX_SURROUNDING_TEXT_LENGTH
-    assert len(asset.dom.tag_path) <= 5
+    assert 0 < len(link.anchor_text or "") <= MAX_ANCHOR_TEXT_LENGTH
+    assert 0 < len(asset.semantic_text or "") <= MAX_ASSET_TEXT_LENGTH
 
 
 def test_url_only_discovery_preserves_targets_without_collecting_any_evidence(monkeypatch):
@@ -554,32 +289,29 @@ def test_url_only_discovery_preserves_targets_without_collecting_any_evidence(mo
         return resolve(base, raw)
 
     def unwanted(*_args, **_kwargs):
-        pytest.fail("URL-only discovery must not collect text, context or DOM evidence")
+        pytest.fail("URL-only discovery must not collect text")
 
     monkeypatch.setattr(module, "urljoin", joined)
-    for name in ("_context_evidence", "_asset_semantic_text", "_surrounding_text", "_link_dom_context", "_dom_region"):
+    for name in ("_asset_semantic_text", "_structural_page_text"):
         monkeypatch.setattr(module, name, unwanted)
     references = extract_document_references("https://example.com/start/", document, evidence=False)
 
     assert [(type(item), item.target_url) for item in references.ordered] == [
         (type(item), item.target_url) for item in full.ordered
     ]
-    link = references.html_links[0]
-    assert link.dom is link.anchor_text is link.surrounding_text is None
-    assert link.left_context is link.right_context is link.container_text is None
-    assert all(asset.semantic_text is asset.surrounding_text is asset.dom is None for asset in references.assets)
+    assert references.html_links[0].anchor_text is None
+    assert all(asset.semantic_text is None for asset in references.assets)
     assert [asset.presentation_dependency for asset in references.assets] == [True, False, True]
     assert joins == ["../story", "/image.png", "/guide.pdf", "/main.js"]
 
 
-def test_presentation_dependencies_never_compute_text_or_dom_evidence(monkeypatch):
+def test_presentation_dependencies_never_compute_text(monkeypatch):
     from aichiver.parsing import links as module
 
     def unwanted(*_args, **_kwargs):
-        pytest.fail("presentation dependencies must not collect semantic or DOM evidence")
+        pytest.fail("presentation dependencies must not collect semantic text")
 
-    for name in ("_asset_semantic_text", "_surrounding_text", "_link_dom_context", "_dom_region"):
-        monkeypatch.setattr(module, name, unwanted)
+    monkeypatch.setattr(module, "_asset_semantic_text", unwanted)
     references = extract_document_references("https://example.com/", parse_html(
         '<link rel="stylesheet" href="/site.css"><main>'
         '<figure><img src="/a.jpg" alt="river"><figcaption>Caption</figcaption></figure>'
@@ -587,55 +319,6 @@ def test_presentation_dependencies_never_compute_text_or_dom_evidence(monkeypatc
     ))
     assert len(references.assets) == 4
     assert all(asset.presentation_dependency for asset in references.assets)
-    assert all(asset.semantic_text is asset.surrounding_text is asset.dom is None for asset in references.assets)
+    assert all(asset.semantic_text is None for asset in references.assets)
 
 
-
-def test_context_stops_at_its_character_budget_and_reuses_identical_container(monkeypatch):
-    from aichiver.parsing import links as module
-
-    document = parse_html(
-        '<p><span>DISTANT BEFORE</span><b>' + 'left ' * 120 + '</b>'
-        '<a href="/story">Topic</a><i>' + 'right ' * 120 + '</i><span>DISTANT AFTER</span></p>'
-    )
-    normalized = module._normalized_or_none
-    seen = []
-
-    def normalize(text):
-        assert "DISTANT" not in (text or "")
-        seen.append(text)
-        return normalized(text)
-
-    monkeypatch.setattr(module, "_normalized_or_none", normalize)
-    left, right, surrounding, container = module._context_evidence(document.css_first("a"), "Topic")
-
-    assert left.endswith("left") and right.startswith("right")
-    assert surrounding == container and "Topic" in surrounding
-    assert seen.count('left ' * 120) == seen.count('right ' * 120) == 1
-
-
-def test_empty_anchor_preserves_leading_surrounding_and_nearest_left_context():
-    before = "first " + "middle " * 100 + "nearest"
-    link = extract_document_references(
-        "https://example.com/", parse_html(f'<p>{before}<a href="/story"></a> after</p>'),
-    ).html_links[0]
-
-    assert link.surrounding_text == before[:MAX_SURROUNDING_TEXT_LENGTH].rstrip()
-    assert link.container_text == link.surrounding_text
-    assert link.left_context == before[-MAX_CONTEXT_SIDE_LENGTH:].strip()
-    assert link.right_context == "after"
-
-
-@pytest.mark.parametrize("container", ["b", "font", "label"])
-def test_dom_context_bounds_nonstandard_container_tags(container):
-    link = _html_links(
-        "https://example.com/", f'<body><{container}><a href="/story">Story</a></{container}></body>',
-    )[0]
-    assert link.dom.container_tag == "other"
-    assert link.dom.tag_path == ("body", "other", "a")
-
-
-def test_head_navigation_keeps_bounded_container_and_tag_path():
-    link = _html_links("https://example.com/", '<head><link rel="next" href="/next"></head>')[0]
-    assert link.dom.container_tag == "other"
-    assert link.dom.tag_path == ("other", "other")

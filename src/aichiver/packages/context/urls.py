@@ -260,12 +260,13 @@ class DirectUrls:
         existing: dict[str, _Existing] | None = None,
     ) -> dict[str, tuple[int, bool]]:
         """Insert admitted new URLs, apply improved facts, and map every admitted URL to its row."""
+        assume_missing = existing is not None
         existing = existing or {}
         persisted = {url: (row.url_id, False) for url, row in existing.items()
                      if row.admitted or updates.get(url, {}).get("admitted")}
         rows = get_or_create_urls(self._session, [
             UrlCreation(item.identity, initial) for item, initial in creations.values()
-        ]) if creations else []
+        ], assume_missing=assume_missing) if creations else []
         persisted |= {url: (int(result.row.id), result.inserted)
                       for url, result in zip(creations, rows, strict=True)}
         self._session.flush()
@@ -311,12 +312,10 @@ class DirectUrls:
         expected_score_version: int,
         score: int,
     ) -> UrlScoreState:
-        normalized_id = url_id
-        expected = expected_score_version
         self._session.flush()
         returned = self._session.execute(
             update(GetUrlState)
-            .where(GetUrlState.url_id == normalized_id, GetUrlState.score_version == expected)
+            .where(GetUrlState.url_id == url_id, GetUrlState.score_version == expected_score_version)
             .values(
                 score=score,
                 score_version=GetUrlState.score_version + 1,
@@ -336,13 +335,13 @@ class DirectUrls:
                 GetUrlState.url_id,
                 GetUrlState.score,
                 GetUrlState.score_version,
-            ).where(GetUrlState.url_id == normalized_id)
+            ).where(GetUrlState.url_id == url_id)
         ).one_or_none()
         if current_row is None:
-            raise UrlStateAccessError(f"URL state {normalized_id} does not exist")
+            raise UrlStateAccessError(f"URL state {url_id} does not exist")
         raise UrlScoreConflict(
-            url_id=normalized_id,
-            expected_score_version=expected,
+            url_id=url_id,
+            expected_score_version=expected_score_version,
             current=_score_state(current_row),
         )
 

@@ -8,7 +8,6 @@
 先按[本地部署指南](setup-local.md)完成依赖、环境和 fresh database 初始化：
 
 ```bash
-rtk proxy make local-migrate
 rtk proxy make local-bootstrap
 rtk proxy make local-gate
 rtk proxy make local-serve

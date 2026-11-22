@@ -57,11 +57,11 @@ def process_page(
         snapshot = context.learning.status_lineage()
     learns = snapshot.frontier is not None
     page = observe_page_value(
-        context, response, decoded, snapshot.keyword_matcher, tree=document, observe=observe,
+        context, decoded, snapshot.keyword_matcher, tree=document, observe=observe,
     ) if learns else None
     base_url = _document_base(response.final_url, document)
     with observe("link_extraction"):
-        extracted = extract_document_references(base_url, document, evidence="text" if learns else False)
+        extracted = extract_document_references(base_url, document, evidence=learns)
     with observe("link_references"):
         references = _discovered_references(
             extracted.ordered,

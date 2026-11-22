@@ -7,7 +7,6 @@ from aichiver.url_identity import (
     embedded_original_url,
     parse_unix_second,
     path_digest,
-    persisted_url_identity,
     reconstruct_persisted_url,
     replay_url,
     url_identity,
@@ -122,10 +121,11 @@ def test_persisted_url_reconstruction_is_the_exact_canonical_inverse(
     expected_path: str,
     expected: str,
 ) -> None:
-    scheme, hostname, path = persisted_url_identity(source)
+    identity = url_identity(source)
+    path = identity.path
 
-    assert scheme == ("https" if is_https else "http")
-    assert hostname == (f"{subdomain}.{apex_hostname}" if subdomain else apex_hostname)
+    assert identity.is_https is is_https
+    assert identity.hostname == (f"{subdomain}.{apex_hostname}" if subdomain else apex_hostname)
     assert path == expected_path
     assert reconstruct_persisted_url(
         apex_hostname=apex_hostname,
@@ -149,14 +149,13 @@ def test_domain_decomposition_and_persisted_path_round_trip_without_raw_url(
     source: str,
 ) -> None:
     canonical = canonical_wire_url(source)
-    scheme, _hostname, path = persisted_url_identity(canonical)
     identity = url_identity(canonical)
 
     assert reconstruct_persisted_url(
         apex_hostname=identity.apex_hostname,
         subdomain=identity.subdomain,
-        is_https=scheme == "https",
-        path=path,
+        is_https=identity.is_https,
+        path=identity.path,
     ) == canonical
 
 

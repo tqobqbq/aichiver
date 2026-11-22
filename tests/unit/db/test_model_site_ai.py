@@ -50,20 +50,6 @@ def test_apex_blacklist_is_only_persistent_apex_identity() -> None:
     assert unique_columns("apex_blacklist") == set()
 
 
-def test_frontend_release_manifest_table_is_absent() -> None:
-    assert "site_ai_frontend_release_manifests" not in Base.metadata.tables
-
-
-def test_removed_proxy_session_and_frontend_one_to_one_tables_are_absent() -> None:
-    removed = {
-        "proxy_endpoints",
-        "apex_sessions",
-        "site_ai_frontend_registrations",
-        "site_ai_frontend_release_retentions",
-    }
-    assert removed.isdisjoint(Base.metadata.tables)
-
-
 def test_content_type_codebook_and_apex_rate_limits_are_compact() -> None:
     content_types = Base.metadata.tables["content_type_codes"]
     assert set(content_types.c.keys()) == {"id", "name"}

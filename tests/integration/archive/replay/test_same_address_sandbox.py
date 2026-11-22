@@ -14,7 +14,7 @@ def test_single_address_render_is_opaque_and_only_reads_archive_resources():
         requests.append((request.command, request.path))
         origin = request.server.origin
         if request.path == '/open':
-            response = _wrapper('https://example.com/page', CaptureRef('get', 7), origin)
+            response = _wrapper('https://example.com/page', CaptureRef('get', 7))
             headers, body = dict(response.headers), response.body
         elif request.path.startswith('/package-render/'):
             headers = {**sandbox_headers(origin), 'Content-Type': 'text/html; charset=utf-8'}

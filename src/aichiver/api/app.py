@@ -10,7 +10,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from aichiver.api.failures import http_failure_detail
-from aichiver.api.origin import request_uses_origin, same_origin
+from aichiver.api.origin import same_origin
 from aichiver.api.pagination import CursorError
 from aichiver.api.archive.routes import router as archive_router
 from aichiver.api.crawl.plans import router as crawl_plans_router
@@ -89,15 +89,16 @@ def create_app(
         if request.headers.get("origin") == "null" and not (archive_payload or preview_payload):
             return JSONResponse({"detail": "archive sandbox cannot access console routes"}, status_code=403)
         if (archive_payload or preview_payload) and request.method == "OPTIONS":
+            # Archived scripts send their own headers (X-Requested-With, ...); none of them select data.
             return JSONResponse({}, headers={
                 "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-                "Access-Control-Allow-Headers": "content-type", "Access-Control-Max-Age": "600",
+                "Access-Control-Allow-Headers": request.headers.get("access-control-request-headers", "content-type"),
+                "Access-Control-Max-Age": "600",
             })
         if settings.console_only and (
             (
                 request.method not in {"GET", "HEAD", "OPTIONS"}
                 and (request.method, request.url.path.rstrip("/")) not in _CONSOLE_CONFIGURATION_WRITES
-                and not request.url.path.startswith("/render/")
                 and not request.url.path.startswith("/replay/render/")
             )
             or request.url.path.startswith("/frontend/")
@@ -107,17 +108,9 @@ def create_app(
                 status_code=503,
                 headers={"Cache-Control": "no-store"},
             )
-        if request_uses_origin(request, settings.replay_origin) and not request.url.path.startswith("/render/"):
-            return JSONResponse({"detail": "not found"}, status_code=404)
-        if request_uses_origin(
-            request,
-            settings.package_render_origin,
-        ) and not request.url.path.startswith("/package-render/"):
-            return JSONResponse({"detail": "not found"}, status_code=404)
         if (
             settings.enforce_write_origin
             and request.method not in {"GET", "HEAD", "OPTIONS"}
-            and not request.url.path.startswith("/render/")
             and not request.url.path.startswith("/replay/render/")
             and not preview_payload
             and not same_origin(request.headers.get("origin", ""), settings.app_origin)

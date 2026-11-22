@@ -84,8 +84,8 @@ def test_reads_do_not_observe_pages(tmp_path) -> None:
 
 
 def test_labels_checkpoint_on_schedule_and_close_saves_the_rest(tmp_path) -> None:
-    lexicon = MagicMock()
-    runtime = _runtime(tmp_path, every=2, lexicon=lexicon)
+    keyword_matcher = MagicMock()
+    runtime = _runtime(tmp_path, every=2, keyword_matcher=keyword_matcher)
     path = tmp_path / "page-model.npz"
     runtime.record_page_label(PAGE, "weak")
     assert not path.exists()
@@ -96,8 +96,7 @@ def test_labels_checkpoint_on_schedule_and_close_saves_the_rest(tmp_path) -> Non
     restored = PageModel.load(path, 6, PARAMETERS)
     assert restored.labels == 3
     assert restored.pending_targets == [1.0, 0.0, 1.0]  # weak counts as relevant
-    assert lexicon.observe.call_count == 3
-    lexicon.flush.assert_called_once_with()
+    keyword_matcher.flush.assert_called_once_with()
     with pytest.raises(RuntimeError, match="closed"):
         runtime.record_page_label(PAGE, "strong")
 

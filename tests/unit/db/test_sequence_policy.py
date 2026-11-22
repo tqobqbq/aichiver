@@ -39,9 +39,10 @@ def test_every_generated_key_is_an_explicit_by_default_identity() -> None:
         assert "SERIAL" not in postgresql_table_ddl(table.name), table.name
 
 
-def test_all_identities_start_at_zero() -> None:
+def test_identities_start_at_zero_except_the_two_bootstrap_reserved_rows() -> None:
+    reserved = {"artifact_files.id", "site_ai_packages.id"}
     for name, column in _identity_columns().items():
-        assert (column.identity.start, column.identity.minvalue) == (0, 0), name
+        assert (column.identity.start, column.identity.minvalue) == (int(name in reserved), 0), name
 
 
 def test_only_high_throughput_identities_cache_ids_per_session() -> None:

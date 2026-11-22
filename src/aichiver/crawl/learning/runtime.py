@@ -18,7 +18,6 @@ import time
 from site_package_sdk import LearningLineageSnapshot, LearningPrediction
 
 from aichiver.crawl.learning.keyword_matcher import TopicKeywordMatcherRuntime
-from aichiver.crawl.learning.label_authority import page_label_probabilities
 from aichiver.learning.page_model import ModelParameters, PageEncoder, PageModel
 from aichiver.learning.policy import PolicyError, TopicLearningPolicy, load_topic_learning_policy
 from aichiver.learning.topic.features import PageFeatureExtraction
@@ -39,14 +38,14 @@ class CoordinatorLearningRuntime:
     def __init__(
         self, *, policy: TopicLearningPolicy | None, encoder: PageEncoder | None, model: PageModel | None,
         checkpoint_path: Path, checkpoint_every_updates: int,
-        lexicon: TopicKeywordMatcherRuntime | None = None, failure: BaseException | None = None,
+        keyword_matcher: TopicKeywordMatcherRuntime | None = None, failure: BaseException | None = None,
     ) -> None:
         self.policy = policy
         self._encoder = encoder
         self._model = model
         self._checkpoint_path = checkpoint_path
         self._checkpoint_every_updates = checkpoint_every_updates
-        self._lexicon = lexicon
+        self._keyword_matcher = keyword_matcher
         self._failure = failure
         self._lock = RLock()
         self._log_lock = Lock()
@@ -88,8 +87,6 @@ class CoordinatorLearningRuntime:
 
     def record_page_label(self, extraction: PageFeatureExtraction, label: str) -> None:
         """Consume one independent categorical label; strong and weak pages are both relevant."""
-        if self._lexicon is not None:
-            self._lexicon.observe(extraction.readable_text, page_label_probabilities(label), labeled=True)
         if self._model is None or not extraction.has_sufficient_label_evidence:
             return
         raw = self._encoder.raw_features(extraction.readable_text, extraction.keyword_score)
@@ -103,7 +100,7 @@ class CoordinatorLearningRuntime:
     def status_lineage(self, *, deadline: float | None = None) -> LearningLineageSnapshot:
         return LearningLineageSnapshot(
             frontier=None if self._model is None else self.policy.frontier,
-            keyword_matcher=None if self._lexicon is None else self._lexicon.snapshot(),
+            keyword_matcher=None if self._keyword_matcher is None else self._keyword_matcher.snapshot(),
         )
 
     def bind_page_observer(
@@ -153,7 +150,7 @@ class CoordinatorLearningRuntime:
         sampler = self._sampler_status
         status["sampling"] = None if sampler is None else sampler()
         status["frontier_decisions"] = self.frontier_decision_counts()
-        status["lexicon"] = None if self._lexicon is None else self._lexicon.status_snapshot()
+        status["keyword_matcher"] = None if self._keyword_matcher is None else self._keyword_matcher.status_snapshot()
         return status
 
     def close(self) -> None:
@@ -163,8 +160,8 @@ class CoordinatorLearningRuntime:
             self._closed = True
             if self._unsaved_updates:
                 self._save()
-            if self._lexicon is not None:
-                self._lexicon.flush()
+            if self._keyword_matcher is not None:
+                self._keyword_matcher.flush()
 
     def _save(self) -> None:
         try:
@@ -190,7 +187,7 @@ def profile_queries(profile: TopicProfile) -> tuple[str, str]:
 def build_coordinator_learning_runtime(
     *, checkpoint_dir: str | Path, checkpoint_every_updates: int, encoder_dir: str | Path,
     profile: TopicProfile | None, policy_path: str | Path | None = None,
-    lexicon: TopicKeywordMatcherRuntime | None = None,
+    keyword_matcher: TopicKeywordMatcherRuntime | None = None,
 ) -> CoordinatorLearningRuntime:
     """Restore the page model; a missing policy, profile or encoder disables learning."""
     checkpoint_path = Path(checkpoint_dir) / CHECKPOINT_NAME
@@ -210,7 +207,7 @@ def build_coordinator_learning_runtime(
         failure = exc
     return CoordinatorLearningRuntime(
         policy=policy, encoder=encoder, model=model, checkpoint_path=checkpoint_path,
-        checkpoint_every_updates=checkpoint_every_updates, lexicon=lexicon, failure=failure,
+        checkpoint_every_updates=checkpoint_every_updates, keyword_matcher=keyword_matcher, failure=failure,
     )
 
 

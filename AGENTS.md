@@ -5,7 +5,7 @@
 
 平台数据库由当前代码创建；修改 schema 后重建数据库，不兼容旧结构。创建后不随意修改平台定义。
 生成的站点脚本和生成过程中的工具调用不得删除、重命名或修改主项目创建的表结构（含列、约束、索引及其所属序列）；可管理 package 自建业务表。
-受保护的平台表名由代码根据 ORM metadata 和迁移表生成并注入现有 authoring prompt，不维护另一份手写表名清单，不新增 SQL 权限拦截或运行时 schema 巡检。
+受保护的平台表名由代码根据 ORM metadata 生成并注入现有 authoring prompt，不维护另一份手写表名清单，不新增 SQL 权限拦截或运行时 schema 巡检。
 
 脚本设计偏好的唯一来源是 scripts/site_packages/knowledge/script-design-principles.md，与 GLOBAL_NOTES 分开维护。生成和修复直接注入全文；后续实验按该轮冻结的同一文档逐项验收，记录符合、违反、未验证或不适用及证据，不以新版原则重写旧实验结论。
 

@@ -41,7 +41,6 @@ class PageDomEvidence:
     is_probably_readable: bool
     paragraph_count: int
     content_block_count: int
-    candidate_content_block_count: int
     template_noise_ratio: float
     region_counts: tuple[tuple[str, int], ...]
     language: str | None = None
@@ -62,7 +61,6 @@ class PageFeatureExtraction:
     token_count: int
     truncated: bool
     keyword_score: float = 0.0
-    domain_terms: tuple[str, ...] = ()
     label_text: str = ""
     label_skip_reason: Literal["html_character_limit", "label_text_character_limit"] | None = None
 
@@ -82,12 +80,11 @@ def extract_vocabulary_page_features(
     A host that already parsed the full document can supply its tree. Oversized
     learning inputs always use a fresh tree of the bounded source.
     """
-    primary = approved = negative = domain = ()
+    primary = approved = negative = ()
     if vocabulary is not None:
         primary = vocabulary.primary_terms
         approved = (*primary, *vocabulary.approved_terms)
         negative = vocabulary.negative_terms
-        domain = vocabulary.domain_terms
     bounded_document = document[:PAGE_MAX_DOCUMENT_CHARS]
     document_truncated = len(document) > len(bounded_document)
     raw_readable, raw_label_text, signal = page_text_views(bounded_document, None if document_truncated else tree)
@@ -100,7 +97,7 @@ def extract_vocabulary_page_features(
     readable_truncated = len(readable) > len(readable_text)
     all_words = _lexical_words_normalized(readable_text)
     term_counts = _term_occurrence_counts_normalized(
-        readable_text, (*approved, *negative, *domain), words=all_words,
+        readable_text, (*approved, *negative), words=all_words,
     )
     keyword_matches, keyword_truncated = _keyword_matches(term_counts, approved, negative)
     primary_hits = [term_counts.get(term, 0) for term in primary if term_counts.get(term, 0)]
@@ -113,7 +110,6 @@ def extract_vocabulary_page_features(
         token_count=len(all_words),
         truncated=document_truncated or readable_truncated or keyword_truncated,
         keyword_score=3 * len(primary_hits) + other_hits + 0.01 * math.log1p(sum(primary_hits)),
-        domain_terms=tuple(sorted(term for term in domain if term_counts[term])),
         label_text=raw_label_text.strip() if label_skip_reason is None else "",
         label_skip_reason=label_skip_reason,
     )
@@ -141,7 +137,6 @@ def _dom_evidence(signal: dict[str, object]) -> PageDomEvidence:
         is_probably_readable=signal["is_probably_readable"],
         paragraph_count=signal["paragraph_count"],
         content_block_count=signal["content_block_count"],
-        candidate_content_block_count=signal["text_block_density_profile"]["candidate_content_block_count"],
         template_noise_ratio=signal["template_noise_ratio"],
         region_counts=tuple(sorted(signal["region_counts"].items())),
         language=signal.get("derived_metadata", {}).get("language"),

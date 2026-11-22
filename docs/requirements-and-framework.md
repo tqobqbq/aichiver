@@ -35,8 +35,8 @@ package 拥有站点抓取、发现、自建业务表、归档、render、period
 浏览器扩展已于 2026-11-06 纳入待实现需求，确认边界见下节。WARC/WACZ、统一 record backend、编号 crawler、
 逐 trial 历史、通用页面正文去重和旧 generated-script 控制面不属于当前产品。
 
-- PostgreSQL 18 与 `migrations/versions/0001_fresh_schema.py` 是唯一数据库基线。ORM metadata 是 schema 单一来源，
-  迁移与测试共用 `db/schema.py:create_schema`：`create_all` 加版本检查和 ProjectSecond 函数 SQL。
+- PostgreSQL 18 与当前 ORM metadata 是唯一数据库基线，不使用 Alembic 或其他迁移链。bootstrap、reset 与测试共用
+  `db/schema.py:create_schema`：`create_all` 加版本检查和 ProjectSecond 函数 SQL。
   平台数据库由当前代码创建，修改 schema 后重建，创建后不随意改动平台定义。不保留生产侧完整 schema 漂移审计或自动修复；
   建库正确性由建库和数据库行为测试验证，数据库真实约束及必要版本检查继续保留。
 - 平台时间事实使用 ProjectSecond INTEGER，epoch 为 `2026-08-01T00:00:00Z`。
@@ -101,7 +101,7 @@ package 是完全可信应用代码，可取得应用 DSN，导入标准库、�
 生成的在线 package 代码不得调用 LLM。
 
 生成脚本及生成过程中的工具调用不得删除、重命名或修改主项目创建的表结构，包括列、约束、索引及其所属序列；
-可管理 package 自建业务表。受保护表名由代码根据 ORM metadata 与迁移表生成并注入现有 prompt，不维护手写表名清单，
+可管理 package 自建业务表。受保护表名由代码根据 ORM metadata 生成并注入现有 prompt，不维护手写表名清单，
 不增加 SQL 拦截或运行时 schema 巡检。数据访问仍遵循现有 SDK 与事务合同。
 
 固定入口为：
@@ -116,7 +116,8 @@ package 是完全可信应用代码，可取得应用 DSN，导入标准库、�
 
 router 在 Cell 启动时真实导入，需要的可选模块首次使用时导入。validation 对 exact source 真实 import 全部存在的固定入口，
 执行 lifecycle；未被入口 import 的文件不另建检查清单。SDK 只有 `site_package_sdk` 一个稳定公共命名空间，
-按需导入，保留默认 hooks、HTML/JSON/text、Learning 和 Template Tree；不提供 package 模板系列。
+按需导入，保留默认 hooks、HTML/JSON/text 和 Learning；不提供 package 模板系列。Template Tree 已于 2026-11-22 删除：
+全部归档的生成包和 agent 运行都没有使用过它。
 
 ## 事务、source 与更新
 
@@ -182,7 +183,8 @@ RunScope 保留受管理调用已确认的失败观察，宿主独立结算；�
 
 replay 只读已保存 Capture/Artifact；package render 前验证 URL、Capture 与 graph 绑定，默认未命中不回源。
 归档列表合并候选、排序及截页后，只验证实际展示条目的 Capture graph；落选候选及 lookahead 不触发当前页完整性失败。
-replay、package render 使用独立 origin，不挂载 operator API；package static/action frontend 与 operator console 同源。
+replay、package render 的 payload 与控制台同地址，在沙箱 iframe（opaque origin）内运行，不能访问 operator API；
+package static/action frontend 与 operator console 同源。
 
 `crawl_plans` 由 package ID 拥有，apex 只是可选 context。调度使用内存 reservation，task 返回后独立执行
 schedule version CAS；结算失败只释放 reservation，任务按至少一次再跑。`task_name` 是真实函数名，保留同包多个函数的独立周期。

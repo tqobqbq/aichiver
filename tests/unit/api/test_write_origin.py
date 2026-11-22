@@ -17,8 +17,6 @@ def origin_app():
     return create_app(settings=Settings(
         _env_file=None,
         app_origin="https://console.example",
-        replay_origin="https://replay.example",
-        package_render_origin="https://packages.example",
     ))
 
 
@@ -106,29 +104,18 @@ def test_safe_methods_do_not_require_origin(origin_app, method):
     assert response.status_code != 403
 
 
-@pytest.mark.parametrize("origin", [None, "https://elsewhere.example"])
-def test_render_forms_remain_exempt_from_the_app_write_guard(origin_app, origin):
-    @origin_app.post("/render/origin-probe")
+@pytest.mark.parametrize("origin", [None, "null", "https://elsewhere.example"])
+def test_archive_forms_remain_exempt_from_the_app_write_guard(origin_app, origin):
+    @origin_app.post("/replay/render/origin-probe")
     def render_probe():
         return {"rendered": True}
 
-    headers = {"Host": "replay.example"}
-    if origin is not None:
-        headers["Origin"] = origin
-    response = TestClient(origin_app, base_url="https://replay.example").post(
-        "/render/origin-probe", headers=headers,
+    headers = {} if origin is None else {"Origin": origin}
+    response = TestClient(origin_app, base_url="https://console.example").post(
+        "/replay/render/origin-probe", headers=headers,
     )
     assert response.status_code == 200
     assert response.json() == {"rendered": True}
-
-
-@pytest.mark.parametrize("host", ["replay.example", "packages.example"])
-def test_host_isolation_precedes_write_origin_validation(origin_app, host):
-    response = TestClient(origin_app, base_url=f"https://{host}").post(
-        "/api/frontier/1/retry", headers={"Origin": "https://console.example"},
-    )
-    assert response.status_code == 404
-    assert response.json() == {"detail": "not found"}
 
 
 def test_frontend_action_keeps_its_origin_error_detail(origin_app):

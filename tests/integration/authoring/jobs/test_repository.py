@@ -21,7 +21,7 @@ def sessions(postgres_session_factory):
     with postgres_session_factory() as db:
         db.add_all(
             [
-                SiteAiPackage(),
+                SiteAiPackage(id=0),
                 SiteAiPackage(current_commit_oid="1" * 40),
                 SiteAiPackage(current_commit_oid="2" * 40),
             ]

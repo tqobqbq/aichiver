@@ -1,4 +1,4 @@
-"""Published word snapshots and the current, checkpointed streaming lexicon."""
+"""Published keyword snapshots: the topic profile plus pinned and label-validated terms."""
 
 from __future__ import annotations
 
@@ -8,33 +8,27 @@ from dataclasses import replace
 from pathlib import Path
 from threading import RLock
 
+from aichiver.extract.primitives.lexical import normalize_text
+from aichiver.infra.durable_fs import atomic_replace_bytes
 from aichiver.keyword_matcher import (
     KeywordMatcherSnapshot,
-    MAX_MATCHER_SNAPSHOT_BYTES, MAX_MATCHER_TERMS,
+    MAX_MATCHER_SNAPSHOT_BYTES, MAX_MATCHER_TERM_BYTES, MAX_MATCHER_TERMS, MAX_TERM_CODEPOINTS,
 )
-from aichiver.infra.durable_fs import atomic_replace_bytes
 from aichiver.learning.topic.profile import TopicProfile
-from aichiver.learning.topic.streaming_lexicon import (
-    LexiconParameters, Probabilities, StreamingLexicon,
-)
 from aichiver.learning.topic.term_evidence import TermCandidateEvidence
 from aichiver.learning.topic.term_proposals import prepare_text, propose
-from aichiver.extract.primitives.lexical import normalize_text
 
 
 _LOG = logging.getLogger(__name__)
+_CHECKPOINT_VERSION = 1
+MAX_DECISIONS = 512
+MAX_DECISION_BYTES = 64 * 1_024
 
 
 class TopicKeywordMatcherRuntime:
-    """Neutral word learning and separately validated topic-term proposals."""
+    """Operator term decisions and label-validated term proposals over a fixed profile."""
 
-    def __init__(
-        self,
-        base_profile: TopicProfile,
-        *,
-        checkpoint_path: Path | None = None,
-        parameters: LexiconParameters | None = None,
-    ) -> None:
+    def __init__(self, base_profile: TopicProfile, *, checkpoint_path: Path | None = None) -> None:
         self._base = KeywordMatcherSnapshot.from_terms(
             version="topic-keywords-v2",
             canonical_name=base_profile.canonical_name,
@@ -43,20 +37,15 @@ class TopicKeywordMatcherRuntime:
             approved_terms=base_profile.approved_terms,
             negative_terms=base_profile.negative_terms,
         )
-        fixed = (*self._base.primary_terms, *self._base.approved_terms, *self._base.negative_terms)
-        params = parameters or LexiconParameters()
-        self._parameters = replace(
-            params,
-            active_limit=min(params.active_limit, MAX_MATCHER_TERMS - len(fixed)),
-            active_bytes=min(params.active_bytes, MAX_MATCHER_SNAPSHOT_BYTES - sum(len(term.encode("utf-8")) + 1 for term in fixed)),
+        self._fixed = frozenset(
+            (*self._base.primary_terms, *self._base.approved_terms, *self._base.negative_terms)
         )
-        self._anchors = {
-            **{term: 2.0 for term in (*self._base.primary_terms, *self._base.approved_terms)},
-            **{term: -2.0 for term in self._base.negative_terms},
-        }
-        self._lexicon = StreamingLexicon(self._parameters, anchor_scores=self._anchors)
-        self._term_evidence = TermCandidateEvidence(self._anchors)
+        self._learned_limit = MAX_MATCHER_TERMS - len(self._fixed)
+        self._learned_bytes = MAX_MATCHER_SNAPSHOT_BYTES - _text_bytes(self._fixed)
+        self._decisions: dict[str, str] = {}
+        self._term_evidence = TermCandidateEvidence(self._fixed)
         self._snapshot = self._base
+        self._learned: tuple[str, ...] = ()
         self._checkpoint_path = None if checkpoint_path is None else Path(checkpoint_path)
         self._lock = RLock()
         self._dirty = False
@@ -65,31 +54,23 @@ class TopicKeywordMatcherRuntime:
                 self.refresh()
             except (OSError, ValueError, TypeError, KeyError):
                 _LOG.exception(
-                    "Rejecting streaming lexicon checkpoint %s; using profile-only vocabulary",
+                    "Rejecting keyword checkpoint %s; using profile-only vocabulary",
                     self._checkpoint_path,
                 )
                 self._checkpoint_path.rename(self._checkpoint_path.with_name(self._checkpoint_path.name + ".rejected"))
 
     def snapshot(self) -> KeywordMatcherSnapshot:
+        """The profile's terms plus the learned ones, as used by admission and page features."""
         return self._snapshot
 
     def base_snapshot(self) -> KeywordMatcherSnapshot:
         """Fixed teacher definition; learned words never redefine the topic."""
         return self._base
 
-    def observe(
-        self, text: str, probabilities: Probabilities, *, labeled: bool = False, weight: float = 1.0,
-    ) -> None:
-        with self._lock:
-            self._lexicon.observe(text, probabilities, labeled=labeled, weight=weight)
-            self._publish()
-            self._dirty = True
-
     def observe_term_label(self, text: str, label: str) -> None:
         """First persisted classification for a Capture, from the review owner.
 
-        This entry point is independent of fast word/model updates. Predictions
-        and repeated/revised labels must never enter it as new observations.
+        Predictions and repeated/revised labels must never enter it as new observations.
         """
         if label not in {"strong", "weak", "irrelevant"}:
             raise ValueError("a categorical page label is required")
@@ -100,16 +81,29 @@ class TopicKeywordMatcherRuntime:
             offers = propose(text, limit=params.proposals_per_positive) if positive else ()
             self._term_evidence.observe(
                 text, positive=positive, proposals=offers,
-                excluded=(term for term, decision in self._lexicon.decisions.items() if decision == "veto"),
+                excluded=(term for term, decision in self._decisions.items() if decision == "veto"),
             )
+            self._publish()
             self._dirty = True
             self.flush()
 
     def review(self, term: str, decision: str) -> dict[str, object]:
+        normalized = _term(term)
+        if decision not in {"pin", "veto", "clear"}:
+            raise ValueError("decision must be pin, veto or clear")
+        if normalized in self._fixed:
+            raise ValueError("edit the topic profile to change a fixed topic term")
         with self._lock:
-            self._lexicon.review(term, decision)
+            updated = dict(self._decisions)
+            if decision == "clear":
+                updated.pop(normalized, None)
+            else:
+                updated[normalized] = decision
+            if len(updated) > MAX_DECISIONS or _text_bytes(updated) > MAX_DECISION_BYTES:
+                raise ValueError("manual word decisions exceed their capacity; clear an existing decision")
+            self._decisions = updated
             if decision == "veto":
-                self._term_evidence.discard(normalize_text(term, preserve_newlines=True))
+                self._term_evidence.discard(normalized)
             self._publish()
             self._dirty = True
             self.flush()
@@ -117,37 +111,38 @@ class TopicKeywordMatcherRuntime:
 
     def candidates(self, limit: int = 50) -> dict[str, object]:
         with self._lock:
-            return self._term_evidence.candidates(self._lexicon.decisions, limit)
+            return self._term_evidence.candidates(self._decisions, limit)
 
     def to_payload(self) -> dict[str, object]:
         with self._lock:
-            return {**self._lexicon.to_payload(), "term_evidence": self._term_evidence.to_payload()}
+            return {
+                "version": _CHECKPOINT_VERSION,
+                "decisions": dict(sorted(self._decisions.items())),
+                "term_evidence": self._term_evidence.to_payload(),
+            }
 
     def status_snapshot(self) -> dict[str, object]:
         with self._lock:
-            return {**self._lexicon.status_snapshot(), "term_review": self._term_evidence.stats()}
+            return {
+                "decision_count": len(self._decisions),
+                "learned_count": len(self._learned),
+                "term_review": self._term_evidence.stats(),
+            }
 
     def refresh(self) -> KeywordMatcherSnapshot:
         with self._lock:
             if self._checkpoint_path is not None and self._checkpoint_path.exists():
-                maximum = self._parameters.candidate_bytes * 12 + self._parameters.decision_bytes * 4
-                if self._checkpoint_path.stat().st_size > maximum:
-                    raise ValueError("streaming lexicon checkpoint exceeds its size limit")
                 payload = json.loads(self._checkpoint_path.read_text(encoding="utf-8"))
-                lexicon = StreamingLexicon.from_payload(payload)
-                if lexicon.parameters != self._parameters or lexicon.anchors != self._anchors:
-                    raise ValueError("streaming lexicon checkpoint belongs to a different topic or policy")
-                # Earlier word statistics sampled proposals and included soft
-                # predictions. None of them can be converted into future counts.
-                evidence = (TermCandidateEvidence.from_payload(payload["term_evidence"])
-                            if "term_evidence" in payload else TermCandidateEvidence(self._anchors))
-                if evidence.fixed != tuple(sorted(self._anchors)) or evidence.parameters != self._term_evidence.parameters:
-                    raise ValueError("term evidence checkpoint belongs to a different topic or policy")
-                self._lexicon = lexicon
-                self._term_evidence = evidence
-                self._dirty = False
-            snapshot = self._publish()
-        return snapshot
+                if payload["version"] != _CHECKPOINT_VERSION:
+                    raise ValueError("unsupported keyword checkpoint")
+                decisions = {_term(term): decision for term, decision in payload["decisions"].items()}
+                if any(decision not in {"pin", "veto"} for decision in decisions.values()):
+                    raise ValueError("invalid manual word decision")
+                evidence = TermCandidateEvidence.from_payload(payload["term_evidence"])
+                if evidence.fixed != tuple(sorted(self._fixed)) or evidence.parameters != self._term_evidence.parameters:
+                    raise ValueError("keyword checkpoint belongs to a different topic or policy")
+                self._decisions, self._term_evidence, self._dirty = decisions, evidence, False
+            return self._publish()
 
     def flush(self) -> None:
         with self._lock:
@@ -162,14 +157,40 @@ class TopicKeywordMatcherRuntime:
             atomic_replace_bytes(path, payload)
             self._dirty = False
 
+    def _learned_terms(self) -> tuple[str, ...]:
+        """Pinned terms, then those later labels validated; a veto excludes either."""
+        ordered = (
+            *sorted(term for term, decision in self._decisions.items() if decision == "pin"),
+            *(term for term in self._term_evidence.contrasting_terms() if term not in self._decisions),
+        )
+        learned, size = [], 0
+        for term in ordered:
+            size += len(term.encode("utf-8")) + 1
+            if len(learned) >= self._learned_limit or size > self._learned_bytes:
+                break
+            learned.append(term)
+        return tuple(learned)
+
     def _publish(self) -> KeywordMatcherSnapshot:
-        terms = self._lexicon.active_terms()
-        current = self.snapshot()
-        if current.domain_terms == terms:
-            return current
-        snapshot = replace(self._base, domain_terms=terms)
-        self._snapshot = snapshot
-        return snapshot
+        """Learned terms join the profile's approved terms; they never redefine the base."""
+        learned = self._learned_terms()
+        if learned != self._learned:
+            self._learned = learned
+            self._snapshot = replace(self._base, approved_terms=(*self._base.approved_terms, *learned))
+        return self._snapshot
+
+
+def _term(value: str) -> str:
+    normalized = normalize_text(value, preserve_newlines=True)
+    if not normalized or "\n" in normalized:
+        raise ValueError("word must be nonempty and contain no line break")
+    if len(normalized) > MAX_TERM_CODEPOINTS or len(normalized.encode("utf-8")) > MAX_MATCHER_TERM_BYTES:
+        raise ValueError("word exceeds its size bound")
+    return normalized
+
+
+def _text_bytes(terms) -> int:
+    return sum(len(term.encode("utf-8")) + 1 for term in terms)
 
 
 __all__ = ["TopicKeywordMatcherRuntime"]

@@ -22,7 +22,7 @@ export const page = (urlId: number, name = `page-${urlId}`): TopicReviewItem => 
     keyword_matches: [{ term: 'archive', kind: 'approved', occurrences: 2 }],
     dom: {
       is_probably_readable: true, paragraph_count: 2, content_block_count: 3,
-      candidate_content_block_count: 4, template_noise_ratio: 0.1,
+      template_noise_ratio: 0.1,
       region_counts: { main: 2, navigation: 1 }, language: 'en',
     },
   },

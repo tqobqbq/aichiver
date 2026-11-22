@@ -10,7 +10,7 @@ from aichiver.authoring.state import WorkflowConflict
 from aichiver.authoring.store import AuthoringJobRepository
 from aichiver.db.enums import LlmJobPhase, LlmJobState
 from aichiver.db.models import AuthoringWorkflow, LlmJob, SiteAiPackage
-from tests.unit.authoring.jobs.test_parallel_workers import jobs
+from tests.unit.authoring.jobs.test_parallel_workers import block_generators, jobs, release_all
 
 
 def item(identity, priority):
@@ -182,24 +182,35 @@ def test_cancellation_during_sweep_cannot_hide_skipped_jobs(workflow, monkeypatc
     assert all(job.llm_job_id in service._queue for job in pending)
 
 
-def test_low_watermark_rediscovers_evicted_jobs_and_running_jobs_are_not_in_queue(workflow):
+def test_low_watermark_rediscovers_evicted_jobs_and_running_jobs_are_not_in_queue(workflow, monkeypatch):
     selected = jobs(workflow, 4)
     with workflow.sessions() as db:
         db.get(AuthoringWorkflow, selected[-1].job_id).runtime_error = '{}'
         db.commit()
     workflow.service._queue = LlmQueue(2, 0)
     workflow.service._sweep_batch_size = 1
-    workflow.reconcile()
-    assert {request.job.job_id for request in workflow.generator.requests} == {
-        selected[1].job_id, selected[3].job_id,
-    }
-    assert len(workflow.service._queue) == 0
-    with workflow.sessions() as db:
-        assert LlmJobRepository(db).watermarks() == (-1, 3)
-    workflow.reconcile()
-    assert {request.job.job_id for request in workflow.generator.requests} == {job.job_id for job in selected}
-    with workflow.sessions() as db:
-        assert LlmJobRepository(db).watermarks() == (3, 3)
+    started, release = block_generators(workflow, monkeypatch, selected)
+    try:
+        batches = [
+            ((selected[3], selected[1]), -1),
+            ((selected[0], selected[2]), 3),
+        ]
+        for batch, completed_cursor in batches:
+            workflow.service.reconcile()
+            assert all(started[job.job_id].wait(3) for job in batch)
+            with workflow.service._running_lock:
+                running = {job_id: run.finished for job_id, run in workflow.service._running.items()}
+                assert len(workflow.service._queue) == 0
+            assert running.keys() == {job.job_id for job in batch}
+            # SQLite ignores FOR UPDATE. PostgreSQL's test_execution_cursor covers concurrent commits.
+            for job in batch:
+                release[job.job_id].set()
+                running[job.job_id].result(timeout=5)
+            with workflow.sessions() as db:
+                assert LlmJobRepository(db).watermarks() == (completed_cursor, 3)
+    finally:
+        release_all(workflow, release)
+    assert sorted(request.job.job_id for request in workflow.generator.requests) == [job.job_id for job in selected]
 
 
 def test_interrupted_startup_sweep_must_finish_before_dispatch(workflow, monkeypatch):

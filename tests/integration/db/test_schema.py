@@ -5,7 +5,6 @@ import sqlalchemy as sa
 from aichiver.config import get_settings
 from aichiver.db.models import Base
 from aichiver.db.reset import reset_schema
-from aichiver.db.schema import FINAL_SCHEMA_REVISION
 
 
 def _reset(engine: sa.Engine) -> dict[str, object]:
@@ -26,10 +25,8 @@ def test_reset_schema_recreates_the_fresh_baseline(postgres_engine: sa.Engine) -
 
     status = _reset(postgres_engine)
 
-    assert status == {"status": "ready", "current_revision": FINAL_SCHEMA_REVISION}
-    assert set(sa.inspect(postgres_engine).get_table_names()) == set(Base.metadata.tables) | {"alembic_version"}
-    with postgres_engine.connect() as connection:
-        assert connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == FINAL_SCHEMA_REVISION
+    assert status == {"status": "ready"}
+    assert set(sa.inspect(postgres_engine).get_table_names()) == set(Base.metadata.tables)
 
 
 def test_reset_is_reentrant_with_the_project_second_function(postgres_engine: sa.Engine) -> None:

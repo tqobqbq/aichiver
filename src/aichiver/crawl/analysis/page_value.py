@@ -16,7 +16,6 @@ from site_package_sdk.state import LearningPrediction
 if TYPE_CHECKING:
     from aichiver.packages.context.base import DirectOperationContext
     from site_package_sdk.learning import KeywordMatcherSnapshot
-    from site_package_sdk.state import FetchedResponse
 
 _LOG = logging.getLogger(__name__)
 
@@ -30,13 +29,10 @@ class PageObservation:
 
 
 def observe_page_value(
-    context: DirectOperationContext, response: FetchedResponse, document: str,
+    context: DirectOperationContext, document: str,
     matcher: KeywordMatcherSnapshot | None, *, tree: HTMLParser, observe=nullcontext,
 ) -> PageObservation | None:
     """Score the page, stage the estimate on its URL and return it for its links."""
-    status = response.status_code
-    if status is None or not 200 <= status < 300 or status in {204, 205}:
-        return None
     if not document.strip() or looks_like_challenge(document):
         return None
     try:

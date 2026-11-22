@@ -5,7 +5,7 @@
 
 ## 复合检查
 
-配置 `.env.local`、PostgreSQL、fresh migration 与 bootstrap，并启动单 worker `serve` 后运行：
+配置 `.env.local`、PostgreSQL 与 bootstrap，并启动单 worker `serve` 后运行：
 
 ```bash
 make productize
@@ -35,7 +35,7 @@ execution readiness 通过时返回 `status: "ready"` 并以 0 退出；不扫�
 
 Execution 检查包括：
 
-- 当前 Alembic revision；
+- 平台表已创建；
 - 空 Artifact bootstrap 和 packfile 深度完整性检查；
 - frontier identity/state 一致性（URL 与 state 的全表盘点，只在 gate 的 deep 检查中执行）；
 - Package 0 存在且已启用。“active 非零 package 必有 current commit、Package 0 没有 commit”由 writer 在 package
