@@ -40,7 +40,6 @@ def test_review_queue_returns_only_identity_without_loading_evidence(monkeypatch
         10,
         "https://example.com/topic",
         path="/topic",
-        epistemic=20,
         score=70,
     )
     domain = FullDomain(id=1, apex_domain_id=1, subdomain=None)
@@ -70,7 +69,6 @@ def test_exact_review_item_keeps_labeled_or_suppressed_pages_correctable() -> No
         10,
         "https://example.com/topic",
         path="/topic",
-        epistemic=20,
         score=70,
     )
     state.suppression_reason = "operator-policy"
@@ -176,7 +174,6 @@ def test_current_label_shares_one_subject_lookup_and_bounded_evidence_snapshot(
         10,
         "https://example.com/topic",
         path="/topic",
-        epistemic=30,
         score=58,
     )
     state.page_pct = 900
@@ -201,7 +198,7 @@ def test_current_label_shares_one_subject_lookup_and_bounded_evidence_snapshot(
     monkeypatch.setattr(
         topic_review.capture_lookup, "read_decoded_selection_bytes", read_bytes,
     )
-    prediction = LearningPrediction(0.61, epistemic=0.8, information=0.02, percentile=0.9, verify=True)
+    prediction = LearningPrediction(0.61, percentile=0.9, verify=True)
     predicted = []
 
     def predict_page(features):
@@ -233,11 +230,9 @@ def test_current_label_shares_one_subject_lookup_and_bounded_evidence_snapshot(
     assert item["page_evidence"]["keyword_matches"] == [
         {"term": "rosarium", "kind": "approved", "occurrences": 1}
     ]
-    assert item["page_model"] == {
-        "value": 0.61, "epistemic": 0.8, "information": 0.02, "percentile": 0.9, "verify": True,
-    }
+    assert item["page_model"] == {"value": 0.61, "percentile": 0.9, "verify": True}
     assert item["current_projection"] == {
-        "score": 0.58, "epistemic": 0.3, "page_percentile": 0.9,
+        "score": 0.58, "page_percentile": 0.9,
         "best_parent_percentile": None, "admission_propensity": 1.0,
     }
 
@@ -393,7 +388,6 @@ def test_record_page_label_keeps_only_current_metadata_and_consumes_x_after_comm
         10,
         "https://example.com/topic",
         path="/topic",
-        epistemic=20,
         score=70,
     )
     state.suppression_reason = "operator-policy"
@@ -418,7 +412,7 @@ def test_record_page_label_keeps_only_current_metadata_and_consumes_x_after_comm
     assert not hasattr(row, "feature_blob")
     assert not hasattr(row, "evidence_json")
     assert row.source is PageLabelSource.HUMAN
-    assert (state.score, state.epistemic) == (0, 20)
+    assert state.score == 0
     assert state.suppression_reason == "operator-policy"
     assert state.score_version == 1
     assert db.flushed is True
@@ -460,7 +454,6 @@ def test_valid_label_replaces_current_state_except_same_capture_human(
         10,
         "https://example.com/topic",
         path="/topic",
-        epistemic=0,
         score=100,
     )
     db = _Db({(GetUrlState,): [state]}, latest_capture_ids={10: 123})
@@ -589,7 +582,6 @@ def test_record_page_label_rejects_evidence_from_a_stale_capture() -> None:
         10,
         "https://example.com/topic",
         path="/topic",
-        epistemic=20,
         score=70,
     )
     db = _Db({(GetUrlState,): [state]}, latest_capture_ids={10: 124})
@@ -623,9 +615,9 @@ def test_online_label_runs_after_commit_and_records_the_sampling_arm() -> None:
         assert db.committed
         outcomes.append(outcome)
 
-    def consume(passed_features, label):
+    def consume(passed_features, label, arm):
         assert db.committed
-        observed.append((passed_features, label))
+        observed.append((passed_features, label, arm))
 
     service.bind_online_label(consume)
     row = service.record_page_label(
@@ -633,7 +625,7 @@ def test_online_label_runs_after_commit_and_records_the_sampling_arm() -> None:
         expected_capture_id=123, arm=LabelArm.RANDOM, propensity=0.006,
     )
     assert (row.arm, row.propensity) == (LabelArm.RANDOM, 0.006)
-    assert observed == [(features, "weak")]
+    assert observed == [(features, "weak", LabelArm.RANDOM)]
     assert outcomes == [{"outcome": "persisted", "url_id": 10, "capture_id": "123"}]
 
 
@@ -786,7 +778,6 @@ def _url(
     original_url: str,
     *,
     path: str,
-    epistemic: int | None = None,
     score: int = 0,
 ) -> tuple[GetUrl, GetUrlState]:
     url = GetUrl(
@@ -798,7 +789,6 @@ def _url(
     state = GetUrlState(
         url_id=url_id,
         score=score,
-        epistemic=epistemic,
         score_version=0,
         admission_propensity=1000,
         learning_capture_id=123,

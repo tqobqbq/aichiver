@@ -451,6 +451,7 @@ class ProductionRunEnvironment:
             if counts:
                 runtime.record_frontier_decisions({
                     "source_url_id": source_url_id,
+                    "source_value": None if page is None else page.prediction.value,
                     "source_percentile": None if page is None else page.prediction.percentile,
                     "counts": counts,
                 })

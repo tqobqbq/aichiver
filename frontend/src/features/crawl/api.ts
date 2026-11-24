@@ -26,7 +26,7 @@ export interface FrontierRunnerStatus {
   recrawl_lane: FrontierLaneStatus;
 }
 
-/** Discovery decisions since the service started: reasons (percentile, keyword, random, pruned, cold, ...) and tier_t1..t3. */
+/** Discovery decisions since the service started, by reason (trusted, percentile, keyword, hop, random, pruned, ...). */
 export type FrontierDecisionCounts = Record<string, number>;
 
 export interface FrontierSummaryPayload {

@@ -13,13 +13,12 @@ import { formatTimestamp } from '@/shared/lib/format';
 import { useRecordList } from '@/shared/lib/recordList';
 import { useToast } from '@/shared/lib/toast';
 
-const frontierTier = (rank: number): string => (rank <= 1000 ? 'T1' : rank === 1001 ? 'T2' : 'T3');
+const FRONTIER_RANKS = ['Trusted', 'Admitted', 'Hop', 'Explored'];
 const permille = (value: number | null): string => (value === null ? 'n/a' : (value / 1000).toFixed(3));
 
 const DECISION_LABELS: [string, string][] = [
-  ['tier_t1', 'T1'], ['tier_t2', 'T2'], ['tier_t3', 'T3'],
-  ['percentile', 'By parent percentile'], ['keyword', 'By keyword'], ['random', 'Random'],
-  ['pruned', 'Pruned'], ['cold', 'Cold start'],
+  ['trusted', 'From a trusted page'], ['percentile', 'By reference percentile'], ['keyword', 'By keyword'],
+  ['hop', 'Free hop'], ['random', 'Random'], ['pruned', 'Pruned'],
 ];
 
 const FrontierDecisions = ({ summary }: { summary: FrontierSummaryPayload }) => {
@@ -99,8 +98,8 @@ export const FrontierState = () => {
         { key: 'id', label: 'ID', className: 'record-mono', render: (row) => `#${row.id}` },
         { key: 'url', label: 'URL / domain', className: 'record-url', render: (row) => <RecordIdentity primary={row.url} secondary={`${row.apex_hostname} · full domain #${row.full_domain_id} · package #${row.site_ai_package_id}`} /> },
         { key: 'state', label: 'State / type', render: (row) => <RecordIdentity primary={<StatusBadge tone={row.suppression_reason ? 'bad' : row.admitted ? 'ok' : 'warn'}>{row.suppression_reason ? 'Suppressed' : row.admitted ? 'Admitted' : 'Not admitted'}</StatusBadge>} secondary={row.response_kind ?? row.discovered_kind} /> },
-        { key: 'score', label: 'Value / epistemic', className: 'record-number', render: (row) => `${row.score} / ${row.epistemic ?? 'n/a'}` },
-        { key: 'tier', label: 'Tier / parent', render: (row) => <RecordIdentity primary={frontierTier(row.frontier_rank)} secondary={`parent ${permille(row.best_parent_percentile)} · admitted p=${permille(row.admission_propensity)}`} /> },
+        { key: 'score', label: 'Value', className: 'record-number', render: (row) => row.score },
+        { key: 'rank', label: 'Rank / parent', render: (row) => <RecordIdentity primary={FRONTIER_RANKS[row.frontier_rank]} secondary={`parent ${permille(row.best_parent_percentile)} · admitted p=${permille(row.admission_propensity)}`} /> },
         { key: 'fetch', label: 'Last fetch', render: (row) => <RecordIdentity primary={`HTTP ${row.last_http_status ?? 'n/a'}`} secondary={formatTimestamp(row.last_fetch_success_at)} /> },
         { key: 'processing', label: 'Processing', render: (row) => <RecordIdentity primary={`${row.processing_completed_count} completed · ${row.processing_consecutive_failures} failures`} secondary={row.suppression_reason ?? row.last_processing_error_kind ?? row.last_fetch_error_kind} /> },
       ]}

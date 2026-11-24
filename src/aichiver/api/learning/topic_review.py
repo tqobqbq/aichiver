@@ -190,9 +190,8 @@ def decide_term_candidate(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-def _review_cursor(key: dict[str, object]) -> tuple[int, int, int]:
+def _review_cursor(key: dict[str, object]) -> tuple[int, int]:
     return (
         cursor_int(key, "score"),
-        cursor_int(key, "epistemic"),
         cursor_int(key, "url_id", minimum=SIGNED_INT32_MIN, maximum=SIGNED_INT32_MAX),
     )

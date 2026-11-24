@@ -11,38 +11,40 @@ import pytest
 
 from site_package_sdk import LearningPrediction
 
-from aichiver.crawl.learning.runtime import (
-    CoordinatorLearningRuntime,
-    build_coordinator_learning_runtime,
-    profile_queries,
-)
+from aichiver.crawl.learning.runtime import CoordinatorLearningRuntime, build_coordinator_learning_runtime
+from aichiver.db.enums import LabelArm
 from aichiver.learning.page_model import ModelParameters, PageModel
 from aichiver.learning.policy import load_topic_learning_policy
+from aichiver.learning.reference import ReferenceSample
 from tests.helpers.crawl import extract_page_features
-from aichiver.learning.topic.profile import TopicProfile, TopicSeedUrl
 
 POLICY = load_topic_learning_policy()
 PARAMETERS = ModelParameters(
-    prior_intercept=-2.0, intercept_variance=4.0, weight_variance_total=4.0,
-    standardize_pages=3, percentile_window=100,
+    prior_intercept=-2.0, prior_keyword_weight=1.0, intercept_variance=4.0, weight_variance_total=4.0,
 )
+ARMS = tuple(arm.name.lower() for arm in LabelArm)
+REFERENCE = np.random.default_rng(0).normal(size=(50, 5))
 PAGE = extract_page_features(
     "<main><p>Rosarium notes describe the characters and their school in readable detail.</p></main>"
 )
 
 
 class _Encoder:
-    dimension = 4
+    dimension = 5
 
     def raw_features(self, text: str, keyword_score: float) -> np.ndarray:
         seed = sum(map(ord, text)) % 997
-        vector = np.random.default_rng(seed).normal(size=self.dimension + 1)
+        vector = np.random.default_rng(seed).normal(size=self.dimension)
         return np.append(vector, 3.0 * math.log1p(keyword_score))
+
+
+def _model() -> PageModel:
+    return PageModel(REFERENCE, PARAMETERS, ARMS)
 
 
 def _runtime(tmp_path, *, every: int = 2, model: PageModel | None = None, **kwargs) -> CoordinatorLearningRuntime:
     return CoordinatorLearningRuntime(
-        policy=POLICY, encoder=_Encoder(), model=PageModel(6, PARAMETERS) if model is None else model,
+        policy=POLICY, encoder=_Encoder(), model=_model() if model is None else model,
         checkpoint_path=tmp_path / "page-model.npz", checkpoint_every_updates=every, **kwargs,
     )
 
@@ -53,8 +55,8 @@ def test_disabled_runtime_is_unavailable_and_names_its_failure(tmp_path) -> None
         policy=None, encoder=None, model=None, checkpoint_path=tmp_path / "page-model.npz",
         checkpoint_every_updates=1, failure=failure,
     )
-    assert runtime.predict_page(PAGE, observe=True) == LearningPrediction.unavailable()
-    runtime.record_page_label(PAGE, "strong")
+    assert runtime.predict_page(PAGE) == LearningPrediction.unavailable()
+    runtime.record_page_label(PAGE, "strong", LabelArm.MANUAL)
     assert runtime.status_lineage().frontier is None
     status = runtime.status_snapshot()
     assert (status["state"], status["error_kind"], status["model"]) == ("disabled", "ValueError", None)
@@ -62,50 +64,41 @@ def test_disabled_runtime_is_unavailable_and_names_its_failure(tmp_path) -> None
     assert not (tmp_path / "page-model.npz").exists()
 
 
-def test_prediction_serves_percentiles_only_after_the_scale_freezes(tmp_path) -> None:
+def test_prediction_ranks_a_page_from_the_first_one(tmp_path) -> None:
     runtime = _runtime(tmp_path)
     assert runtime.status_lineage().frontier == POLICY.frontier
-    assert runtime.predict_page(extract_page_features("<p>Too short.</p>"), observe=True) == (
-        LearningPrediction.unavailable()
-    )
-    cold = runtime.predict_page(PAGE, observe=True)
-    assert cold.available and cold.percentile is None and cold.epistemic == pytest.approx(2.0)
-    for _ in range(PARAMETERS.standardize_pages):
-        warm = runtime.predict_page(PAGE, observe=True)
-    assert warm.percentile is not None
-    assert warm.verify is (warm.value >= 0.5)
-    assert runtime.status_snapshot()["model"]["pages"] == PARAMETERS.standardize_pages
-
-
-def test_reads_do_not_observe_pages(tmp_path) -> None:
-    runtime = _runtime(tmp_path)
-    runtime.predict_page(PAGE)
-    assert runtime.status_snapshot()["model"]["pages"] == 0
+    assert runtime.predict_page(extract_page_features("<p>Too short.</p>")) == LearningPrediction.unavailable()
+    first = runtime.predict_page(PAGE)
+    assert first.available and 0.0 <= first.percentile <= 1.0
+    assert first.verify is (first.value >= 0.5)
+    assert runtime.predict_page(PAGE) == first
+    assert runtime.status_snapshot()["model"]["reference_pages"] == len(REFERENCE)
 
 
 def test_labels_checkpoint_on_schedule_and_close_saves_the_rest(tmp_path) -> None:
     keyword_matcher = MagicMock()
     runtime = _runtime(tmp_path, every=2, keyword_matcher=keyword_matcher)
     path = tmp_path / "page-model.npz"
-    runtime.record_page_label(PAGE, "weak")
+    runtime.record_page_label(PAGE, "weak", LabelArm.VALUE)
     assert not path.exists()
-    runtime.record_page_label(PAGE, "irrelevant")
+    runtime.record_page_label(PAGE, "irrelevant", LabelArm.RANDOM)
     assert path.exists()
-    runtime.record_page_label(PAGE, "strong")
+    runtime.record_page_label(PAGE, "strong", LabelArm.MANUAL)
     runtime.close()
-    restored = PageModel.load(path, 6, PARAMETERS)
+    restored = PageModel.load(path, REFERENCE, PARAMETERS, ARMS)
     assert restored.labels == 3
-    assert restored.pending_targets == [1.0, 0.0, 1.0]  # weak counts as relevant
+    arms = restored.status()["census"][0]["arms"]
+    assert {arm: row["positives"] for arm, row in arms.items()} == {"value": 1, "random": 0, "manual": 1}  # weak is relevant
     keyword_matcher.flush.assert_called_once_with()
     with pytest.raises(RuntimeError, match="closed"):
-        runtime.record_page_label(PAGE, "strong")
+        runtime.record_page_label(PAGE, "strong", LabelArm.MANUAL)
 
 
 def test_checkpoint_failure_degrades_status_without_losing_the_update(tmp_path) -> None:
-    model = PageModel(6, PARAMETERS)
+    model = _model()
     model.save = MagicMock(side_effect=OSError("disk full"))
     runtime = _runtime(tmp_path, every=1, model=model)
-    runtime.record_page_label(PAGE, "strong")
+    runtime.record_page_label(PAGE, "strong", LabelArm.WARM)
     assert model.labels == 1
     assert runtime.status_snapshot()["error_kind"] == "OSError"
 
@@ -145,31 +138,22 @@ def test_observed_pages_reach_the_sampler_until_close(tmp_path) -> None:
 
 def test_frontier_decisions_are_counted_and_logged(tmp_path) -> None:
     runtime = _runtime(tmp_path)
-    runtime.record_frontier_decisions({"source_url_id": 1, "counts": {"percentile": 2, "tier_t1": 2}})
+    runtime.record_frontier_decisions({"source_url_id": 1, "counts": {"percentile": 2, "hop": 2}})
     runtime.record_frontier_decisions({"source_url_id": 2, "counts": {"pruned": 3}})
-    assert runtime.frontier_decision_counts() == {"percentile": 2, "tier_t1": 2, "pruned": 3}
+    assert runtime.frontier_decision_counts() == {"percentile": 2, "hop": 2, "pruned": 3}
     lines = (tmp_path / "frontier-decisions.jsonl").read_text().splitlines()
     assert [json.loads(line)["source_url_id"] for line in lines] == [1, 2]
     assert runtime.status_snapshot()["frontier_decisions"]["pruned"] == 3
 
 
-def _profile() -> TopicProfile:
-    return TopicProfile(
-        canonical_name="Rosarium", aliases=("Rosa",), transliterations=("ロサリウム",), negative_terms=("shop",),
-        seed_urls=(TopicSeedUrl(url="https://example.com/"),), approved_terms=("Rosa", "Lillian"),
-    )
-
-
-def test_profile_queries_join_positive_terms_once() -> None:
-    assert profile_queries(_profile()) == ("Rosarium", "Rosarium Rosa ロサリウム Lillian")
-
-
-@pytest.mark.parametrize("missing", ["profile", "encoder"])
-def test_builder_disables_learning_without_profile_or_encoder(tmp_path, missing) -> None:
+@pytest.mark.parametrize("missing", ["reference", "encoder", "dimension"])
+def test_builder_disables_learning_without_reference_or_matching_encoder(tmp_path, monkeypatch, missing) -> None:
+    if missing == "dimension":
+        monkeypatch.setattr("aichiver.crawl.learning.runtime.PageEncoder", lambda path: _Encoder())
     runtime = build_coordinator_learning_runtime(
         checkpoint_dir=tmp_path, checkpoint_every_updates=1, encoder_dir=tmp_path / "absent",
-        profile=None if missing == "profile" else _profile(),
+        reference=None if missing == "reference" else ReferenceSample(REFERENCE[:, :4], ("page",) * len(REFERENCE)),
     )
     assert not runtime.enabled
     assert runtime.policy == POLICY
-    assert type(runtime.failure).__name__ == ("PolicyError" if missing == "profile" else "FileNotFoundError")
+    assert type(runtime.failure).__name__ == ("FileNotFoundError" if missing == "encoder" else "PolicyError")

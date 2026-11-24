@@ -5,109 +5,101 @@ import math
 import numpy as np
 import pytest
 
-from aichiver.learning.page_model import ModelParameters, PageModel, _predictive
+from aichiver.learning.page_model import CENSUS_BLOCK_LABELS, ModelParameters, PageModel
 
 PARAMETERS = ModelParameters(
-    prior_intercept=-2.0, intercept_variance=4.0, weight_variance_total=4.0,
-    standardize_pages=20, percentile_window=100,
+    prior_intercept=-2.0, prior_keyword_weight=1.0, intercept_variance=4.0, weight_variance_total=4.0,
 )
+ARMS = ("warm", "value", "random", "audit", "manual")
 
 
-def _raw(rng: np.random.Generator, positive: bool, dimension: int = 6) -> np.ndarray:
-    raw = rng.normal(size=dimension)
+def _raw(rng: np.random.Generator, positive: bool, dimension: int = 5) -> np.ndarray:
+    raw = rng.normal(size=dimension + 1)
     raw[0] += 2.0 if positive else -2.0
     raw[-1] = 3.0 * math.log1p(4.0 if positive else 0.0)
     return raw
 
 
-def _frozen(rng: np.random.Generator) -> PageModel:
-    model = PageModel(6, PARAMETERS)
-    for index in range(PARAMETERS.standardize_pages):
-        model.score(_raw(rng, index % 2 == 0), observe=True)
-    return model
+def _reference(rng: np.random.Generator, pages: int = 400) -> np.ndarray:
+    return np.array([_raw(rng, False)[:-1] for _ in range(pages)])
 
 
-def test_predictive_without_uncertainty_is_the_sigmoid_and_has_no_information() -> None:
-    p, information = _predictive(1.5, 0.0)
-    assert p == pytest.approx(1 / (1 + math.exp(-1.5)))
-    assert information == pytest.approx(0.0, abs=1e-12)
-    wide_p, wide_information = _predictive(0.0, 9.0)
-    assert wide_p == pytest.approx(0.5)
-    assert wide_information > 0.1
+def _model(rng: np.random.Generator) -> PageModel:
+    return PageModel(_reference(rng), PARAMETERS, ARMS)
 
 
-def test_cold_model_serves_the_prior_without_a_percentile() -> None:
-    model = PageModel(6, PARAMETERS)
-    score = model.score(np.ones(6), observe=True)
-    assert score.percentile is None
-    assert score.epistemic == pytest.approx(2.0)
-    assert model.pages == 1 and not model.ready
+def test_unlabeled_model_scores_from_the_prior_and_the_keyword_feature() -> None:
+    model = _model(np.random.default_rng(0))
+    plain = model.score(np.append(model.center, 0.0))
+    named = model.score(np.append(model.center, 3.0 * math.log1p(3.0)))
+    assert plain.p == pytest.approx(1 / (1 + math.exp(2.0)))
+    assert named.p == pytest.approx(1 / (1 + math.exp(2.0 - 3.0 * math.log1p(3.0))))
+    # Every reference page carries the prior logit; a keyword lifts a page above all of them.
+    assert (plain.percentile, named.percentile) == (0.0, 1.0)
 
 
-def test_labels_before_freeze_are_replayed_once_the_scale_is_frozen() -> None:
-    rng = np.random.default_rng(1)
-    model = PageModel(6, PARAMETERS)
-    for positive in (True, False, True):
-        model.update(_raw(rng, positive), float(positive))
-    assert len(model.pending_targets) == 3 and model.mean[1:].tolist() == [0.0] * 6
-
-    for index in range(PARAMETERS.standardize_pages):
-        model.score(_raw(rng, index % 2 == 0), observe=True)
-
-    assert model.ready and model.pending_targets == [] and model.labels == 3
-    assert np.abs(model.mean[1:]).sum() > 0
-
-
-def test_updates_learn_the_direction_and_shrink_epistemic_uncertainty() -> None:
+def test_labels_teach_the_direction_and_rank_against_the_reference_pages() -> None:
     rng = np.random.default_rng(2)
-    model = _frozen(rng)
-    positive, negative = _raw(rng, True), _raw(rng, False)
-    before = model.score(positive, observe=False)
+    model = _model(rng)
     for index in range(200):
         label = index % 2 == 0
-        model.update(_raw(rng, label), float(label))
-    after_positive = model.score(positive, observe=False)
-    after_negative = model.score(negative, observe=False)
+        model.update(_raw(rng, label), float(label), "random")
+    positive, negative = model.score(_raw(rng, True)), model.score(_raw(rng, False))
 
-    assert after_positive.p > 0.8 > 0.2 > after_negative.p
-    assert after_positive.epistemic < before.epistemic
-    assert after_positive.mutual_information < before.mutual_information + 1e-9
+    assert positive.p > 0.8 > 0.2 > negative.p
+    assert positive.percentile > 0.99 > negative.percentile
     assert np.all(np.linalg.eigvalsh(model.variance) > 0)
 
 
-def test_percentile_ranks_against_observed_pages_only() -> None:
-    model = _frozen(np.random.default_rng(3))
-    for value in np.linspace(-3, 3, 50):
-        model.score(np.array([value, 0, 0, 0, 0, 0.0]), observe=True)
-    size = model.ring_size
-    low = model.score(np.array([-10, 0, 0, 0, 0, 0.0]), observe=False)
-    high = model.score(np.array([10, 0, 0, 0, 0, 0.0]), observe=False)
-    assert model.ring_size == size
-    assert low.percentile <= high.percentile
+def test_percentile_ignores_the_keyword_feature_of_reference_pages() -> None:
+    rng = np.random.default_rng(3)
+    model = _model(rng)
+    for index in range(100):
+        model.update(_raw(rng, index % 2 == 0), float(index % 2 == 0), "warm")
+    embedding = _raw(rng, False)[:-1]
+    assert model.score(np.append(embedding, 5.0)).percentile >= model.score(np.append(embedding, 0.0)).percentile
+    logits = model.mean[0] + (np.array([embedding]) - model.center) / model.scale @ model.mean[1:-1]
+    assert model.score(np.append(embedding, 0.0)).p == pytest.approx(1 / (1 + math.exp(-logits[0])))
 
 
-def test_checkpoint_round_trip_restores_predictions_and_pending_labels(tmp_path) -> None:
+def test_census_holds_the_estimate_before_each_label_by_block_and_arm() -> None:
     rng = np.random.default_rng(4)
-    path = tmp_path / "page-model.npz"
-    cold = PageModel(6, PARAMETERS)
-    cold.update(_raw(rng, True), 1.0)
-    cold.save(path)
-    restored_cold = PageModel.load(path, 6, PARAMETERS)
-    assert len(restored_cold.pending_targets) == 1 and not restored_cold.ready
+    model = _model(rng)
+    raw = _raw(rng, True)
+    before = model.score(raw).p
+    model.update(raw, 1.0, "value")
+    for index in range(CENSUS_BLOCK_LABELS):
+        model.update(_raw(rng, index % 4 == 0), float(index % 4 == 0), "random" if index % 2 else "audit")
+    first, second = model.status()["census"]
 
-    model = _frozen(rng)
+    assert (first["first_label"], first["labels"]) == (1, CENSUS_BLOCK_LABELS)
+    assert (second["first_label"], second["labels"]) == (CENSUS_BLOCK_LABELS + 1, 1)
+    assert first["arms"]["value"] == {"labels": 1, "positives": 1, "expected_positives": round(before, 3)}
+    assert first["unbiased_labels"] == CENSUS_BLOCK_LABELS - 1 and first["unbiased_log_loss"] > 0
+    positives = sum(arm["positives"] for arm in first["arms"].values())
+    assert first["missed_positives"] + first["verify_labels"] - first["false_alarms"] == positives
+    assert second["unbiased_labels"] == 1 and second["verify_precision"] in {None, 0.0, 1.0}
+
+
+def test_checkpoint_round_trip_restores_predictions_and_census(tmp_path) -> None:
+    rng = np.random.default_rng(5)
+    path = tmp_path / "page-model.npz"
+    reference = _reference(rng)
+    model = PageModel(reference, PARAMETERS, ARMS)
     for index in range(30):
-        model.update(_raw(rng, index % 3 == 0), float(index % 3 == 0))
+        model.update(_raw(rng, index % 3 == 0), float(index % 3 == 0), "manual")
     probe = _raw(rng, True)
     model.save(path)
-    restored = PageModel.load(path, 6, PARAMETERS)
+    restored = PageModel.load(path, reference, PARAMETERS, ARMS)
 
-    assert restored.score(probe, observe=False) == model.score(probe, observe=False)
+    assert restored.score(probe) == model.score(probe)
     assert restored.status() == model.status()
     with pytest.raises(ValueError, match="does not match"):
-        PageModel.load(path, 7, PARAMETERS)
+        PageModel.load(path, reference[:-1], PARAMETERS, ARMS)
+    with pytest.raises(ValueError, match="does not match"):
+        PageModel.load(path, reference, PARAMETERS, ARMS[:-1])
 
 
 def test_missing_checkpoint_starts_from_the_prior(tmp_path) -> None:
-    model = PageModel.load(tmp_path / "absent.npz", 6, PARAMETERS)
-    assert model.mean[0] == PARAMETERS.prior_intercept and model.labels == 0
+    model = PageModel.load(tmp_path / "absent.npz", _reference(np.random.default_rng(6)), PARAMETERS, ARMS)
+    assert (model.mean[0], model.mean[-1], model.labels) == (-2.0, 1.0, 0)

@@ -2,7 +2,7 @@ import pytest
 
 from aichiver.db.enums import UrlKind
 from aichiver.db.models import GetUrlState
-from site_package_sdk import DiscoveredLinkReference, FetchedResponse
+from site_package_sdk import DiscoveredLinkReference, FetchedResponse, LearningPrediction
 from tests.integration.packages.context.test_urls_behaviors import _Learning, _direct_urls, _seed_default_package
 
 pytestmark = pytest.mark.integration
@@ -11,7 +11,9 @@ TARGET = "https://example.com/target"
 
 
 def reference(kind, percentile, *, dependency=False):
-    return DiscoveredLinkReference(TARGET, kind=kind, source_percentile=percentile, presentation_dependency=dependency)
+    # A trusted source admits the page link, so only the percentile bars decide.
+    source = LearningPrediction.unavailable() if percentile is None else LearningPrediction(0.5, percentile)
+    return DiscoveredLinkReference(TARGET, kind=kind, source=source, presentation_dependency=dependency)
 
 
 def response(kind, content_type="application/octet-stream", body=b""):
@@ -23,7 +25,7 @@ def _discover(db, link) -> int | None:
     return urls.submit_discovered((link,)).submissions[0].url_id
 
 
-# Resources need the 80th parent percentile, attachments the 95th; no random arm.
+# Resources need the 80th reference percentile of their parent, attachments the 95th; no random arm.
 @pytest.mark.parametrize("kind,percentile,expected", [
     (UrlKind.RESOURCE, 0.85, True), (UrlKind.RESOURCE, 0.75, False),
     (UrlKind.ATTACHMENT, 0.97, True), (UrlKind.ATTACHMENT, 0.9, False),

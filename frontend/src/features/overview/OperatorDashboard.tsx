@@ -1,6 +1,6 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { overviewApi, overviewKeys } from './api';
-import type { OperatorPayload } from './types';
+import type { LabelCensusBlock, OperatorPayload } from './types';
 import { PageSection, QueryState, StatusBadge } from '@/shared/components/Console';
 import { CountsStamp, estimatedUrlCount, useDisplayCountsQuery } from '@/shared/components/DisplayCounts';
 import { useToast } from '@/shared/lib/toast';
@@ -11,6 +11,13 @@ const KeyValueList = ({ rows, emptyLabel }: {
 }) => <ul className="list compact-list">
   {rows.length ? rows.map((row, index) => <li key={`${row.primary}-${index}`}><span>{row.primary}</span><span className="secondary">{row.secondary}</span></li>) : <li className="empty">{emptyLabel}</li>}
 </ul>;
+
+const CENSUS_ROWS = 5;
+const ratio = (value: number | null): string => (value === null ? 'n/a' : value.toFixed(3));
+const censusRow = (block: LabelCensusBlock) => ({
+  primary: `Labels ${block.first_label}–${block.first_label + block.labels - 1}`,
+  secondary: `log loss ${ratio(block.unbiased_log_loss)} (${block.unbiased_labels}) · verify precision ${ratio(block.verify_precision)} (${block.verify_labels}) · missed ${block.missed_positives} · false alarms ${block.false_alarms}`,
+});
 
 export const OperatorDashboard = () => {
   const { query: operator, recompute } = useDisplayCountsQuery(overviewKeys.operator, overviewApi.operator);
@@ -54,6 +61,11 @@ const Dashboard = ({ data, busy, onRecompute }: { data: OperatorPayload; busy: b
     { primary: 'Active runs', secondary: String(runtime.active_count) },
     { primary: 'Blocked packages', secondary: runtime.blocked_package_ids.length ? runtime.blocked_package_ids.map((id) => `#${id}`).join(', ') : 'None' },
   ];
+  const model = data.runtime.learning.model;
+  const modelRows = model ? [
+    { primary: 'Labels learned', secondary: `${model.labels} · ${model.reference_pages} reference pages · keyword weight ${model.keyword_weight.toFixed(2)}` },
+    ...model.census.filter((block) => block.labels).slice(-CENSUS_ROWS).reverse().map(censusRow),
+  ] : [];
   const countsFooter = <div className="section-actions"><CountsStamp computedAt={counts.computed_at} busy={busy} onRecompute={onRecompute} /></div>;
 
   return (
@@ -67,6 +79,10 @@ const Dashboard = ({ data, busy, onRecompute }: { data: OperatorPayload; busy: b
           {runtime.runs.map((run) => <div className="data-row" key={run.run_id}><div><strong>Package #{run.package_id} · {run.entry}{run.function_name ? ` · ${run.function_name}` : ''}</strong><small>{run.run_id} · {run.state} · PID {run.pid ?? 'not started'}{run.url ? ` · ${run.url}` : ''}</small></div><button type="button" className="secondary" aria-label={`Stop run ${run.run_id}`} disabled={stop.isPending} onClick={() => stop.mutate(run.run_id)}>Stop</button></div>)}
         </div> : <p className="empty">No active script runs</p>}
         <p className="hint">Stop cancels a run; effects already produced are not rolled back.</p>
+      </PageSection>
+      <PageSection title="Page Model" actions={<StatusBadge status={data.runtime.learning.state} />}>
+        <KeyValueList rows={modelRows} emptyLabel="Page model unavailable" />
+        <p className="hint">Per block of labels, newest first. Log loss is measured on random and audit labels; while it still falls the model is learning, and a level that stays is what the page features cannot express.</p>
       </PageSection>
       <PageSection title="Frontier Queue" actions={<StatusBadge tone="info">{estimatedUrlCount(frontier.estimated_total)}</StatusBadge>}>
         <KeyValueList rows={frontierRows} emptyLabel="Frontier data unavailable" />

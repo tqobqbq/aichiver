@@ -18,15 +18,20 @@ def _profile() -> TopicProfile:
     )
 
 
+REFERENCE = ("unrelated discussion",) * 2000
+
+
+def _runtime(checkpoint_path: Path | None = None, profile: TopicProfile | None = None) -> TopicKeywordMatcherRuntime:
+    return TopicKeywordMatcherRuntime(profile or _profile(), reference_texts=REFERENCE, checkpoint_path=checkpoint_path)
+
+
 def _validate_watershed(runtime: TopicKeywordMatcherRuntime) -> None:
     for _ in range(3):
         runtime.observe_term_label("Watershed northern expedition", "strong")
-    for _ in range(20):
-        runtime.observe_term_label("unrelated discussion", "irrelevant")
 
 
 def test_review_pin_veto_and_clear_publish_current_state(tmp_path):
-    runtime = TopicKeywordMatcherRuntime(_profile(), checkpoint_path=tmp_path / "lexicon.json")
+    runtime = _runtime(tmp_path / "lexicon.json")
     assert not runtime.snapshot().match("Watershed").has_positive
     runtime.review("Watershed", "pin")
     assert runtime.snapshot().approved_terms == ("flood plain", "watershed")
@@ -41,13 +46,12 @@ def test_review_pin_veto_and_clear_publish_current_state(tmp_path):
 
 
 def test_terms_validated_by_later_labels_are_enabled_until_vetoed():
-    runtime = TopicKeywordMatcherRuntime(_profile())
-    for _ in range(3):
-        runtime.observe_term_label("Watershed northern expedition", "strong")
-    # Positive hits alone are pending: nothing contrasts them yet.
+    runtime = _runtime()
+    runtime.observe_term_label("Watershed northern expedition", "strong")
+    runtime.observe_term_label("Watershed northern expedition", "weak")
+    # One later positive hit is pending.
     assert runtime.snapshot() is runtime.base_snapshot()
-    for _ in range(20):
-        runtime.observe_term_label("unrelated discussion", "irrelevant")
+    runtime.observe_term_label("Watershed northern expedition", "strong")
 
     validated = [row["term"] for row in runtime.candidates(limit=1000)["items"]]
     assert "watershed" in validated
@@ -62,7 +66,7 @@ def test_terms_validated_by_later_labels_are_enabled_until_vetoed():
 
 
 def test_learned_terms_respect_the_matcher_capacity_and_keep_pins_first():
-    runtime = TopicKeywordMatcherRuntime(_profile())
+    runtime = _runtime()
     runtime._learned_limit = 2
     _validate_watershed(runtime)
     runtime.review("manual pin", "pin")
@@ -72,7 +76,7 @@ def test_learned_terms_respect_the_matcher_capacity_and_keep_pins_first():
 
 
 def test_candidates_limit_only_undecided_terms_and_report_the_full_total():
-    runtime = TopicKeywordMatcherRuntime(_profile())
+    runtime = _runtime()
     _validate_watershed(runtime)
     runtime.review("manual pin", "pin")
     runtime.review("expired veto", "veto")
@@ -91,7 +95,7 @@ def test_manual_decisions_are_bounded(monkeypatch):
     from aichiver.crawl.learning import keyword_matcher
 
     monkeypatch.setattr(keyword_matcher, "MAX_DECISIONS", 2)
-    runtime = TopicKeywordMatcherRuntime(_profile())
+    runtime = _runtime()
     runtime.review("one", "pin")
     runtime.review("two", "veto")
     with pytest.raises(ValueError, match="capacity"):
@@ -106,12 +110,12 @@ def test_manual_decisions_are_bounded(monkeypatch):
 
 def test_checkpoint_restores_decisions_and_evidence(tmp_path):
     path = tmp_path / "lexicon.json"
-    original = TopicKeywordMatcherRuntime(_profile(), checkpoint_path=path)
+    original = _runtime(path)
     _validate_watershed(original)
     original.review("northern", "veto")
     original.review("delta", "pin")
     assert path.is_file()
-    restored = TopicKeywordMatcherRuntime(_profile(), checkpoint_path=path)
+    restored = _runtime(path)
     assert restored.to_payload() == original.to_payload()
     assert restored.snapshot() == original.snapshot()
     assert restored.candidates() == original.candidates()
@@ -121,9 +125,9 @@ def test_checkpoint_restores_decisions_and_evidence(tmp_path):
 @pytest.mark.parametrize("text", ["ကမ္ဘာ", "ဘာသာ", "အားကစား", "မင်္ဂလာပါ"])
 def test_checkpoint_roundtrip_keeps_pinned_combining_mark_terms(tmp_path, text):
     path = tmp_path / "lexicon.json"
-    runtime = TopicKeywordMatcherRuntime(_profile(), checkpoint_path=path)
+    runtime = _runtime(path)
     runtime.review(text, "pin")
-    restored = TopicKeywordMatcherRuntime(_profile(), checkpoint_path=path)
+    restored = _runtime(path)
     assert restored.to_payload() == runtime.to_payload()
     assert restored.snapshot() == runtime.snapshot()
     assert restored.snapshot().match(f"river {text} delta").has_positive
@@ -131,13 +135,13 @@ def test_checkpoint_roundtrip_keeps_pinned_combining_mark_terms(tmp_path, text):
 
 def test_changed_profile_preserves_rejected_checkpoint_and_keeps_word_review(tmp_path, caplog):
     path = tmp_path / "lexicon.json"
-    original = TopicKeywordMatcherRuntime(_profile(), checkpoint_path=path)
+    original = _runtime(path)
     original.review("watershed", "pin")
     original.review("spam", "veto")
     rejected = path.read_bytes()
     profile = replace(_profile(), approved_terms=("flood plain", "new anchor"))
 
-    restored = TopicKeywordMatcherRuntime(profile, checkpoint_path=path)
+    restored = _runtime(path, profile)
 
     assert path.with_name("lexicon.json.rejected").read_bytes() == rejected
     assert not path.exists()
@@ -149,16 +153,16 @@ def test_changed_profile_preserves_rejected_checkpoint_and_keeps_word_review(tmp
     assert "different topic or policy" in caplog.text
     restored.review("fresh term", "pin")
     assert restored.snapshot().approved_terms == (*profile.approved_terms, "fresh term")
-    assert TopicKeywordMatcherRuntime(profile, checkpoint_path=path).to_payload() == restored.to_payload()
+    assert _runtime(path, profile).to_payload() == restored.to_payload()
     assert path.with_name("lexicon.json.rejected").read_bytes() == rejected
 
 
-@pytest.mark.parametrize("payload", (b"not json", b"\xff", b"{}", b"null", b'{"version":1,"decisions":{}}'))
+@pytest.mark.parametrize("payload", (b"not json", b"\xff", b"{}", b"null", b'{"version":2,"decisions":{}}'))
 def test_unreadable_startup_checkpoint_keeps_profile_only_vocabulary(tmp_path, payload):
     path = tmp_path / "lexicon.json"
     path.write_bytes(payload)
 
-    runtime = TopicKeywordMatcherRuntime(_profile(), checkpoint_path=path)
+    runtime = _runtime(path)
 
     assert runtime.snapshot() is runtime.base_snapshot()
     assert runtime.snapshot().match("River").has_positive
@@ -168,7 +172,7 @@ def test_unreadable_startup_checkpoint_keeps_profile_only_vocabulary(tmp_path, p
 
 def test_checkpoint_read_error_is_archived_before_profile_only_fallback(tmp_path, monkeypatch):
     path = tmp_path / "lexicon.json"
-    original = TopicKeywordMatcherRuntime(_profile(), checkpoint_path=path)
+    original = _runtime(path)
     original.review("watershed", "pin")
     rejected = path.read_bytes()
     read_text = Path.read_text
@@ -179,14 +183,14 @@ def test_checkpoint_read_error_is_archived_before_profile_only_fallback(tmp_path
         return read_text(checkpoint, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", fail_read)
-    restored = TopicKeywordMatcherRuntime(_profile(), checkpoint_path=path)
+    restored = _runtime(path)
     assert restored.snapshot() is restored.base_snapshot()
     assert path.with_name("lexicon.json.rejected").read_bytes() == rejected
 
 
 def test_invalid_refresh_retains_last_published_snapshot(tmp_path):
     path = tmp_path / "lexicon.json"
-    runtime = TopicKeywordMatcherRuntime(_profile(), checkpoint_path=path)
+    runtime = _runtime(path)
     runtime.review("watershed", "pin")
     before = runtime.snapshot()
     payload = json.loads(path.read_text())
@@ -201,7 +205,7 @@ def test_failed_checkpoint_publication_remains_dirty_and_can_retry(tmp_path, mon
     from aichiver.crawl.learning import keyword_matcher
 
     path = tmp_path / "lexicon.json"
-    runtime = TopicKeywordMatcherRuntime(_profile(), checkpoint_path=path)
+    runtime = _runtime(path)
     publish = keyword_matcher.atomic_replace_bytes
 
     def fail(_path, _payload):
@@ -213,39 +217,47 @@ def test_failed_checkpoint_publication_remains_dirty_and_can_retry(tmp_path, mon
     assert not path.exists()
     monkeypatch.setattr(keyword_matcher, "atomic_replace_bytes", publish)
     runtime.flush()
-    restored = TopicKeywordMatcherRuntime(_profile(), checkpoint_path=path)
+    restored = _runtime(path)
     assert restored.to_payload() == runtime.to_payload()
     assert "watershed" in restored.snapshot().approved_terms
 
 
 def test_topic_definition_cannot_be_silently_redefined_by_word_review():
-    runtime = TopicKeywordMatcherRuntime(_profile())
+    runtime = _runtime()
     with pytest.raises(ValueError, match="topic profile"):
         runtime.review("river", "veto")
     assert runtime.snapshot() is runtime.base_snapshot()
 
 
-def test_unchanged_vocabulary_reuses_snapshot_but_checkpoints_new_evidence(tmp_path):
+def test_irrelevant_labels_carry_no_term_evidence(tmp_path):
     path = tmp_path / "lexicon.json"
-    runtime = TopicKeywordMatcherRuntime(_profile(), checkpoint_path=path)
+    runtime = _runtime(path)
     before = runtime.snapshot()
     runtime.observe_term_label("Unrelated category page", "irrelevant")
 
     assert runtime.snapshot() is before
-    assert runtime.to_payload()["term_evidence"]["exposure"] == [0, 1]
-    assert TopicKeywordMatcherRuntime(_profile(), checkpoint_path=path).to_payload() == runtime.to_payload()
+    assert runtime.to_payload()["term_evidence"]["exposure"] == 0
+    assert not path.exists()
+
+
+def test_checkpoint_counted_against_another_reference_sample_is_rejected(tmp_path):
+    path = tmp_path / "lexicon.json"
+    _validate_watershed(_runtime(path))
+    restored = TopicKeywordMatcherRuntime(_profile(), reference_texts=REFERENCE[1:], checkpoint_path=path)
+    assert restored.snapshot() is restored.base_snapshot()
+    assert path.with_name("lexicon.json.rejected").is_file()
 
 
 def test_term_label_evidence_is_persisted_and_a_veto_keeps_the_term_out(tmp_path):
     path = tmp_path / "lexicon.json"
-    runtime = TopicKeywordMatcherRuntime(_profile(), checkpoint_path=path)
+    runtime = _runtime(path)
     before = runtime.snapshot()
     runtime.observe_term_label("Watershed northern expedition", "strong")
     assert runtime.snapshot() is before
     assert runtime.candidates()["candidate_total"] == 0
     assert runtime.candidates()["pending_total"] > 0
     assert all(row["positive_exposure"] == 0 for row in runtime.candidates()["pending_items"])
-    restored = TopicKeywordMatcherRuntime(_profile(), checkpoint_path=path)
+    restored = _runtime(path)
     assert restored.candidates() == runtime.candidates()
     runtime.review("watershed", "veto")
     runtime.observe_term_label("watershed", "strong")

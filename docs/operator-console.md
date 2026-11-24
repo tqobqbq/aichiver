@@ -17,7 +17,7 @@
 
 | Path | 页面 | 用途 |
 |---|---|---|
-| `/overview` | Overview | Schema/execution readiness、共享 Runtime 与 Stop、frontier 与 package 统计 |
+| `/overview` | Overview | Schema/execution readiness、共享 Runtime 与 Stop、页面模型学习指标、frontier 与 package 统计 |
 | `/archive` | Archive | URL identity 搜索、所选 GET/POST identity 的完整 capture 历史和 replay 链接 |
 | `/crawl` | Crawl | 手工抓取与回执、frontier retry/suppress、domain、黑名单解除和 crawl plan 管理 |
 | `/site-ai` | Site AI | Apex binding、jobs、candidate 审核、package files、authoring policy 与 GLOBAL_NOTES 审核 |
@@ -60,6 +60,10 @@ Overview 的 Runtime 卡使用 `GET /api/readiness` 中唯一共享 Runtime 的�
 `runtime.package_runtime` 直接就是快照，没有额外的 `available` 包装。缺少 AppResources 时返回 503、`detail="application is unavailable"`；
 读取失败或 Runtime 不可用时明确显示错误或 unavailable，不能用零运行伪装成正常空闲；可重试读取。
 `/health` 是不访问数据库的存活检查，返回 status/app，不是运行列表的数据源。
+
+Overview 的 Page Model 卡读取同一快照的 `runtime.learning`：已学习的标注数、参照页数、关键词权重，以及最近 5 个标注区块
+（每 200 条）的 random/audit log loss、verify 精度、漏报和误报。log loss 仍在下降表示模型还在学习，稳定不降的水平是页面特征
+无法表达的部分；界面不展示逐页不确定性。
 
 快照提供 `closed`、`cell_target`（空闲 Cell 的软 LRU 目标）、`active_count`、`blocked_package_ids`、`runs` 和 `cells`。
 `active_count` 包含所有已接受、仍排队或运行的调用，也包括 lifecycle。每个 run 包含 `run_id`、`package_id`、`entry`、
@@ -353,13 +357,13 @@ AppResources 组装页面 provider，手动标注与自动标注分别读取对�
 没有可用 topic vocabulary 时不构造 provider，API 返回 503。模型失败或无效输出返回错误，不写成 irrelevant；
 缺少证据时不调用模型。Term Candidates 主列表只显示有后续正负区分证据的词和人工决定；未达门槛的提案单独折叠。
 新词仅由有效正例标签提出，优先完整引用标题和完整词单元；发现当次不进入后续命中/曝光。
-自动候选要求后续正例命中至少2次、后续负例曝光至少8次，且Wilson保守差值为正；该分数是排序启发式，不是置信概率。
-界面显示来源、发现次数、正负后续命中/曝光、比例及差值，未有某类曝光时显示No data；人工仍使用pin/veto/clear调整。
+自动候选要求后续正例命中至少2次，且提升度（后续正例命中率的Wilson下界除以参照样本命中率的Wilson上界）不低于100；无关标注不参与。
+界面显示来源、发现次数、后续正例命中/曝光与比例、参照命中/页数及提升度，尚无数据时显示No data；参照命中只统计到判定所需为止，常见词显示的是封顶值。人工仍使用pin/veto/clear调整。
 自动候选在界面标为 Enabled：它与 pin 的词一起进入发布的关键词快照，下一次 package 调用起生效。
 
 术语标签独立于页面分类模型。同 Capture 仅首次持久化结果为有效分类时计入术语证据；其他 Capture 或 URL 的重复正文可以分别贡献观察。
 
-自动标注按 warm-up、epistemic、value、random、audit 抽样，有界 FIFO 使用 LLM 配置中的实时并发限额。队列满时丢弃本次入队；停机时释放尚未处理的样本。人工优先级在派发和写入时核对。
+自动标注按 warm-up、value、random、audit 抽样，有界 FIFO 使用 LLM 配置中的实时并发限额。队列满时丢弃本次入队；停机时释放尚未处理的样本。人工优先级在派发和写入时核对。
 
 ## 检查与排障
 

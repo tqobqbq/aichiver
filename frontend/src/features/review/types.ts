@@ -11,7 +11,6 @@ export interface KeywordMatch {
 
 interface PageProjection {
   score: number;
-  epistemic: number | null;
   page_percentile: number | null;
   best_parent_percentile: number | null;
   admission_propensity: number;
@@ -37,8 +36,6 @@ interface PageFeatureEvidence {
 
 interface PageModelPrediction {
   value: number;
-  epistemic: number | null;
-  information: number | null;
   percentile: number | null;
   verify: boolean;
 }
@@ -110,11 +107,10 @@ export interface TermCandidate {
   positive_hits: number;
   positive_exposure: number;
   positive_rate: number | null;
-  negative_hits: number;
-  negative_exposure: number;
-  negative_rate: number | null;
-  rate_difference: number | null;
-  contrast_margin: number | null;
+  /** Reference pages containing the term; counted once the term has enough positive hits, and no further than the gate needs. */
+  reference_hits: number | null;
+  reference_pages: number;
+  lift: number | null;
 }
 
 export interface TermCandidatesPayload {
@@ -123,11 +119,11 @@ export interface TermCandidatesPayload {
   pending_items: TermCandidate[];
   pending_total: number;
   evidence: {
-    kind: 'subsequent_labeled_observations';
+    kind: 'later_positive_observations_against_reference_pages';
     positive_observations: number;
-    negative_observations: number;
+    reference_pages: number;
     min_positive_hits: number;
-    min_negative_exposure: number;
+    min_lift: number;
   };
 }
 

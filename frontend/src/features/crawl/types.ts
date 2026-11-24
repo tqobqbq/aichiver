@@ -25,7 +25,6 @@ export interface FrontierItem {
   processing_completed_count: number;
   last_fetch_success_at: number | null;
   score: number;
-  epistemic: number | null;
   page_percentile: number | null;
   best_parent_percentile: number | null;
   frontier_rank: number;

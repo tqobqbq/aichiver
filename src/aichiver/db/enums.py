@@ -51,11 +51,10 @@ class LabelArm(CodedStrEnum):
     """Why a page was sent for a label; see the labeling policy."""
 
     WARM = ("warm", 0)
-    EPISTEMIC = ("epistemic", 1)
-    VALUE = ("value", 2)
-    RANDOM = ("random", 3)
-    AUDIT = ("audit", 4)
-    MANUAL = ("manual", 5)
+    VALUE = ("value", 1)
+    RANDOM = ("random", 2)
+    AUDIT = ("audit", 3)
+    MANUAL = ("manual", 4)
 
 
 class LlmOperation(CodedStrEnum):

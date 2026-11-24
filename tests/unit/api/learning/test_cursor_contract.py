@@ -7,9 +7,9 @@ from aichiver.api.learning.topic_review import _review_cursor
 def test_topic_review_cursors_accept_full_signed_int32_identities() -> None:
     minimum = -(1 << 31)
 
-    assert _review_cursor({"score": 1, "epistemic": 2, "url_id": minimum}) == (1, 2, minimum)
+    assert _review_cursor({"score": 1, "url_id": minimum}) == (1, minimum)
 
 
 def test_topic_review_cursor_rejects_id_outside_signed_int32() -> None:
     with pytest.raises(CursorError):
-        _review_cursor({"score": 1, "epistemic": 2, "url_id": 1 << 31})
+        _review_cursor({"score": 1, "url_id": 1 << 31})

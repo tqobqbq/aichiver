@@ -8,16 +8,18 @@ DiscoveredLinkReference items in one stage. Score updates use ``get_states`` and
 ``update_scores(expected_score_version=...)``; on UrlScoreConflict use its current
 state. Scores or links placed in a return value submit nothing.
 
-Automatic discoveries use ``submit_discovered`` with the source page's
-page-model percentile (``learning.predict_page``), the link's anchor text and
-the target's page/resource/attachment hint. Pages below the pruning percentile
-are admitted only on a keyword hit or a small random draw; resources and
-attachments need a higher source percentile, presentation dependencies follow
-their page. ``submit``/``submit_many`` are explicit business submissions, not a
-way to bypass discovery admission or restore rejected links.
+Automatic discoveries use ``submit_discovered`` with the source page's estimate
+(``learning.predict_page``), the link's anchor text and the target's
+page/resource/attachment hint. A source page passes its page links when it is
+trusted (high value), ranks at the admission percentile, or was itself linked
+from a trusted page; otherwise only a keyword hit or a small random draw admits
+a link. Resources and attachments need their own source percentile,
+presentation dependencies follow their page. ``submit``/``submit_many`` are
+explicit business submissions, not a way to bypass discovery admission or
+restore rejected links.
 
 ``stage_page_prediction(prediction)`` records the selected page's own model
-estimate (value, epistemic uncertainty, percentile) on its URL state.
+estimate (value, percentile) on its URL state.
 
 ``stage_fetch_observation(response)`` is only for an actual GET of the selected
 canonical URL; never relabel an API or child response. ``stage_fetch_failure(url,

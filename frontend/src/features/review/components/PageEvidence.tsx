@@ -29,7 +29,6 @@ const ModelProjection = ({ item }: { item: TopicReviewItem }) => {
         <h4>Page model</h4>
         <dl className="metric-row">
           <div><dt>Value</dt><dd>{formatPercent(model?.value)}</dd></div>
-          <div><dt>Epistemic</dt><dd>{model?.epistemic?.toFixed(2) ?? 'n/a'}</dd></div>
           <div><dt>Percentile</dt><dd>{formatPercent(model?.percentile)}</dd></div>
           <div><dt>Verify</dt><dd>{model ? (model.verify ? 'Yes' : 'No') : 'n/a'}</dd></div>
         </dl>
@@ -38,7 +37,6 @@ const ModelProjection = ({ item }: { item: TopicReviewItem }) => {
         <h4>Current projection</h4>
         <dl className="metric-row">
           <div><dt>Score</dt><dd>{formatPercent(projection.score)}</dd></div>
-          <div><dt>Epistemic</dt><dd>{projection.epistemic?.toFixed(2) ?? 'n/a'}</dd></div>
           <div><dt>Page pct</dt><dd>{formatPercent(projection.page_percentile)}</dd></div>
           <div><dt>Parent pct</dt><dd>{formatPercent(projection.best_parent_percentile)}</dd></div>
           <div><dt>Admission p</dt><dd>{formatPercent(projection.admission_propensity)}</dd></div>

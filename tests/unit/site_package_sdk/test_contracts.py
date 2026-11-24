@@ -627,10 +627,11 @@ def test_same_target_occurrences_keep_their_own_anchor_text():
         '<main><a href="/story#characters">Yumi and Sachiko character analysis</a></main>'
     )
     extracted = extract_document_references("https://example.com/", parse_html(document))
-    references = [link for link, _ in _discovered_references(extracted.html_links, source_percentile=0.8)]
+    source = LearningPrediction(0.1, 0.8)
+    references = [link for link, _ in _discovered_references(extracted.html_links, source=source)]
     assert references[0].url == references[1].url == "https://example.com/story"
     assert [item.anchor_text for item in references] == ["Details", "Yumi and Sachiko character analysis"]
-    assert {item.source_percentile for item in references} == {0.8}
+    assert {item.source for item in references} == {source}
 
 
 @pytest.mark.parametrize("html,kinds", [
@@ -639,7 +640,7 @@ def test_same_target_occurrences_keep_their_own_anchor_text():
 ])
 def test_discovery_order_spans_page_and_resource_kinds(html, kinds):
     extracted = extract_document_references("https://example.com/", parse_html(html))
-    references = [link for link, _ in _discovered_references(extracted.ordered, source_percentile=0.8)]
+    references = [link for link, _ in _discovered_references(extracted.ordered, source=LearningPrediction(0.1, 0.8))]
     assert [item.kind for item in references] == kinds
     assert len({item.url for item in references}) == 1
 
@@ -666,7 +667,7 @@ def test_default_discovery_consumes_one_operation_keyword_snapshot() -> None:
 
 
 @pytest.mark.parametrize("unmatched_terms", [0, 256])
-def test_page_value_stages_the_observed_prediction_and_passes_its_percentile(unmatched_terms: int) -> None:
+def test_page_value_stages_the_observed_prediction_and_passes_it_to_discovery(unmatched_terms: int) -> None:
     document = (
         "<html><body><article>River watershed research explains ecology "
         'while casino noise appears in this substantive report.</article><a href="/next">Next</a></body></html>'
@@ -677,7 +678,7 @@ def test_page_value_stages_the_observed_prediction_and_passes_its_percentile(unm
         approved_terms=(*(f"unused{index:03d}" for index in range(unmatched_terms)), "watershed"),
         negative_terms=("casino",),
     )
-    prediction = LearningPrediction(0.65, epistemic=0.3, information=0.01, percentile=0.9, verify=True)
+    prediction = LearningPrediction(0.65, percentile=0.9, verify=True)
     learning = _Learning(matcher=matcher, prediction=prediction)
     staged, submitted = [], []
     response = _response(body=document.encode(), content_type="text/html; charset=utf-8")
@@ -688,7 +689,7 @@ def test_page_value_stages_the_observed_prediction_and_passes_its_percentile(unm
     assert page.extraction == learning.observed[0] == extract_vocabulary_page_features(document, matcher)
     assert page.extraction.keyword_score > 3
     assert page.prediction == prediction and staged == [prediction]
-    assert submitted[0][0].source_percentile == 0.9
+    assert submitted[0][0].source == prediction
 
 
 def test_unavailable_page_prediction_is_not_staged() -> None:
@@ -703,7 +704,7 @@ def test_unavailable_page_prediction_is_not_staged() -> None:
 
     assert processed == ProcessUrlResult.completed()
     assert page is not None and not page.prediction.available
-    assert submitted[0][0].source_percentile is None
+    assert not submitted[0][0].source.available
     assert host.names() == ["urls.submit_discovered"]
 
 
@@ -716,7 +717,7 @@ def test_short_page_keeps_extraction_and_discovery_without_learning_observation(
     assert processed == ProcessUrlResult.completed()
     assert page is not None and not page.extraction.has_sufficient_label_evidence
     assert [reference.url for reference in submitted[0]] == ["https://example.com/next"]
-    assert submitted[0][0].source_percentile is None
+    assert not submitted[0][0].source.available
     assert host.names() == ["urls.submit_discovered"]
 
 
@@ -793,7 +794,7 @@ def test_disabled_default_discovery_carries_no_learning_evidence() -> None:
         process_page(analysis_context(learning=_Learning(frontier=None)), ProcessUrlResult.completed(page=response))
 
     assert len(submitted[0]) == 2
-    assert all(item.source_percentile is None and item.anchor_text == "" for item in submitted[0])
+    assert all(not item.source.available and item.anchor_text == "" for item in submitted[0])
 
 
 def test_render_result_has_explicit_http_semantics() -> None:

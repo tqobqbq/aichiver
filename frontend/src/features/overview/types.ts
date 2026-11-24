@@ -1,5 +1,17 @@
 import type { DisplayCounts } from '@/shared/api/wire';
 
+/** One block of consecutive labels: what the page model expected of the labeled pages against what the labels said. */
+export interface LabelCensusBlock {
+  first_label: number;
+  labels: number;
+  missed_positives: number;
+  false_alarms: number;
+  unbiased_labels: number;
+  unbiased_log_loss: number | null;
+  verify_labels: number;
+  verify_precision: number | null;
+}
+
 export interface OperatorPayload {
   execution_readiness: { status: string; reasons: string[] };
   authoring_preflight: { status: string; reasons: string[] };
@@ -18,6 +30,10 @@ export interface OperatorPayload {
         state: string;
         pid: number | null;
       }>;
+    };
+    learning: {
+      state: string;
+      model: { labels: number; reference_pages: number; keyword_weight: number; census: LabelCensusBlock[] } | null;
     };
   };
   counts: DisplayCounts;

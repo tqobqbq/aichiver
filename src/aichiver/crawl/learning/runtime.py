@@ -18,10 +18,11 @@ import time
 from site_package_sdk import LearningLineageSnapshot, LearningPrediction
 
 from aichiver.crawl.learning.keyword_matcher import TopicKeywordMatcherRuntime
+from aichiver.db.enums import LabelArm
 from aichiver.learning.page_model import ModelParameters, PageEncoder, PageModel
 from aichiver.learning.policy import PolicyError, TopicLearningPolicy, load_topic_learning_policy
+from aichiver.learning.reference import ReferenceSample
 from aichiver.learning.topic.features import PageFeatureExtraction
-from aichiver.learning.topic.profile import TopicProfile
 
 _LOG = logging.getLogger(__name__)
 CHECKPOINT_NAME = "page-model.npz"
@@ -31,7 +32,7 @@ VERIFY_VALUE = 0.5
 class CoordinatorLearningRuntime:
     """Serialized owner of the page model; encoding runs outside its lock.
 
-    Without a valid policy or encoder, predictions are unavailable, every link
+    Without a valid policy, reference sample or encoder, predictions are unavailable, every link
     is admitted as before learning existed, and status names the failure.
     """
 
@@ -67,10 +68,7 @@ class CoordinatorLearningRuntime:
     def checkpoint_path(self) -> Path:
         return self._checkpoint_path
 
-    def predict_page(
-        self, extraction: PageFeatureExtraction, *, observe: bool = False, deadline: float | None = None,
-    ) -> LearningPrediction:
-        """Score one page; ``observe`` counts a fetched page toward scale and percentiles."""
+    def predict_page(self, extraction: PageFeatureExtraction, *, deadline: float | None = None) -> LearningPrediction:
         if self._model is None or not extraction.has_sufficient_label_evidence:
             return LearningPrediction.unavailable()
         raw = self._encoder.raw_features(extraction.readable_text, extraction.keyword_score)
@@ -78,21 +76,19 @@ class CoordinatorLearningRuntime:
             return LearningPrediction.unavailable()
         try:
             self._require_open()
-            score = self._model.score(raw, observe=observe)
+            score = self._model.score(raw)
         finally:
             self._lock.release()
-        return LearningPrediction(
-            score.p, score.epistemic, score.mutual_information, score.percentile, verify=score.p >= VERIFY_VALUE,
-        )
+        return LearningPrediction(score.p, score.percentile, verify=score.p >= VERIFY_VALUE)
 
-    def record_page_label(self, extraction: PageFeatureExtraction, label: str) -> None:
+    def record_page_label(self, extraction: PageFeatureExtraction, label: str, arm: LabelArm) -> None:
         """Consume one independent categorical label; strong and weak pages are both relevant."""
         if self._model is None or not extraction.has_sufficient_label_evidence:
             return
         raw = self._encoder.raw_features(extraction.readable_text, extraction.keyword_score)
         with self._lock:
             self._require_open()
-            self._model.update(raw, float(label != "irrelevant"))
+            self._model.update(raw, float(label != "irrelevant"), arm.name.lower())
             self._unsaved_updates += 1
             if self._unsaved_updates >= self._checkpoint_every_updates:
                 self._save()
@@ -178,29 +174,26 @@ class CoordinatorLearningRuntime:
             raise RuntimeError("coordinator learning runtime is closed")
 
 
-def profile_queries(profile: TopicProfile) -> tuple[str, str]:
-    """Zero-shot queries: the canonical name and every positive profile term."""
-    terms = dict.fromkeys((profile.canonical_name, *profile.aliases, *profile.transliterations, *profile.approved_terms))
-    return profile.canonical_name, " ".join(terms)
-
-
 def build_coordinator_learning_runtime(
     *, checkpoint_dir: str | Path, checkpoint_every_updates: int, encoder_dir: str | Path,
-    profile: TopicProfile | None, policy_path: str | Path | None = None,
+    reference: ReferenceSample | None, policy_path: str | Path | None = None,
     keyword_matcher: TopicKeywordMatcherRuntime | None = None,
 ) -> CoordinatorLearningRuntime:
-    """Restore the page model; a missing policy, profile or encoder disables learning."""
+    """Restore the page model; a missing policy, reference sample or encoder disables learning."""
     checkpoint_path = Path(checkpoint_dir) / CHECKPOINT_NAME
     policy = encoder = model = failure = None
     try:
         policy = load_topic_learning_policy(policy_path)
-        if profile is None:
-            raise PolicyError("topic profile is unavailable")
-        encoder = PageEncoder(Path(encoder_dir), profile_queries(profile))
+        if reference is None:
+            raise PolicyError("reference sample is unavailable")
+        encoder = PageEncoder(Path(encoder_dir))
+        if reference.embeddings.shape[1] != encoder.dimension:
+            raise PolicyError("reference sample was built with another encoder")
         parameters = ModelParameters(**{
             name: getattr(policy.model, name) for name in ModelParameters.__dataclass_fields__
         })
-        model = PageModel.load(checkpoint_path, encoder.dimension + 2, parameters)
+        model = PageModel.load(checkpoint_path, reference.embeddings, parameters,
+                               tuple(arm.name.lower() for arm in LabelArm))
     except Exception as exc:
         _LOG.exception("topic learning is disabled")
         encoder = model = None
@@ -218,4 +211,4 @@ def _acquire_before(lock: RLock, deadline: float | None) -> bool:
     return remaining > 0.0 and lock.acquire(timeout=remaining)
 
 
-__all__ = ["CoordinatorLearningRuntime", "build_coordinator_learning_runtime", "profile_queries"]
+__all__ = ["CoordinatorLearningRuntime", "build_coordinator_learning_runtime"]

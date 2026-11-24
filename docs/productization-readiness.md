@@ -45,7 +45,7 @@ Authoring 平面运行基础 no-model preflight：`codex` 在 PATH 上、授权 
 在仓库之外。检查使用一次性 cgroup，可与 serve 并行运行。失败时顶层 `degraded: true`，但不阻止已发布 package 执行；
 本机 Codex 的 auth、provider 与 settings 不在检查范围内，一次真实生成仍需单独 smoke。
 
-`configuration` 段按服务启动时的同一解析规则读取 topic profile 与 learning policy。服务遇到这两个文件无效时只降级
+`configuration` 段按服务启动时的同一解析规则读取 topic profile、learning policy 与参照样本。服务遇到这些文件无效时只降级
 （关闭关键词特性或停用页面模型），因此无效时同样只置 `degraded: true`，`errors` 逐项给出出错字段。
 服务组装 authoring 时还要求 topic profile 可用；缺失或无效会令服务的 authoring preflight 不就绪。
 `AICHIVER_*` 环境配置本身在 `Settings` 构造时校验，无效时命令直接失败。

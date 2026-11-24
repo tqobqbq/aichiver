@@ -12,14 +12,14 @@ from tests.integration.crawl.frontier.test_learning_postgres_composition import 
 pytestmark = pytest.mark.integration
 
 ROUTER = '''
-from site_package_sdk import DefaultSiteScript, DiscoveredLinkReference, ProcessUrlResult, urls
+from site_package_sdk import DefaultSiteScript, DiscoveredLinkReference, LearningPrediction, ProcessUrlResult, urls
 class Site(DefaultSiteScript):
     def can_admit_url(self, url):
         return True
     def process_url(self, request):
         if request.url.endswith('/source'):
             urls.submit_discovered((DiscoveredLinkReference(
-                request.url[:-6] + 'download', source_percentile=SOURCE_PERCENTILE,
+                request.url[:-6] + 'download', source=LearningPrediction(0.5, SOURCE_PERCENTILE),
             ),))
             return ProcessUrlResult.completed()
         return super().process_url(request)
@@ -29,7 +29,7 @@ def select(url, function_name, kwargs):
 '''
 
 
-# A page link above the prune bar must still meet the attachment bar (0.95) once
+# A page link from a trusted page must still meet the attachment bar (0.95) once
 # the response turns out to be an attachment.
 @pytest.mark.parametrize("percentile,allowed", [(0.99, True), (0.85, False)])
 def test_response_correction_gates_the_same_stream_by_the_non_page_bar(

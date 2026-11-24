@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from site_package_sdk import (
     DiscoveredLinkReference,
     LearningLineageSnapshot,
+    LearningPrediction,
     UrlCandidate,
     UrlScoreConflict,
     UrlStateAccessError,
@@ -14,7 +15,12 @@ from site_package_sdk import (
 
 from aichiver.db.enums import UrlKind
 from aichiver.db.models import ApexDomain, GetUrlState, SiteAiPackage
-from aichiver.db.models.frontier import FRONTIER_RANK_T2
+from aichiver.db.models.frontier import (
+    FRONTIER_RANK_ADMITTED,
+    FRONTIER_RANK_EXPLORED,
+    FRONTIER_RANK_HOP,
+    FRONTIER_RANK_TRUSTED,
+)
 from aichiver.db.url_persistence import find_get_url_by_identity, get_or_create_url
 from aichiver.integer_limits import SIGNED_INT32_MAX
 from aichiver.learning.policy import load_topic_learning_policy
@@ -23,7 +29,7 @@ from aichiver.url_identity import canonical_wire_url
 
 pytestmark = pytest.mark.integration
 
-FRONTIER = load_topic_learning_policy().frontier  # t1 0.995, t3 0.5, prune 0.8, random 0.05
+FRONTIER = load_topic_learning_policy().frontier  # admit 0.998, trust 0.27, exploration 0.01
 
 
 class _Registry:
@@ -152,8 +158,8 @@ def test_submit_many_uses_target_admission_and_first_canonical_item(
     inserted_state = db.get(GetUrlState, int(inserted.id))
     assert inserted_state is not None
     assert (inserted_state.score, inserted_state.score_version) == (11, 0)
-    # Explicit submissions enter the middle tier of the new-URL lane.
-    assert (inserted_state.frontier_rank, inserted_state.best_parent_pct) == (FRONTIER_RANK_T2, None)
+    # Explicit submissions queue behind links of trusted and admitted pages.
+    assert (inserted_state.frontier_rank, inserted_state.best_parent_pct) == (FRONTIER_RANK_HOP, None)
     assert (existing_state.score, existing_state.score_version) == (41, 9)
     assert (
         find_get_url_by_identity(db, "https://www.example.com/denied")
@@ -297,29 +303,53 @@ def test_score_cas_and_suppression_share_the_package_transaction(
         urls.suppress(SIGNED_INT32_MAX, "missing")
 
 
-def test_discovery_prunes_low_parents_and_only_improves_rank_and_parent(direct_adapter_session: Session) -> None:
+def _link(url: str, value: float | None, percentile: float | None = None, **fields) -> DiscoveredLinkReference:
+    return DiscoveredLinkReference(url, source=LearningPrediction(value, percentile), **fields)
+
+
+def test_discovery_prunes_ordinary_parents_and_only_improves_rank_and_parent(direct_adapter_session: Session) -> None:
     db = direct_adapter_session
     _seed_default_package(db)
     url = "https://example.com/child"
     urls, _registry = _direct_urls(db, learning=_Learning())
 
-    def discover(percentile: float) -> str:
-        return urls.submit_discovered((DiscoveredLinkReference(url, source_percentile=percentile),)).submissions[0].outcome
+    def discover(value: float, percentile: float) -> str:
+        return urls.submit_discovered((_link(url, value, percentile),)).submissions[0].outcome
 
-    assert discover(0.6) == "rejected"
+    assert discover(0.01, 0.9) == "rejected"
     assert _state(db, url) is None
-    assert discover(0.9) == "inserted"
+    assert discover(0.01, 0.998) == "inserted"
     state = _state(db, url)
     assert (state.admitted, state.frontier_rank, state.best_parent_pct, state.admission_propensity) == (
-        True, FRONTIER_RANK_T2, 900, 1000,
+        True, FRONTIER_RANK_ADMITTED, 998, 1000,
     )
-    assert discover(0.999) == "existing"
+    assert discover(0.5, 0.999) == "existing"
     db.refresh(state)
-    assert (state.frontier_rank, state.best_parent_pct) == (1, 999)
-    assert discover(0.85) == "existing"
+    assert (state.frontier_rank, state.best_parent_pct) == (FRONTIER_RANK_TRUSTED, 999)
+    assert discover(0.01, 0.9) == "existing"
     db.refresh(state)
-    assert (state.frontier_rank, state.best_parent_pct) == (1, 999)
-    assert urls.take_frontier_counts() == {"pruned": 1, "percentile": 3, "tier_t1": 1, "tier_t2": 2}
+    assert (state.frontier_rank, state.best_parent_pct) == (FRONTIER_RANK_TRUSTED, 999)
+    assert urls.take_frontier_counts() == {"pruned": 2, "percentile": 1, "trusted": 1}
+
+
+def test_links_of_a_page_linked_from_a_trusted_page_get_one_free_hop(direct_adapter_session: Session) -> None:
+    db = direct_adapter_session
+    _seed_default_package(db)
+    trusted, _registry = _direct_urls(db, learning=_Learning())
+    trusted.submit_discovered((_link("https://example.com/hub", 0.5, 0.9),))
+    hub = _state(db, "https://example.com/hub")
+    assert hub.frontier_rank == FRONTIER_RANK_TRUSTED
+    # The hub itself is ordinary, yet a trusted page linked to it: its links pass once.
+    urls, _registry = _direct_urls(db, learning=_Learning(), current_url_id=hub.url_id)
+    urls.submit_discovered((_link("https://example.com/leaf", 0.01, 0.3),))
+    leaf = _state(db, "https://example.com/leaf")
+    assert (leaf.admitted, leaf.frontier_rank, leaf.best_parent_pct, leaf.admission_propensity) == (
+        True, FRONTIER_RANK_HOP, 300, 1000,
+    )
+    assert urls.take_frontier_counts() == {"hop": 1}
+    # The hop does not chain: the leaf's own ordinary links are pruned.
+    beyond, _registry = _direct_urls(db, learning=_Learning(), current_url_id=leaf.url_id)
+    assert beyond.submit_discovered((_link("https://example.com/far", 0.01, 0.3),)).submissions[0].outcome == "rejected"
 
 
 def test_random_admission_is_revised_to_full_propensity_by_a_better_parent(direct_adapter_session: Session) -> None:
@@ -327,15 +357,17 @@ def test_random_admission_is_revised_to_full_propensity_by_a_better_parent(direc
     _seed_default_package(db)
     url = "https://example.com/lucky"
     lucky, _registry = _direct_urls(db, learning=_Learning(), draw=0.0)
-    lucky.submit_discovered((DiscoveredLinkReference(url, source_percentile=0.3),))
+    lucky.submit_discovered((_link(url, 0.01, 0.3),))
     state = _state(db, url)
     assert (state.admitted, state.frontier_rank, state.best_parent_pct, state.admission_propensity) == (
-        True, 1002, 300, 50,
+        True, FRONTIER_RANK_EXPLORED, 300, 10,
     )
     urls, _registry = _direct_urls(db, learning=_Learning())
-    urls.submit_discovered((DiscoveredLinkReference(url, source_percentile=0.9),))
+    urls.submit_discovered((_link(url, 0.01, 0.999),))
     db.refresh(state)
-    assert (state.frontier_rank, state.best_parent_pct, state.admission_propensity) == (FRONTIER_RANK_T2, 900, 1000)
+    assert (state.frontier_rank, state.best_parent_pct, state.admission_propensity) == (
+        FRONTIER_RANK_ADMITTED, 999, 1000,
+    )
 
 
 def test_a_known_non_page_response_uses_its_own_bar(direct_adapter_session: Session) -> None:
@@ -346,13 +378,13 @@ def test_a_known_non_page_response_uses_its_own_bar(direct_adapter_session: Sess
     state.response_kind, state.admitted = UrlKind.ATTACHMENT, False
     db.flush()
     urls, _registry = _direct_urls(db, learning=_Learning())
-    urls.submit_discovered((DiscoveredLinkReference("https://example.com/image", source_percentile=0.9),))
+    urls.submit_discovered((_link("https://example.com/image", 0.5, 0.9),))
     db.refresh(state)
-    assert (state.admitted, state.best_parent_pct) == (False, 900)  # below the attachment bar
-    urls.submit_discovered((DiscoveredLinkReference("https://example.com/image", source_percentile=0.97),))
+    assert (state.admitted, state.best_parent_pct) == (False, 900)  # trusted, yet below the attachment bar
+    urls.submit_discovered((_link("https://example.com/image", 0.01, 0.97),))
     db.refresh(state)
     assert (state.admitted, state.best_parent_pct) == (True, 970)
-    assert urls.take_frontier_counts()["non_page_rejected"] == 1
+    assert urls.take_frontier_counts() == {"non_page_rejected": 1, "non_page": 1}
 
 
 def test_disabled_learning_admits_page_links_without_parent_evidence(direct_adapter_session: Session) -> None:
@@ -360,10 +392,10 @@ def test_disabled_learning_admits_page_links_without_parent_evidence(direct_adap
     _seed_default_package(db)
     urls, _registry = _direct_urls(db)
     result = urls.submit_discovered((
-        DiscoveredLinkReference("https://example.com/a", source_percentile=0.1),
-        DiscoveredLinkReference("https://example.com/b.css", kind=UrlKind.RESOURCE, source_percentile=0.99),
+        _link("https://example.com/a", 0.01, 0.1),
+        _link("https://example.com/b.css", 0.9, 0.99, kind=UrlKind.RESOURCE),
     ))
     assert [item.outcome for item in result.submissions] == ["inserted", "rejected"]
     state = _state(db, "https://example.com/a")
-    assert (state.admitted, state.best_parent_pct, state.frontier_rank) == (True, None, FRONTIER_RANK_T2)
+    assert (state.admitted, state.best_parent_pct, state.frontier_rank) == (True, None, FRONTIER_RANK_HOP)
     assert urls.take_frontier_counts() == {"disabled": 2}

@@ -26,7 +26,9 @@ from site_package_sdk import (
     UrlSubmissionResult,
 )
 from aichiver.db.models import GetUrl, GetUrlState, TopicPageLabelRecord
-from aichiver.db.models.frontier import FRONTIER_RANK_T2, FRONTIER_RANK_T3
+from aichiver.db.models.frontier import (
+    FRONTIER_RANK_ADMITTED, FRONTIER_RANK_EXPLORED, FRONTIER_RANK_HOP, FRONTIER_RANK_TRUSTED,
+)
 from aichiver.db.enums import GetUrlErrorKind, UrlKind
 from aichiver.fixed_point import clamp_fixed_point, unit_to_url_score
 from aichiver.keyword_matcher import KeywordMatcherSnapshot
@@ -64,12 +66,12 @@ class _Existing:
 
 @dataclass(frozen=True, slots=True)
 class _Admission:
-    """One discovered link's frontier decision; percentiles and propensity in per mille."""
+    """One discovered link's frontier decision; percentile and propensity in per mille."""
 
     admitted: bool
     reason: str
     parent_pct: int | None = None
-    rank: int = FRONTIER_RANK_T2
+    rank: int = FRONTIER_RANK_HOP
     propensity: int = 1000
 
 
@@ -110,7 +112,7 @@ class DirectUrls:
         self,
         candidates: Iterable[UrlCandidate],
     ) -> list[UrlSubmissionResult]:
-        """Explicit business submissions enter the middle tier of the new-URL lane."""
+        """Explicit business submissions queue behind the links of trusted and admitted pages."""
         prepared = _prepare_candidates((url_identity(candidate.url), candidate.score) for candidate in candidates)
         if not prepared:
             return []
@@ -128,9 +130,10 @@ class DirectUrls:
     ) -> DiscoverySubmissionResult:
         """Decide and persist a page's discovered links in one transaction.
 
-        A page link is admitted when its parent percentile reaches the pruning
-        percentile, its anchor text or URL names a topic term, or a small random
-        draw selects it (its propensity is kept for unbiased evaluation).
+        A page link is admitted when its source page is trusted or ranks at the
+        admission percentile, its anchor text or URL names a topic term, a
+        trusted page linked to its source page (one free hop), or a small
+        random draw selects it (its propensity is kept for unbiased evaluation).
         Rejected links are not persisted; admission and the best parent only
         ever improve, so a better parent later revives a pruned link.
         """
@@ -144,6 +147,7 @@ class DirectUrls:
         if not prepared:
             return DiscoverySubmissionResult(())
         lineage = self._learning.status_lineage()
+        hop = lineage.frontier is not None and self._linked_from_trusted()
         latest = {identity.canonical_url: reference for reference, identity in identified}
         unique = [item for item in prepared if item.duplicate_of is None]
         target_accepted = self._target_admission(unique)
@@ -155,10 +159,8 @@ class DirectUrls:
             url = item.canonical_url
             reference, current = latest[url], existing.get(url)
             kind = reference.kind if current is None or current.response_kind is None else current.response_kind
-            decision = _decide(lineage.frontier, lineage.keyword_matcher, reference, kind, self._rng.random)
+            decision = _decide(lineage.frontier, lineage.keyword_matcher, reference, kind, hop, self._rng.random)
             self._frontier_counts[decision.reason] += 1
-            if decision.admitted and decision.parent_pct is not None:
-                self._frontier_counts[_tier_name(decision.rank)] += 1
             if current is None:
                 if decision.admitted:
                     creations[url] = (item, InitialUrlState(
@@ -198,7 +200,6 @@ class DirectUrls:
             TopicPageLabelRecord.url_id == self._current_url_id, TopicPageLabelRecord.label.is_not(None),
         )).first() is not None
         values: dict[str, object] = {
-            "epistemic": clamp_fixed_point(100 * prediction.epistemic, minimum=0, maximum=32_767),
             "page_pct": None if prediction.percentile is None else _per_mille(prediction.percentile),
             "score_version": GetUrlState.score_version + 1,
         }
@@ -241,6 +242,15 @@ class DirectUrls:
             state.last_http_status = response.status_code
             state.last_fetch_error_kind = None if 200 <= response.status_code < 300 else GetUrlErrorKind.HTTP_ERROR
         return state.admitted
+
+    def _linked_from_trusted(self) -> bool:
+        """Whether a trusted page linked to the page this operation is processing."""
+        if self._current_url_id is None:
+            return False
+        self._session.flush()
+        return self._session.scalar(
+            select(GetUrlState.frontier_rank).where(GetUrlState.url_id == self._current_url_id)
+        ) == FRONTIER_RANK_TRUSTED
 
     def _target_admission(
         self,
@@ -434,36 +444,37 @@ class DirectUrls:
 
 
 
-
-
-def _tier_name(rank: int) -> str:
-    return "tier_t1" if rank < FRONTIER_RANK_T2 else "tier_t2" if rank == FRONTIER_RANK_T2 else "tier_t3"
-
-
 def _decide(
     frontier: FrontierPolicy | None, matcher: KeywordMatcherSnapshot | None,
-    reference: DiscoveredLinkReference, kind: UrlKind, draw,
+    reference: DiscoveredLinkReference, kind: UrlKind, hop: bool, draw,
 ) -> _Admission:
+    """``hop``: a trusted page linked to the source page, which therefore passes its page links once."""
     if frontier is None:
         return _Admission(kind == UrlKind.PAGE, "disabled")
-    pct = reference.source_percentile
+    source = reference.source
+    pct = source.percentile
     parent_pct = None if pct is None else _per_mille(pct)
+    trusted = source.available and source.value >= frontier.trust_value
+    ranked = pct is not None and pct >= frontier.admit_pct
     if kind != UrlKind.PAGE:
         passes = pct is not None and not (kind == UrlKind.ATTACHMENT and reference.presentation_dependency)
         passes = passes and _non_page_passes(frontier, kind, pct)
-        return _Admission(passes, "non_page" if passes else "non_page_rejected", parent_pct, _rank(frontier, pct))
+        rank = FRONTIER_RANK_TRUSTED if trusted else FRONTIER_RANK_ADMITTED if ranked else FRONTIER_RANK_HOP
+        return _Admission(passes, "non_page" if passes else "non_page_rejected", parent_pct, rank)
     if reference.presentation_dependency:
         # An image or stylesheet URL answering with a document is no page link.
         return _Admission(False, "dependency_page")
-    if pct is None:
-        return _Admission(True, "cold")
-    if pct >= frontier.prune_pct:
-        return _Admission(True, "percentile", parent_pct, _rank(frontier, pct))
+    if trusted:
+        return _Admission(True, "trusted", parent_pct, FRONTIER_RANK_TRUSTED)
+    if ranked:
+        return _Admission(True, "percentile", parent_pct, FRONTIER_RANK_ADMITTED)
     if matcher is not None and matcher.match(f"{reference.anchor_text} {unquote(reference.url)}").has_positive:
-        return _Admission(True, "keyword", parent_pct, _rank(frontier, pct))
-    if draw() < frontier.random_admission:
-        return _Admission(True, "random", parent_pct, _rank(frontier, pct),
-                          max(1, _per_mille(frontier.random_admission)))
+        return _Admission(True, "keyword", parent_pct, FRONTIER_RANK_ADMITTED)
+    if hop:
+        return _Admission(True, "hop", parent_pct)
+    if draw() < frontier.exploration:
+        return _Admission(True, "random", parent_pct, FRONTIER_RANK_EXPLORED,
+                          max(1, _per_mille(frontier.exploration)))
     return _Admission(False, "pruned", parent_pct)
 
 
@@ -485,15 +496,6 @@ def _merge(current: _Existing, decision: _Admission) -> dict[str, object]:
 
 def _non_page_passes(frontier: FrontierPolicy, kind: UrlKind, pct: float) -> bool:
     return pct >= (frontier.attachment_pct if kind == UrlKind.ATTACHMENT else frontier.resource_pct)
-
-
-def _rank(frontier: FrontierPolicy, pct: float | None) -> int:
-    """T1 children of top pages first (best parent first), low-page children last."""
-    if pct is None:
-        return FRONTIER_RANK_T2
-    if pct >= frontier.t1_pct:
-        return 1000 - _per_mille(pct)
-    return FRONTIER_RANK_T2 if pct >= frontier.t3_pct else FRONTIER_RANK_T3
 
 
 def _per_mille(value: float) -> int:

@@ -346,31 +346,41 @@ processing/fetch 共同结算与 deferred 的 fetch-only 结算都直接写事�
 
 frontier 有两条 lane，同 URL 不同时排队和执行。new lane 只含从未处理过的已准入 URL，按 `(frontier_rank, url_id)`
 取批，并每隔 `new_lane_restart_seconds` 从最佳 rank 重新扫描，使新发现的高层 URL 超过旧的低层 URL。
-`frontier_rank` 在 URL 被发现时由最佳来源页的页面模型分位决定：T1（来源分位 ≥ `t1_pct`）按分位排序，
-T2 为中间层及模型未就绪时的冷启动层，T3（来源分位 < `t3_pct`）最后抓取。recrawl lane 是对已处理 URL 的
+`frontier_rank` 在 URL 被发现时由准入理由决定并只取最小：0 为可信来源页（相关概率 ≥ `trust_value`）的链接，
+1 为来源页参照分位 ≥ `admit_pct` 或关键词命中的链接，2 为显式提交及免费一跳，3 为随机探索。recrawl lane 是对已处理 URL 的
 升序 ID 轮次，adaptive sweep 持久化 fixed tail、threshold、结构化 `urgency_policy_state` 和 cursor，低于阈值只跳过当前轮。
 两条 lane 都有工作时约 `recrawl_share` 的派发来自 recrawl，空闲的 lane 不累积额度。
 唯一 leader 在 dispatch 前 upsert/覆盖轮次；重启不扩大当前 fixed tail，policy 变化按新 round 处理。
 轮次持久化不保留旧多字段 CAS/readback 状态机，selected GET 的 fetch CAS 则保持上述独立职责。
 
-主题准入：来源分位 ≥ `prune_pct` 的网页链接直接准入；否则锚文本或 URL 命中主题词时准入；
-否则以 `random_admission` 概率随机准入并记录 `admission_propensity`，其余链接不持久化。
-已有 URL 再次被发现时准入只放宽、最佳来源分位只取最大、rank 只取最小。资源/附件要求来源分位分别过
+主题准入：来源页可信（相关概率 ≥ `trust_value`）或其参照分位 ≥ `admit_pct` 的网页链接直接准入；否则锚文本或 URL
+命中主题词时准入；否则当前页自身是可信页的链接（rank 0）时，其链接获得一次免费一跳，该跳不再传递；
+否则以 `exploration` 概率随机准入并记录 `admission_propensity`，其余链接不持久化。
+已有 URL 再次被发现时准入只放宽、最佳来源分位只取最大、rank 只取最小。资源/附件要求来源参照分位分别过
 `resource_pct`/`attachment_pct`，展示依赖不能授权附件。显式 `submit/submit_many` 不经过主题准入。
 
 SDK `learning` 使用同一 Pipe 的只读预测与 lineage 请求；唯一可变模型和 checkpoint writer 位于应用进程。
-页面模型是宿主在 CPU 上用静态多语种编码器（potion-multilingual-128M）编码解码正文，加上主题 zero-shot
-相似度与关键词分，经在线 Bayesian logistic 回归给出 value、epistemic（后验 logit 标准差，尚未学到的不确定性）、
-互信息与滚动分位。输入标准化在前若干页面后冻结；冻结前到达的标注被缓存并在冻结时回放。脚本不构造特征向量。
-页面标注由 LLM 对约 `labeling.rate` 的已抓取网页异步完成：warm-up、epistemic、value、random、audit 五个 arm，
+页面模型是宿主在 CPU 上用静态多语种编码器（potion-multilingual-128M）编码解码正文，加上关键词分，
+经在线 Bayesian logistic 回归给出 value（后验均值处的相关概率）、percentile 与 verify（value ≥ 0.5）。
+输入标准化与 percentile 的标尺都来自固定的无标注参照样本（`config/topic-reference-sample.npz`，由
+`scripts/build_reference_sample.py` 从一次抓取的页面生成）：percentile 是当前权重下该页超过的参照页比例，
+模型因此从第一页起可用；关键词权重的先验均值为 `prior_keyword_weight`。脚本不构造特征向量。
+模型不输出逐页不确定性；“尚未学到”与“特征无法表达”只在模型层面区分：运行状态的 `learning.model.census`
+按每 200 条标注一个区块给出各 arm 的预期与实际正例数、random/audit 标注的 log loss、verify 精度、漏报与误报，
+log loss 仍在下降说明还在学习，稳定不降的部分是这组特征学不到的。
+页面标注由 LLM 对约 `labeling.rate` 的已抓取网页异步完成：warm-up、value、random、audit 四个 arm，
 每条标注保存 arm 与入选概率，供离线重加权评估。决策与标注抽样写入 checkpoint 目录的
 `frontier-decisions.jsonl`、`label-decisions.jsonl` 对比日志。
+自动关键词只由正例标注验证：词项在其后正例中的命中率 Wilson 下界除以它在参照样本正文中命中率的 Wilson 上界，
+达到 `min_lift`（100）且后续正例命中不少于 2 次时发布；参照命中数只统计到判定所需为止。
+参照样本与模型、词项证据一一对应：更换样本后旧的模型 checkpoint 不再被接受（学习关闭并在状态中给出原因），
+旧 `lexicon.json` 被改名为 `.rejected` 后从 profile 词表重新开始。
 提示在正常调用结束后发布，阶段回滚丢弃暂存提示；
 提示可丢失，已提交的 URL 仍可由扫描器处理。发布失败不撤销已提交数据；
 completed 的学习标签与 skipped/deferred 区分处理，不能把一次正常提交本身当成成功标签。
 
-默认参数由 [policy](../config/topic-learning-policy.json) 定义，实际加载状态以服务 API 为准；编码器文件缺失时学习关闭，
-所有网页链接按冷启动准入。进程、通信和队列所有权以本文为准。
+默认参数由 [policy](../config/topic-learning-policy.json) 定义，实际加载状态以服务 API 为准；编码器文件或参照样本缺失时学习关闭，
+所有网页链接直接准入（rank 2），资源与附件链接不准入。进程、通信和队列所有权以本文为准。
 
 ## Capture、render 与 frontend
 

@@ -24,6 +24,7 @@ from aichiver.crawl.learning.providers import PageLabelChoice
 from aichiver.db.enums import PageDiscoveryLabel
 from aichiver.db.models import GetUrl, GetUrlState, SiteAiPackage
 from aichiver.learning.policy import PolicyError, load_topic_learning_policy
+from aichiver.learning.reference import ReferenceSample
 from aichiver.learning.topic.profile import TopicProfile, TopicSeedUrl
 from aichiver.packages.context.archive import DirectArchive
 from aichiver.packages.layout import PackageLayout
@@ -45,12 +46,11 @@ class _Encoder:
 
     dimension = 4
 
-    def __init__(self, model_dir, queries) -> None:
-        if not queries[0]:
-            raise ValueError("no profile query")
+    def __init__(self, model_dir) -> None:
+        pass
 
     def raw_features(self, text: str, keyword_score: float) -> np.ndarray:
-        vector = np.random.default_rng(len(text)).normal(size=self.dimension + 1)
+        vector = np.random.default_rng(len(text)).normal(size=self.dimension)
         return np.append(vector, 3.0 * math.log1p(keyword_score))
 
 
@@ -79,8 +79,14 @@ def test_application_owns_one_runtime_and_releases_runs_resources_and_leadership
     with Session(postgres_database_engine) as db:  # bootstrap's Package 0 row; calls route through it
         db.add(SiteAiPackage(id=0))
         db.commit()
+    reference = ReferenceSample(
+        np.random.default_rng(0).normal(size=(8, _Encoder.dimension)),
+        tuple(f"ordinary page {index} about weather and travel" for index in range(8)),
+    )
+    reference.save(tmp_path / "reference.npz")
     settings = Settings(
         _env_file=None,
+        topic_reference_path=str(tmp_path / "reference.npz"),
         database_url=postgres_database_engine.url.render_as_string(hide_password=False),
         database_owner_role=owner_role,
         local_artifact_root=str(tmp_path / "artifacts"),
@@ -104,7 +110,7 @@ def test_application_owns_one_runtime_and_releases_runs_resources_and_leadership
     )
     lexicon_path = Path(settings.learning_checkpoint_dir) / "lexicon.json"
     saved_profile = replace(profile, canonical_name="Mountain") if rejected_lexicon else profile
-    matcher = TopicKeywordMatcherRuntime(saved_profile, checkpoint_path=lexicon_path)
+    matcher = TopicKeywordMatcherRuntime(saved_profile, reference_texts=reference.texts, checkpoint_path=lexicon_path)
     matcher.review("watershed", "pin")
     saved_lexicon = lexicon_path.read_bytes()
     refreshes = []
@@ -220,7 +226,7 @@ def test_application_owns_one_runtime_and_releases_runs_resources_and_leadership
             )
             assert label["source"] == "human"
             first_evidence = resources.keyword_matcher.to_payload()["term_evidence"]
-            assert first_evidence["exposure"] == [1, 0]
+            assert first_evidence["exposure"] == 1
             assert "星灯りの航路" in first_evidence["terms"]
             assert json.loads(lexicon_path.read_text())["term_evidence"] == json.loads(json.dumps(first_evidence))
             resources.topic_review.record_human_label(

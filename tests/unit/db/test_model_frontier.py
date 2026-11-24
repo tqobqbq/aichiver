@@ -52,7 +52,6 @@ def test_get_url_state_separates_processing_fetch_capture_and_score_facts() -> N
         "score_version",
         "processing_completed_count",
         "score",
-        "epistemic",
         "page_pct",
         "best_parent_pct",
         "frontier_rank",
@@ -71,7 +70,7 @@ def test_get_url_state_separates_processing_fetch_capture_and_score_facts() -> N
     assert state.c.url_id.server_default is None
     assert str(state.c.score_version.server_default.arg) == "0"
     assert type(state.c.score_version.type) is SignedInt32
-    for name in ("epistemic", "page_pct", "best_parent_pct"):
+    for name in ("page_pct", "best_parent_pct"):
         assert state.c[name].nullable is True
         assert state.c[name].server_default is None
         assert type(state.c[name].type) is SignedInt16

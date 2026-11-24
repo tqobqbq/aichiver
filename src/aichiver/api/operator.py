@@ -281,7 +281,6 @@ def _remaining(deadline: float) -> float:
 
 _RESET_URL_STATE_VALUES = {
     "score": 0,
-    "epistemic": None,
     "page_pct": None,
     "suppression_reason": None,
     "last_processing_attempted_at": None,

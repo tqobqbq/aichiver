@@ -114,10 +114,10 @@ def test_bound_entry_task_is_released_even_when_it_fails(fail):
 
 
 def test_sync_and_async_discovery_materialize_iterables_before_rpc():
-    from site_package_sdk import DiscoverySubmissionResult, DiscoveredLinkReference, urls
+    from site_package_sdk import DiscoverySubmissionResult, DiscoveredLinkReference, LearningPrediction, urls
     from site_package_sdk.aio import urls as async_urls
 
-    link = DiscoveredLinkReference("https://example.com/item", source_percentile=0.9)
+    link = DiscoveredLinkReference("https://example.com/item", source=LearningPrediction(0.4, 0.9))
     result = DiscoverySubmissionResult(())
     with sdk_call({"urls.submit_discovered": lambda links: result}) as fake:
         assert urls.submit_discovered(item for item in [link]) is result

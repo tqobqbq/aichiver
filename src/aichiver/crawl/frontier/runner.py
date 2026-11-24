@@ -24,7 +24,7 @@ from aichiver.crawl.frontier.state import (
 )
 from aichiver.db.models import ApexDomain, FullDomain, GetUrl, GetUrlState, SiteAiPackage, SweepState
 from aichiver.db.models.base import DATABASE_PROJECT_SECOND, SignedInt64
-from aichiver.db.enums import GetUrlErrorKind, UrlKind
+from aichiver.db.enums import GetUrlErrorKind
 from aichiver.infra.postgres_locks import CoordinatorLeadership
 from aichiver.learning.scheduling.urgency import UrlUrgencyState
 from aichiver.packages.contracts import CallDeferred, CallObservations
@@ -279,9 +279,8 @@ class FrontierRunner:
     def _scan_recrawl(self, db: Session, state: FrontierCoordinatorState, now_monotonic: float) -> None:
         rows = db.execute(
             _eligible(select(
-                GetUrl.id, GetUrlState.score, GetUrlState.epistemic, GetUrlState.processing_completed_count,
+                GetUrl.id, GetUrlState.score, GetUrlState.processing_completed_count,
                 GetUrlState.last_processing_attempted_at, GetUrlState.last_fetch_attempted_at,
-                func.coalesce(GetUrlState.response_kind, GetUrlState.discovered_kind).label("kind"),
             ), state.sweep_started_at)
             # The round-start sentinel is outside INTEGER; bind as BIGINT.
             .where(
@@ -300,8 +299,6 @@ class FrontierRunner:
             considered += 1
             if self.sweep_policy.fetch_urgency(UrlUrgencyState(
                 score=row.score,
-                # Only a page's own model uncertainty earns the exploration bonus.
-                epistemic=(row.epistemic or 0) if row.kind in {None, UrlKind.PAGE} else 0,
                 processing_completed_count=row.processing_completed_count,
                 last_processing_attempted_at=encode_project_second(row.last_processing_attempted_at),
                 last_fetch_attempted_at=(

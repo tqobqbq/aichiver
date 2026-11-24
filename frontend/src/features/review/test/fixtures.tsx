@@ -10,7 +10,7 @@ export const page = (urlId: number, name = `page-${urlId}`): TopicReviewItem => 
   url_id: urlId,
   url: `https://example.com/${name}`,
   observed_capture_id: String(urlId + 100),
-  review_reason: 'high-epistemic',
+  review_reason: 'high-topic',
   evidence_complete: true,
   page_evidence: {
     readable_text: `${name} readable archive content`,
@@ -26,8 +26,8 @@ export const page = (urlId: number, name = `page-${urlId}`): TopicReviewItem => 
       region_counts: { main: 2, navigation: 1 }, language: 'en',
     },
   },
-  page_model: { value: 0.62, epistemic: 0.8, information: 0.05, percentile: 0.9, verify: true },
-  current_projection: { score: 0.6, epistemic: 0.8, page_percentile: 0.9, best_parent_percentile: null, admission_propensity: 1 },
+  page_model: { value: 0.62, percentile: 0.9, verify: true },
+  current_projection: { score: 0.6, page_percentile: 0.9, best_parent_percentile: null, admission_propensity: 1 },
 });
 
 export const record = (values: Partial<TopicLabelRecord> = {}): TopicLabelRecord => ({
@@ -49,16 +49,15 @@ export const termCandidate = (values: Partial<TermCandidate> = {}): TermCandidat
   term: 'supported term', status: 'contrasting', evidence_status: 'contrasting',
   proposal_source: 'quoted_phrase', discovery_positive_hits: 1,
   positive_hits: 2, positive_exposure: 3, positive_rate: 2 / 3,
-  negative_hits: 1, negative_exposure: 20, negative_rate: 0.05,
-  rate_difference: 2 / 3 - 0.05, contrast_margin: 0.1234, ...values,
+  reference_hits: 1, reference_pages: 2000, lift: 123.45, ...values,
 });
 
 export const termCandidates = (items: TermCandidate[] = [], values: Partial<TermCandidatesPayload> = {}): TermCandidatesPayload => ({
   items, candidate_total: items.filter((item) => item.status === 'contrasting').length,
   pending_items: [], pending_total: 0,
   evidence: {
-    kind: 'subsequent_labeled_observations', positive_observations: 4, negative_observations: 20,
-    min_positive_hits: 2, min_negative_exposure: 8,
+    kind: 'later_positive_observations_against_reference_pages', positive_observations: 4, reference_pages: 2000,
+    min_positive_hits: 2, min_lift: 100,
   },
   ...values,
 });

@@ -681,7 +681,7 @@ HTML 链接模型特征优先级：
 
 ```text
 同一 Capture 首次持久化的有效分类标签及其正文
-→ 正例提出词项提案，其后的正/负标签累积每个提案的命中与曝光（TermCandidateEvidence）
+→ 正例提出词项提案，其后的正例标签累积每个提案的命中与曝光，并与固定参照样本中的命中率比较（TermCandidateEvidence）
 → 证据达标的自动候选及人工 pin/veto/clear
 → 独立原子保存 lexicon.json（人工决定与提案证据）并发布 immutable matcher snapshot
 ```

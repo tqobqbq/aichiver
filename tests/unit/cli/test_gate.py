@@ -11,7 +11,9 @@ from aichiver.learning.policy import PolicyError
 
 @pytest.fixture
 def planes(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    state = SimpleNamespace(execution="ready", authoring="ready", profile_error=None, policy_error=None, calls=[])
+    state = SimpleNamespace(
+        execution="ready", authoring="ready", profile_error=None, policy_error=None, reference_error=None, calls=[],
+    )
 
     @contextmanager
     def sessions():
@@ -33,14 +35,21 @@ def planes(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         if state.policy_error:
             raise PolicyError(state.policy_error)
 
+    def reference(path):
+        assert path == "/reference.npz"
+        if state.reference_error:
+            raise ValueError(state.reference_error)
+
     monkeypatch.setattr(gate, "SessionLocal", sessions)
     monkeypatch.setattr(gate, "build_artifact_storage", lambda: "storage")
     monkeypatch.setattr(gate, "build_readiness_snapshot", readiness)
     monkeypatch.setattr(gate, "build_site_ai_agent_preflight", preflight)
     monkeypatch.setattr(gate, "load_topic_profile", profile)
     monkeypatch.setattr(gate, "load_topic_learning_policy", policy)
+    monkeypatch.setattr(gate, "load_reference_sample", reference)
     monkeypatch.setattr(gate, "get_settings", lambda: SimpleNamespace(
         site_ai_authoring_cgroup_root="/cgroup", site_ai_authoring_run_root="/runs",
+        topic_reference_path="/reference.npz",
     ))
     return state
 
@@ -61,7 +70,7 @@ def test_only_execution_readiness_gates_the_status(planes) -> None:
     assert gate.build_productization_gate()["status"] == "not_ready"
 
 
-@pytest.mark.parametrize("fault", ["authoring", "profile", "policy"])
+@pytest.mark.parametrize("fault", ["authoring", "profile", "policy", "reference"])
 def test_authoring_or_configuration_faults_degrade_without_blocking(planes, fault: str) -> None:
     if fault == "authoring":
         planes.authoring = "not_ready"
@@ -72,5 +81,5 @@ def test_authoring_or_configuration_faults_degrade_without_blocking(planes, faul
 
     assert (result["status"], result["degraded"]) == ("ready", True)
     if fault != "authoring":
-        key = "topic_profile" if fault == "profile" else "topic_learning_policy"
+        key = {"profile": "topic_profile", "policy": "topic_learning_policy", "reference": "topic_reference_sample"}[fault]
         assert result["configuration_errors"] == {key: "broken"}

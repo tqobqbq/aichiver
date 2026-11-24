@@ -155,9 +155,9 @@ URL 通过目标 package 的 exact `True` admission 后才进入 Frontier。未�
 
 未处理 URL 按 `(frontier_rank, url_id)` 排序，并周期性从最佳 rank 重扫。复抓队列在固定 tail 内按 ID 顺序扫描已经处理的 URL，依 urgency 决定本轮是否抓取。两队列共享 queued/in-flight 排他状态；都有工作时按 `recrawl_share` 分配复抓机会。复抓保存开始时间、固定 tail、阈值、策略状态和安全完成水位。
 
-默认发现按来源页主题分位决定网页的优先层与准入。来源分位低的网页仍可由 URL/锚文本关键词或随机抽样准入；无可用分位的网页按冷启动准入。资源和附件各有最低来源分位。明确提交的业务 URL 使用目标准入。重复发现仅改善已有 URL 的最佳来源分位、优先层和准入事实；响应类型纠正时另行检查资格。
+默认发现按来源页是否可信及其在参照样本中的分位决定网页的优先层与准入。其余网页仍可由 URL/锚文本关键词、可信页之后的一次免费一跳或随机抽样准入；学习未启用时网页链接直接准入。资源和附件各有最低来源参照分位。明确提交的业务 URL 使用目标准入。重复发现仅改善已有 URL 的最佳来源分位、优先层和准入事实；响应类型纠正时另行检查资格。
 
-宿主唯一持有静态多语言编码器和在线 Bayesian logistic 页面模型。已抓取网页提供正文、主题相似度和词表信号。模型输出相关概率、不确定性、互信息及滚动分位；包的 `learning` 接口只读。自动标注按 warm-up、epistemic、value、random、audit 选样，有界 FIFO 按实际并发派发。人工与模型判断按 URL 保存当前的 direct/discovery、Capture 和来源；相同 Capture 的人工判断优先。strong 和 weak 作为相关训练目标，irrelevant 作为无关目标。模型不可用时仍可抓取，网页按冷启动准入。
+宿主唯一持有静态多语言编码器和在线 Bayesian logistic 页面模型。已抓取网页提供正文和词表信号。模型输出相关概率及其在固定参照样本中的分位，不输出逐页不确定性；学习进度由按标注区块统计的模型级指标给出。包的 `learning` 接口只读。自动标注按 warm-up、value、random、audit 选样，有界 FIFO 按实际并发派发。人工与模型判断按 URL 保存当前的 direct/discovery、Capture 和来源；相同 Capture 的人工判断优先。strong 和 weak 作为相关训练目标，irrelevant 作为无关目标。模型不可用时仍可抓取，网页链接直接准入。
 
 [运行合同](site-ai-package-runtime-contract.md#urldiscoverylearning-与-frontier)及[当前策略](../config/topic-learning-policy.json)定义运行参数。早期单队列、链接模型及 Gate A–E 方案保存在[历史设计](learning-link-value-and-adaptive-frontier-design.md)中。模型效果仍需真实数据评估。
 

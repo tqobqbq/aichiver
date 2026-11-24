@@ -248,9 +248,10 @@ SDK、静态文件检查和 validation rollback 都不是安全边界，绕过 S
 `http`/`browser` 返回 typed `FetchedResponse`；HTTP status 是否有业务价值由 package 决定。
 默认 HTML discovery 解析 final URL 与有效 `<base>`，把整页 `DiscoveredLinkReference` 一次交给 `urls.submit_discovered`。
 该路径按出现顺序覆盖最新发现，统一执行目标 package admission、类型判定、主题准入、抓取分层和持久化。
-`DiscoveredLinkReference` 的 `kind` 为 page/resource/attachment，`source_percentile` 为来源页页面模型分位（0–1，模型未就绪时为 None），
-`anchor_text` 为链接文字，`presentation_dependency` 仅用于明确展示依赖的资源。来源分位低于剪枝线的网页链接只在
-锚文本或 URL 命中主题词、或被小比例随机探索选中时保留；资源/附件要求来源分位过线，附件门槛更高。
+`DiscoveredLinkReference` 的 `kind` 为 page/resource/attachment，`source` 为来源页的 `learning.predict_page` 结果
+（页面无法评分时为 `LearningPrediction.unavailable()`），`anchor_text` 为链接文字，`presentation_dependency` 仅用于明确展示依赖的资源。
+来源页既不可信、参照分位也未过准入线的网页链接只在锚文本或 URL 命中主题词、来源页自身由可信页链接而来（免费一跳）、
+或被小比例随机探索选中时保留；资源/附件要求来源参照分位过线，附件门槛更高。
 不要把自动发现的链接改走 `urls.submit/submit_many` 绕过准入；后者用于显式业务提交。
 `FetchedResponse.url_kind` 与 `effective_mime_type` 是响应判定事实，原 `content_type` 和正文仍保留服务器响应。
 默认 HTTP hook 将 `skip_reason` 转为 skipped；自定义 HTTP 流程同样应检查它，不得把未获准的部分正文当作成功归档。

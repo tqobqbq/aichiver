@@ -17,7 +17,13 @@ const operatorPayload = (): OperatorPayload => ({
     closed: false, cell_target: 4, active_count: 1, blocked_package_ids: [9],
     runs: [{ run_id: 'run-7', package_id: 3, entry: 'router', function_name: 'process_url',
       url: 'https://example.com/', state: 'running', pid: 42 }],
-  } },
+  }, learning: { state: 'ready', model: {
+    labels: 260, reference_pages: 2000, keyword_weight: 1.25,
+    census: [
+      { first_label: 1, labels: 200, missed_positives: 4, false_alarms: 6, unbiased_labels: 80, unbiased_log_loss: 0.4123, verify_labels: 30, verify_precision: 0.8 },
+      { first_label: 201, labels: 60, missed_positives: 1, false_alarms: 0, unbiased_labels: 0, unbiased_log_loss: null, verify_labels: 12, verify_precision: 1 },
+    ],
+  } } },
   counts: {
     computed_at: COUNTED_AT,
     frontier: { estimated_total: 12 },
@@ -120,6 +126,15 @@ describe('shared Runtime', () => {
     expect(rowValue('Active runs')).toBe('1');
     expect(rowValue('Blocked packages')).toBe('#9');
     expect(screen.getByText(/run-7 · running · PID 42/)).toBeVisible();
+  });
+
+  it('shows what the page model has learned per block of labels', async () => {
+    vi.spyOn(overviewApi, 'operator').mockResolvedValue(operatorPayload());
+    renderOverview();
+    expect(await screen.findByText('Labels learned')).toBeVisible();
+    expect(rowValue('Labels learned')).toBe('260 · 2000 reference pages · keyword weight 1.25');
+    expect(rowValue('Labels 1–200')).toBe('log loss 0.412 (80) · verify precision 0.800 (30) · missed 4 · false alarms 6');
+    expect(rowValue('Labels 201–260')).toBe('log loss n/a (0) · verify precision 1.000 (12) · missed 1 · false alarms 0');
   });
 
   it.each([true, false])('stops an existing run and waits for fresh live facts (stopped=%s)', async (stopped) => {

@@ -37,7 +37,6 @@ def _serialize_url(
             path=str(item.path),
         ),
         "score": state.score,
-        "epistemic": state.epistemic,
         "page_percentile": state.page_pct,
         "best_parent_percentile": state.best_parent_pct,
         "frontier_rank": state.frontier_rank,

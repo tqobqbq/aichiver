@@ -96,7 +96,7 @@ describe('page review evidence and shared detail', () => {
     expect(screen.queryByText('irrelevant · useful')).not.toBeInTheDocument();
     expect(screen.queryByText(/prior-provider/)).not.toBeInTheDocument();
     expect(screen.queryByText('62%')).not.toBeInTheDocument();
-    expect(screen.queryByText('high-epistemic')).not.toBeInTheDocument();
+    expect(screen.queryByText('high-topic')).not.toBeInTheDocument();
     expect(screen.queryByText('archive')).not.toBeInTheDocument();
     const dom = screen.getByRole('region', { name: 'DOM evidence' });
     for (const text of ['Probably readable', 'Paragraphs', 'Content blocks', 'Template noise', 'Language', 'main regions', 'navigation regions']) {
@@ -383,20 +383,19 @@ describe('term candidate review', () => {
     const user = userEvent.setup();
     await user.click(screen.getByRole('tab', { name: 'Term Candidates' }));
     const card = (await screen.findByRole('heading', { name: candidate.term })).closest('article')!;
-    expect(within(card).getByRole('heading', { name: 'Later labeled observations' })).toBeVisible();
+    expect(within(card).getByRole('heading', { name: 'Later positive observations' })).toBeVisible();
     for (const [name, value] of [
       ['Proposal source', 'quoted phrase'], ['Discovery hits', '1 (excluded from later counts)'],
-      ['Evidence', 'Later positive contrast observed'], ['Positive hits / observations', '2 / 3'],
-      ['Positive rate', '66.7%'], ['Negative hits / observations', '1 / 20'],
-      ['Negative rate', '5%'], ['Rate difference', '+61.7 pp'], ['Rank margin', '0.123'],
+      ['Evidence', 'Far more frequent in later positives than in reference pages'], ['Positive hits / observations', '2 / 3'],
+      ['Positive rate', '66.7%'], ['Reference hits / pages', '1 / 2000'], ['Lift', '123.5×'],
     ]) {
       expect(within(card).getByText(name).nextElementSibling).toHaveTextContent(value);
     }
-    expect(screen.getByText('Received 4 positive and 20 negative labeled observations.')).toBeVisible();
+    expect(screen.getByText('Received 4 positive labeled observations; terms are compared with 2000 reference pages.')).toBeVisible();
     expect(screen.getByText(/not unique pages across the crawl.*Model predictions do not validate terms/)).toBeVisible();
     expect(screen.getByText('Re-labeling the same capture does not add observations or rewrite past totals.')).toBeVisible();
-    expect(screen.getByText(/at least 2 later positive hits, 8 later negative observations/)).toBeVisible();
-    expect(screen.getByText(/heuristic, not a confidence estimate/)).toBeVisible();
+    expect(screen.getByText(/at least 2 later positive hits and a lift of at least 100/)).toBeVisible();
+    expect(screen.getByText(/common words show a capped count/)).toBeVisible();
     for (const name of ['Support', 'Occurrences', 'Independent support', 'Soft support', 'Cohesion', 'Boundary entropy', 'Direct score', 'Score']) {
       expect(within(card).queryByText(name)).not.toBeInTheDocument();
     }
@@ -412,8 +411,7 @@ describe('term candidate review', () => {
     const pending = termCandidate({
       term: 'new proposal', status: 'pending', evidence_status: 'pending',
       positive_hits: 0, positive_exposure: 0, positive_rate: null,
-      negative_hits: 0, negative_exposure: 10, negative_rate: 0,
-      rate_difference: null, contrast_margin: null,
+      reference_hits: null, lift: null,
     });
     vi.spyOn(reviewApi, 'termCandidates').mockResolvedValue(termCandidates([], {
       pending_items: [pending], pending_total: 27,
@@ -435,10 +433,8 @@ describe('term candidate review', () => {
     const card = within(details).getByRole('heading', { name: pending.term }).closest('article')!;
     expect(within(card).getByText('Positive hits / observations').nextElementSibling).toHaveTextContent('0 / 0');
     expect(within(card).getByText('Positive rate').nextElementSibling).toHaveTextContent('No data');
-    expect(within(card).getByText('Negative hits / observations').nextElementSibling).toHaveTextContent('0 / 10');
-    expect(within(card).getByText('Negative rate').nextElementSibling).toHaveTextContent('0%');
-    expect(within(card).getByText('Rate difference').nextElementSibling).toHaveTextContent('No data');
-    expect(within(card).getByText('Rank margin').nextElementSibling).toHaveTextContent('No data');
+    expect(within(card).getByText('Reference hits / pages').nextElementSibling).toHaveTextContent('Not counted yet');
+    expect(within(card).getByText('Lift').nextElementSibling).toHaveTextContent('No data');
     expect(within(card).getByText('Awaiting later evidence')).toBeVisible();
     await user.click(within(card).getByRole('button', { name: 'Pin' }));
     await waitFor(() => expect(decision).toHaveBeenCalledWith(pending.term, { decision: 'pin' }));
@@ -448,15 +444,15 @@ describe('term candidate review', () => {
     mockReview();
     vi.spyOn(reviewApi, 'termCandidates').mockResolvedValue(termCandidates([], {
       evidence: {
-        kind: 'subsequent_labeled_observations', positive_observations: 0, negative_observations: 0,
-        min_positive_hits: 2, min_negative_exposure: 8,
+        kind: 'later_positive_observations_against_reference_pages', positive_observations: 0, reference_pages: 2000,
+        min_positive_hits: 2, min_lift: 100,
       },
     }));
     renderPage();
     const user = userEvent.setup();
     await user.click(screen.getByRole('tab', { name: 'Term Candidates' }));
     expect(await screen.findByText('No new labeled evidence yet. Existing manual decisions remain available.')).toBeVisible();
-    expect(screen.getByText('Received 0 positive and 0 negative labeled observations.')).toBeVisible();
+    expect(screen.getByText('Received 0 positive labeled observations; terms are compared with 2000 reference pages.')).toBeVisible();
     expect(screen.getByText('0 of 0 candidates')).toBeVisible();
     expect(screen.getByText('Pending proposals (0)')).toBeVisible();
     expect(screen.queryByRole('article')).not.toBeInTheDocument();
@@ -468,7 +464,7 @@ describe('term candidate review', () => {
     const expired = termCandidate({
       term: 'expired manual', status: 'pin', evidence_status: 'unobserved', proposal_source: null,
       discovery_positive_hits: 0, positive_hits: 0, positive_exposure: 0, positive_rate: null,
-      negative_hits: 0, negative_exposure: 0, negative_rate: null, rate_difference: null, contrast_margin: null,
+      reference_hits: null, lift: null,
     });
     const undecided = [termCandidate({ term: 'active candidate' }), termCandidate()];
     const candidates = vi.spyOn(reviewApi, 'termCandidates')
@@ -487,8 +483,9 @@ describe('term candidate review', () => {
     expect(within(vetoed).getByRole('button', { name: 'Exclude' })).toBeDisabled();
     expect(within(vetoed).getByRole('button', { name: 'Pin' })).toBeEnabled();
     const card = screen.getByRole('heading', { name: expired.term }).closest('article')!;
-    expect(within(card).getAllByText('No data')).toHaveLength(4);
-    expect(within(card).getAllByText('0 / 0')).toHaveLength(2);
+    expect(within(card).getAllByText('No data')).toHaveLength(2);
+    expect(within(card).getByText('0 / 0')).toBeVisible();
+    expect(within(card).getByText('Not counted yet')).toBeVisible();
     expect(within(card).getByText('Not recorded')).toBeVisible();
     expect(within(card).getByText('No observations recorded')).toBeVisible();
     expect(within(card).getByText('0 (excluded from later counts)')).toBeVisible();

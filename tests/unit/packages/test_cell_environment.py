@@ -388,7 +388,7 @@ def test_discovery_is_published_only_after_known_commit(production_cell):
         ctx.db.execute("INSERT INTO effects VALUES ('committed')")
         ctx.urls._frontier_counts["percentile"] += 2
         environment.after_call(ProcessUrlResult.completed())
-    assert learning.calls == [(1, {"source_url_id": None, "source_percentile": None, "counts": {"percentile": 2}})]
+    assert learning.calls == [(1, {"source_url_id": None, "source_value": None, "source_percentile": None, "counts": {"percentile": 2}})]
     with pytest.raises(RuntimeError):
         with environment.operation(invocation, RunCancellation(), _admit_all, CallObservations()) as ctx:
             ctx.db.execute("INSERT INTO effects VALUES ('rolled-back')")

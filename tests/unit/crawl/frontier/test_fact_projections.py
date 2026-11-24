@@ -35,7 +35,6 @@ def test_frontier_api_projects_the_coded_kind_as_plain_wire_text() -> None:
     payload = _serialize_url(
         SimpleNamespace(id=7, is_https=True, path="/failed"),
         SimpleNamespace(
-            epistemic=20,
             page_pct=None,
             best_parent_pct=850,
             frontier_rank=1001,
@@ -62,7 +61,7 @@ def test_frontier_api_projects_the_coded_kind_as_plain_wire_text() -> None:
         "full_domain_id": 1, "apex_domain_id": 1, "apex_hostname": "example.com", "site_ai_package_id": 0,
         "discovered_kind": "page", "response_kind": None, "processing_completed_count": 7, "last_fetch_success_at": None,
         "id": 7, "url": "https://example.com/failed", "score": 30,
-        "epistemic": 20, "page_percentile": None, "best_parent_percentile": 850, "frontier_rank": 1001,
+        "page_percentile": None, "best_parent_percentile": 850, "frontier_rank": 1001,
         "admission_propensity": 50, "admitted": False,
         "suppression_reason": None, "last_processing_error_kind": "timeout",
         "processing_consecutive_failures": 1,
@@ -101,7 +100,6 @@ def test_retry_resets_only_processing_eligibility() -> None:
     observed_at = datetime(2026, 8, 17, tzinfo=UTC)
     state = SimpleNamespace(
         score=1,
-        epistemic=3,
         score_version=4,
         suppression_reason="operator",
         last_processing_attempted_at=observed_at,
@@ -123,7 +121,6 @@ def test_retry_resets_only_processing_eligibility() -> None:
     assert state.processing_consecutive_failures == 0
     assert state.suppression_reason is None
     assert state.processing_completed_count == 8
-    assert state.epistemic == 3
     assert state.last_fetch_attempted_at is observed_at
     assert state.last_fetch_success_at is observed_at
     assert state.last_fetch_error_kind is GetUrlErrorKind.NETWORK_ERROR
@@ -174,7 +171,6 @@ def _page_row(url_id: int) -> tuple[object, ...]:
         SimpleNamespace(id=url_id, is_https=True, path=f"/{url_id}"),
         SimpleNamespace(
             score=1,
-            epistemic=3,
             page_pct=None,
             best_parent_pct=None,
             frontier_rank=1001,

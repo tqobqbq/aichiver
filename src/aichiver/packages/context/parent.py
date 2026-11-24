@@ -32,9 +32,9 @@ class OperationLearning:
             return LearningPrediction.unavailable()
 
     def observe_page(self, extraction: PageFeatureExtraction) -> LearningPrediction:
-        """Host page path: score a fetched page and count it toward scale and percentiles."""
+        """Host page path: score the fetched page from its already extracted features."""
         try:
-            return self._runtime.predict_page(extraction, observe=True, deadline=self._deadline)
+            return self._runtime.predict_page(extraction, deadline=self._deadline)
         except Exception:
             return LearningPrediction.unavailable()
 

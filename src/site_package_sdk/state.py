@@ -122,35 +122,15 @@ class FetchedResponse:
 
 
 @dataclass(frozen=True, slots=True)
-class DiscoveredLinkReference:
-    """One discovered target and event-local evidence, never a persistent parent edge.
-
-    ``source_percentile`` is the discovering page's page-model percentile (0–1,
-    from ``learning.predict_page``), or None when the model is not ready.
-    ``anchor_text`` is the link's visible text, used only for keyword checks.
-    """
-
-    url: str
-    kind: UrlKind = UrlKind.PAGE
-    source_percentile: float | None = None
-    anchor_text: str = ""
-    presentation_dependency: bool = False
-
-
-@dataclass(frozen=True, slots=True)
 class LearningPrediction:
     """One read-only page-model estimate, or an explicit unavailable result.
 
-    ``value`` is the posterior predictive relevance probability, ``epistemic``
-    the posterior logit standard deviation (not yet learned), ``information``
-    the expected information gain of one label (mutual information, nats),
-    ``percentile`` the page's rank among recently fetched pages (None until the
-    model is ready), and ``verify`` asks for a second check of a likely positive.
+    ``value`` is the relevance probability, ``percentile`` the share (0–1) of a
+    fixed reference sample of ordinary pages that this page outranks, and
+    ``verify`` asks for a second check of a likely positive.
     """
 
     value: float | None
-    epistemic: float | None = None
-    information: float | None = None
     percentile: float | None = None
     verify: bool = False
 
@@ -161,6 +141,22 @@ class LearningPrediction:
     @property
     def available(self) -> bool:
         return self.value is not None
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveredLinkReference:
+    """One discovered target and event-local evidence, never a persistent parent edge.
+
+    ``source`` is the discovering page's estimate from ``learning.predict_page``
+    (unavailable when the page could not be scored). ``anchor_text`` is the
+    link's visible text, used only for keyword checks.
+    """
+
+    url: str
+    kind: UrlKind = UrlKind.PAGE
+    source: LearningPrediction = LearningPrediction.unavailable()
+    anchor_text: str = ""
+    presentation_dependency: bool = False
 
 
 @dataclass(frozen=True, slots=True)

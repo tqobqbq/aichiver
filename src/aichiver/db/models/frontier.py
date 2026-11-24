@@ -37,8 +37,11 @@ from aichiver.db.models.base import (
 )
 
 
-FRONTIER_RANK_T2 = 1001
-FRONTIER_RANK_T3 = 1002
+# New-URL lane order, lowest first.
+FRONTIER_RANK_TRUSTED = 0   # linked from a trusted page
+FRONTIER_RANK_ADMITTED = 1  # linked from a page at the admission percentile, or by a keyword link
+FRONTIER_RANK_HOP = 2       # explicit submission, or a link of a page that a trusted page linked to
+FRONTIER_RANK_EXPLORED = 3  # random exploration
 
 
 class GetUrl(Base):
@@ -113,15 +116,13 @@ class GetUrlState(Base):
         server_default=text("0"),
         nullable=False,
     )
-    # Page model posterior logit sd in hundredths; the not-yet-learned uncertainty.
-    epistemic: Mapped[int | None] = mapped_column(SignedInt16, nullable=True)
-    # This page's model percentile (per mille) when it was last scored.
+    # This page's percentile in the reference sample (per mille) when it was last scored.
     page_pct: Mapped[int | None] = mapped_column(SignedInt16, nullable=True)
-    # Best discovering parent's page-model percentile (per mille); None before the model is ready.
+    # Best discovering parent's reference percentile (per mille); None without a scored parent.
     best_parent_pct: Mapped[int | None] = mapped_column(SignedInt16, nullable=True)
-    # New-URL lane order: T1 = 1000 - best_parent_pct, T2 = 1001, T3 = 1002.
+    # New-URL lane order: the best FRONTIER_RANK_* any admission of this URL earned.
     frontier_rank: Mapped[int] = mapped_column(
-        SignedInt16, default=FRONTIER_RANK_T2, server_default=text(str(FRONTIER_RANK_T2)), nullable=False,
+        SignedInt16, default=FRONTIER_RANK_HOP, server_default=text(str(FRONTIER_RANK_HOP)), nullable=False,
     )
     # Probability with which the current admission was granted, in per mille.
     admission_propensity: Mapped[int] = mapped_column(

@@ -10,59 +10,68 @@ def proposal(term, source="quoted", priority=4):
     return SimpleNamespace(term=term, source=source, priority=priority)
 
 
-def test_birth_page_does_not_validate_itself_and_each_next_label_counts_once():
+REFERENCE = ("ordinary page about weather",) * 1990 + ("ordinary page about a harbor",) * 10
+
+
+def test_birth_page_does_not_validate_itself_and_each_next_positive_counts_once():
     model = TermCandidateEvidence()
-    model.observe("星灯りの航路", positive=True, proposals=[proposal("星灯りの航路")])
+    model.observe("星灯りの航路", [proposal("星灯りの航路")])
     born = model.evidence("星灯りの航路")
     assert born["discovery_positive_hits"] == 1
     assert born["positive_hits"] == born["positive_exposure"] == 0
-    assert born["positive_rate"] is None
-    model.observe("星灯りの航路 " * 20, positive=True, proposals=[])
+    assert born["positive_rate"] is None and born["lift"] is None
+    model.observe("星灯りの航路 " * 20, [])
     assert model.evidence("星灯りの航路")["positive_hits"] == 1
-    model.observe("something else", positive=True, proposals=[])
-    model.observe("星灯りの航路", positive=False, proposals=[])
+    model.observe("something else", [])
     row = model.evidence("星灯りの航路")
     assert (row["positive_hits"], row["positive_exposure"], row["positive_rate"]) == (1, 2, .5)
-    assert (row["negative_hits"], row["negative_exposure"], row["negative_rate"]) == (1, 1, 1.)
+    assert (row["reference_hits"], row["evidence_status"]) == (None, "pending")
 
 
-def test_positive_only_discovery_and_minimum_future_evidence_gate():
+def test_a_term_is_validated_by_its_lift_over_the_reference_pages():
+    model = TermCandidateEvidence(reference=REFERENCE)
+    model.observe("nebula harbor weather", [proposal(term) for term in ("nebula", "harbor", "weather")])
+    model.observe("nebula harbor weather", [])
+    assert model.candidates()["candidate_total"] == 0
+    assert model.candidates()["pending_total"] == 3
+    model.observe("nebula harbor weather", [])
+
+    rows = {term: model.evidence(term) for term in ("nebula", "harbor", "weather")}
+    assert [rows[term]["reference_hits"] for term in rows] == [0, 10, 13]  # counting stops once out of reach
+    assert rows["nebula"]["lift"] > 100 > rows["harbor"]["lift"] > rows["weather"]["lift"]
+    assert model.contrasting_terms() == ("nebula",)
+    assert model.candidates()["evidence"] == {
+        "kind": "later_positive_observations_against_reference_pages",
+        "positive_observations": 3, "reference_pages": 2000, "min_positive_hits": 2, "min_lift": 100,
+    }
+    for _ in range(40):
+        model.observe("another relevant page", [])
+    assert model.contrasting_terms() == ()  # two hits in forty-two later positives is no longer a lift
+
+
+def test_no_reference_pages_validate_no_term():
     model = TermCandidateEvidence()
-    model.observe("background", positive=False, proposals=[proposal("background")])
-    assert not model.terms
-    model.observe("nebula", positive=True, proposals=[proposal("nebula")])
-    for _ in range(20):
-        model.observe("background", positive=False, proposals=[])
-    model.observe("nebula", positive=True, proposals=[])
-    assert model.candidates()["candidate_total"] == 0
-    assert model.candidates()["pending_total"] == 1
-    model.observe("nebula", positive=True, proposals=[])
-    row = model.candidates()["items"][0]
-    assert row["term"] == "nebula"
-    assert row["contrast_margin"] > 0
-    assert row["evidence_status"] == "contrasting"
-    for _ in range(20):
-        model.observe("nebula", positive=False, proposals=[])
-    assert model.candidates()["candidate_total"] == 0
+    for _ in range(5):
+        model.observe("nebula", [proposal("nebula")])
+    assert model.evidence("nebula")["lift"] < 1 and model.contrasting_terms() == ()
 
 
-def test_fixed_fragments_excluded_and_exact_unicode_matches():
-    model = TermCandidateEvidence(["架空の物語"])
-    model.observe("架空の物語", positive=True, proposals=[proposal("架空"), proposal("架空の物語")])
-    assert not model.terms
+def test_fixed_terms_and_fragments_of_primary_names_are_excluded_and_matches_are_exact():
+    model = TermCandidateEvidence(["架空の物語", "星野灯"], ["架空の物語"])
+    model.observe("架空の物語 星野灯 星野", [proposal(term) for term in ("架空", "架空の物語", "星野灯", "星野")])
+    assert set(model.terms) == {"星野"}  # a fragment of another approved term stays a candidate
     assert matched_terms("cafés café", ["café", "caf", "afés"]) == {"café"}
     assert matched_terms("nai\u0308ve", ["nai", "nai\u0308ve"]) == {"nai\u0308ve"}
 
 
 def test_latin_compounds_have_the_same_discovery_and_validation_boundaries():
     model = TermCandidateEvidence()
-    model.observe("well-known don't", positive=True,
-                  proposals=[proposal(t) for t in ("well", "known", "don", "t", "well-known", "don't")])
+    model.observe("well-known don't", [proposal(t) for t in ("well", "known", "don", "t", "well-known", "don't")])
     assert set(model.terms) == {"well-known", "don't"}
-    model.observe("well known don t", positive=True, proposals=[])
-    assert all(state.hits == [0, 0] for state in model.terms.values())
-    model.observe("well-known well-known don't", positive=False, proposals=[])
-    assert all(state.hits == [0, 1] for state in model.terms.values())
+    model.observe("well known don t", [])
+    assert all(state.hits == 0 for state in model.terms.values())
+    model.observe("well-known well-known don't", [])
+    assert all(state.hits == 1 for state in model.terms.values())
     assert matched_terms("unknown well-known known", ["known"]) == {"known"}
 
 
@@ -92,24 +101,28 @@ def test_no_substring_match_does_not_need_unicode_segmentation(monkeypatch):
 
 
 def test_eviction_reentry_resets_window_and_checkpoint_has_only_bounded_aggregates():
-    model = TermCandidateEvidence(parameters=replace(EvidenceParameters(), candidate_limit=1))
-    model.observe("alpha", positive=True, proposals=[proposal("alpha")])
-    model.observe("beta", positive=True, proposals=[proposal("beta")])
+    model = TermCandidateEvidence(reference=REFERENCE, parameters=replace(EvidenceParameters(), candidate_limit=1))
+    model.observe("alpha", [proposal("alpha")])
+    model.observe("beta", [proposal("beta")])
     assert set(model.terms) == {"beta"}
-    model.observe("alpha", positive=True, proposals=[proposal("alpha")])
+    model.observe("alpha", [proposal("alpha")])
     assert set(model.terms) == {"alpha"}
     assert model.evidence("alpha")["positive_exposure"] == 0
+    model.observe("alpha", [])
+    model.observe("alpha", [])
     payload = model.to_payload()
     assert payload["evictions"] == 2
-    assert set(payload["terms"]["alpha"]) == {"source", "priority", "birth", "hits"}
-    restored = TermCandidateEvidence.from_payload(payload)
+    assert payload["terms"]["alpha"] == {"source": "quoted", "priority": 4, "birth": 3, "hits": 2, "reference_hits": 0}
+    restored = TermCandidateEvidence.from_payload(payload, REFERENCE)
     assert restored.to_payload() == payload
     assert restored.candidates() == model.candidates()
+    with pytest.raises(ValueError, match="another reference sample"):
+        TermCandidateEvidence.from_payload(payload, REFERENCE[1:])
 
 
 def test_manual_decisions_survive_limits_without_inventing_evidence():
     model = TermCandidateEvidence()
-    model.observe("nebula", positive=True, proposals=[proposal("nebula")])
+    model.observe("nebula", [proposal("nebula")])
     result = model.candidates({"lost word": "pin", "rejected": "veto"}, limit=0)
     assert result["candidate_total"] == 0
     assert result["pending_total"] == 1
@@ -118,11 +131,12 @@ def test_manual_decisions_survive_limits_without_inventing_evidence():
     assert all(row["evidence_status"] == "unobserved" for row in result["items"])
 
 
-def test_checkpoint_rejects_impossible_hits_and_does_not_mutate_model():
+@pytest.mark.parametrize("change", [{"hits": 1}, {"reference_hits": 0}, {"birth": 2}])
+def test_checkpoint_rejects_impossible_evidence_and_does_not_mutate_model(change):
     model = TermCandidateEvidence()
-    model.observe("nebula", positive=True, proposals=[proposal("nebula")])
+    model.observe("nebula", [proposal("nebula")])
     payload = model.to_payload()
-    payload["terms"]["nebula"]["hits"] = [1, 0]
+    payload["terms"]["nebula"].update(change)
     with pytest.raises(ValueError, match="window"):
         TermCandidateEvidence.from_payload(payload)
     assert model.evidence("nebula")["positive_hits"] == 0

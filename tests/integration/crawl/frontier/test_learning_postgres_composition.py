@@ -15,7 +15,8 @@ from aichiver.capture.politeness.postgres import PostgresApexThrottle
 from aichiver.crawl.frontier.runner import FrontierRunner
 from aichiver.crawl.learning.runtime import CoordinatorLearningRuntime
 from aichiver.db.models import GetUrlState, SiteAiAuthoringPolicy, SiteAiPackage
-from aichiver.db.models.frontier import FRONTIER_RANK_T2
+from aichiver.db.enums import LabelArm
+from aichiver.db.models.frontier import FRONTIER_RANK_ADMITTED, FRONTIER_RANK_HOP, FRONTIER_RANK_TRUSTED
 from aichiver.db.url_persistence import find_get_url_by_identity, get_or_create_url
 from aichiver.infra.browser import DirectBrowserClient
 from aichiver.infra.http import DirectHttpClient
@@ -31,7 +32,7 @@ from tests.helpers.crawl import HeldLeadership
 pytestmark = pytest.mark.integration
 
 _ROUTER = """
-from site_package_sdk import DiscoveredLinkReference, ProcessUrlResult, learning, urls
+from site_package_sdk import DiscoveredLinkReference, LearningPrediction, ProcessUrlResult, learning, urls
 
 PAGE = (
     "<main><p>Rosarium notes describe the characters and their school in readable detail, "
@@ -47,9 +48,9 @@ class Site:
         if request.url.endswith('-source'):
             stem = request.url[:-7]
             urls.submit_discovered((
-                DiscoveredLinkReference(stem + '-mid', source_percentile=0.9),
-                DiscoveredLinkReference(stem + '-top', source_percentile=0.999),
-                DiscoveredLinkReference(stem + '-low', source_percentile=0.6),
+                DiscoveredLinkReference(stem + '-mid', source=LearningPrediction(0.01, 0.999)),
+                DiscoveredLinkReference(stem + '-top', source=LearningPrediction(0.5, 0.9)),
+                DiscoveredLinkReference(stem + '-low', source=LearningPrediction(0.01, 0.6)),
             ))
             if request.url.endswith('/rollback-source'):
                 raise RuntimeError('rollback after URL persistence')
@@ -74,7 +75,7 @@ class _Encoder:
     dimension = 4
 
     def raw_features(self, text: str, keyword_score: float) -> np.ndarray:
-        vector = np.random.default_rng(sum(map(ord, text)) % 997).normal(size=self.dimension + 1)
+        vector = np.random.default_rng(sum(map(ord, text)) % 997).normal(size=self.dimension)
         return np.append(vector, 3.0 * math.log1p(keyword_score))
 
 
@@ -121,12 +122,13 @@ def _no_storage():
 def _learning(root, *, enabled: bool) -> CoordinatorLearningRuntime:
     policy = load_topic_learning_policy() if enabled else None
     parameters = ModelParameters(
-        prior_intercept=-2.0, intercept_variance=4.0, weight_variance_total=4.0,
-        standardize_pages=3, percentile_window=100,
+        prior_intercept=-2.0, prior_keyword_weight=1.0, intercept_variance=4.0, weight_variance_total=4.0,
     )
+    reference = np.random.default_rng(0).normal(size=(100, _Encoder.dimension))
+    arms = tuple(arm.name.lower() for arm in LabelArm)
     return CoordinatorLearningRuntime(
         policy=policy, encoder=_Encoder() if enabled else None,
-        model=PageModel(_Encoder.dimension + 2, parameters) if enabled else None,
+        model=PageModel(reference, parameters, arms) if enabled else None,
         checkpoint_path=root / "models" / "page-model.npz", checkpoint_every_updates=10_000,
     )
 
@@ -216,7 +218,7 @@ def _drain(runner, db) -> list[int]:
 
 
 @pytest.mark.parametrize("outcome", ("completed", "skipped", "deferred"))
-def test_committed_discovery_is_tiered_by_parent_percentile_and_prunes_low_parents(
+def test_committed_discovery_is_ranked_by_its_source_page_and_prunes_ordinary_parents(
     postgres_database_engine, postgres_session_factory, tmp_path, outcome,
 ):
     base = f"https://learning.example/{outcome}"
@@ -230,11 +232,13 @@ def test_committed_discovery_is_tiered_by_parent_percentile_and_prunes_low_paren
             top_id, mid_id = _url_id(db, f"{base}-top"), _url_id(db, f"{base}-mid")
             assert _url_id(db, f"{base}-low") is None
             top, mid = db.get(GetUrlState, top_id), db.get(GetUrlState, mid_id)
-            assert (top.frontier_rank, top.best_parent_pct, top.admission_propensity) == (1, 999, 1000)
-            assert (mid.frontier_rank, mid.best_parent_pct) == (FRONTIER_RANK_T2, 900)
-            # T1 by best parent first; T2 in discovery order behind the earlier seed.
-            assert _drain(runner, db) == [top_id, ordinary_id, mid_id]
-        assert learning.frontier_decision_counts() == {"percentile": 2, "pruned": 1, "tier_t1": 1, "tier_t2": 1}
+            assert (top.frontier_rank, top.best_parent_pct, top.admission_propensity) == (
+                FRONTIER_RANK_TRUSTED, 900, 1000,
+            )
+            assert (mid.frontier_rank, mid.best_parent_pct) == (FRONTIER_RANK_ADMITTED, 999)
+            # Links of trusted pages first, then of admitted pages, then the earlier seed.
+            assert _drain(runner, db) == [top_id, mid_id, ordinary_id]
+        assert learning.frontier_decision_counts() == {"trusted": 1, "percentile": 1, "pruned": 1}
         log = (learning.checkpoint_path.parent / "frontier-decisions.jsonl").read_text().splitlines()
         assert len(log) == 1
         assert runtime.status_snapshot()["active_count"] == 0
@@ -249,11 +253,11 @@ def test_random_admission_keeps_a_low_parent_link_with_its_propensity(
             assert runner.run_next(db)["status"] == "completed"
         with postgres_session_factory() as db:
             low = db.get(GetUrlState, _url_id(db, "https://learning.example/random-low"))
-            assert (low.admitted, low.best_parent_pct, low.admission_propensity) == (True, 600, 50)
+            assert (low.admitted, low.best_parent_pct, low.admission_propensity) == (True, 600, 10)
         assert learning.frontier_decision_counts()["random"] == 1
 
 
-def test_disabled_learning_admits_every_page_link_without_tiers(
+def test_disabled_learning_admits_every_page_link_in_discovery_order(
     postgres_database_engine, postgres_session_factory, tmp_path,
 ):
     _seed_urls(postgres_session_factory, "https://learning.example/plain-source")
@@ -265,12 +269,12 @@ def test_disabled_learning_admits_every_page_link_without_tiers(
         with postgres_session_factory() as db:
             ids = [_url_id(db, f"https://learning.example/plain-{name}") for name in ("mid", "top", "low")]
             states = [db.get(GetUrlState, url_id) for url_id in ids]
-            assert all(state.admitted and state.frontier_rank == FRONTIER_RANK_T2 for state in states)
+            assert all(state.admitted and state.frontier_rank == FRONTIER_RANK_HOP for state in states)
             assert _drain(runner, db) == sorted(ids)
         assert learning.frontier_decision_counts() == {"disabled": 3}
 
 
-def test_staged_page_prediction_updates_the_page_score_and_epistemic(
+def test_staged_page_prediction_updates_the_page_score_and_percentile(
     postgres_database_engine, postgres_session_factory, tmp_path,
 ):
     url_id, = _seed_urls(postgres_session_factory, "https://learning.example/page")
@@ -279,8 +283,7 @@ def test_staged_page_prediction_updates_the_page_score_and_epistemic(
             assert runner.run_next(db)["status"] == "completed"
         with postgres_session_factory() as db:
             state = db.get(GetUrlState, url_id)
-            # Before the scale freezes the prior is served without a percentile.
-            assert state.epistemic == 200 and state.page_pct is None and state.score > 0
+            assert state.page_pct is not None and state.score > 0
 
 
 def test_late_failure_preserves_submitted_urls(postgres_database_engine, postgres_session_factory, tmp_path):

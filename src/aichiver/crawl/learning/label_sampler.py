@@ -1,9 +1,9 @@
 """Choose about ``rate`` of fetched pages for asynchronous LLM labeling.
 
-Arms, checked in order: warm-up (the first labels), epistemic (highest label
-information), value (highest predicted relevance), random, and audit (a
-second check of likely positives). Every label keeps its arm and inclusion
-propensity so evaluation can reweight the biased arms.
+Arms, checked in order: warm-up (the first labels), value (highest predicted
+relevance), random, and audit (a second check of likely positives). Every
+label keeps its arm and inclusion propensity so evaluation can reweight the
+biased arms.
 """
 
 from __future__ import annotations
@@ -73,7 +73,6 @@ class LabelSampler:
         self.policy = policy
         self.path = checkpoint_path
         self._rng = random.Random() if rng is None else rng
-        self._information = _Ring(policy.window)
         self._value = _Ring(policy.window)
         self._verify = _Ring(policy.window)
         self._warm_selected = 0
@@ -126,25 +125,14 @@ class LabelSampler:
         policy, draw = self.policy, self._rng.random()
         with self._lock:
             self._counts["offered"] += 1
-            ready, epistemic = prediction.percentile is not None, False
-            if ready:
-                self._information.add(prediction.information)
-                epistemic = self._full(self._information) and (
-                    prediction.information >= self._information.quantile(1 - policy.epistemic * policy.rate))
-                if not epistemic:
-                    # Only pages the epistemic arm passes over fill the value window,
-                    # so the overlap of the two arms does not shrink the value share.
-                    self._value.add(prediction.value)
             if prediction.available:
+                self._value.add(prediction.value)
                 self._verify.add(float(prediction.verify))
             if self._warm_selected < policy.warm_labels:
                 return LabelArm.WARM, 1.0
             if not prediction.available:
                 return None, 0.0
-            if epistemic:
-                return LabelArm.EPISTEMIC, 1.0
-            if ready and self._full(self._value) and (
-                    prediction.value >= self._value.quantile(1 - policy.value * policy.rate)):
+            if self._full(self._value) and prediction.value >= self._value.quantile(1 - policy.value * policy.rate):
                 return LabelArm.VALUE, 1.0
             random_share = policy.random * policy.rate
             if draw < random_share:
@@ -256,8 +244,8 @@ class LabelSampler:
         try:
             self.learning.append_log("label-decisions.jsonl", {
                 "url_id": pending.url_id, "capture_id": pending.capture_id, "arm": pending.arm.name.lower(),
-                "propensity": pending.propensity, "value": prediction.value, "epistemic": prediction.epistemic,
-                "information": prediction.information, "percentile": prediction.percentile, "outcome": outcome,
+                "propensity": pending.propensity, "value": prediction.value,
+                "percentile": prediction.percentile, "outcome": outcome,
             })
         except Exception:
             _LOG.exception("label decision log failed")

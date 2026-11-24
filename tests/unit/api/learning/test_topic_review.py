@@ -178,7 +178,7 @@ def test_topic_review_llm_batch_requires_an_injected_provider_and_preserves_curs
         assert kwargs["vocabulary"] is _VOCABULARY
         assert kwargs["limit"] == 25
         observed_after.append(kwargs["after"])
-        return {**counters, "next_cursor": {"score": 80, "epistemic": 20, "url_id": 11}}
+        return {**counters, "next_cursor": {"score": 80, "url_id": 11}}
 
     monkeypatch.setattr(app.state.resources.topic_review, "label_pages_with_provider", batch)
     response = client.post("/api/topic-review/llm-labels/batch")
@@ -188,7 +188,7 @@ def test_topic_review_llm_batch_requires_an_injected_provider_and_preserves_curs
     assert response.json() == {**counters, "next_cursor": cursor}
     continued = client.post("/api/topic-review/llm-labels/batch", json={"cursor": cursor})
     assert continued.status_code == 200
-    assert observed_after == [None, (80, 20, 11)]
+    assert observed_after == [None, (80, 11)]
 
 
 @pytest.mark.parametrize("error,status", [

@@ -21,7 +21,7 @@ from sqlalchemy.sql import Executable
 
 from aichiver.db.enums import UrlKind
 from aichiver.db.models import ApexDomain, ContentTypeCode, FullDomain, GetUrl, GetUrlState, PostUrl
-from aichiver.db.models.frontier import FRONTIER_RANK_T2
+from aichiver.db.models.frontier import FRONTIER_RANK_HOP
 from aichiver.db.batching import sql_batches
 from aichiver.db.apex_identity import ensure_apex_ids
 from aichiver.db.codebooks import content_type_code
@@ -49,7 +49,7 @@ class InitialUrlState:
     score: int = 0
     discovered_kind: UrlKind = UrlKind.PAGE
     best_parent_pct: int | None = None
-    frontier_rank: int = FRONTIER_RANK_T2
+    frontier_rank: int = FRONTIER_RANK_HOP
     admission_propensity: int = 1000
 
 

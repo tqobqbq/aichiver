@@ -1,4 +1,4 @@
-"""Strict topic-learning policy: page model, frontier tiers and pruning, labeling, recrawl.
+"""Strict topic-learning policy: page model, frontier admission and tiers, labeling, recrawl.
 
 Parsing never fills in missing or malformed production values.
 """
@@ -31,30 +31,27 @@ class PolicyError(ValueError):
 @dataclass(frozen=True, slots=True, config=_POLICY)
 class ModelPolicy:
     prior_intercept: Annotated[StrictFloat, Field(ge=-20.0, le=0.0)]
+    prior_keyword_weight: Annotated[StrictFloat, Field(ge=0.0, le=10.0)]
     intercept_variance: Annotated[StrictFloat, Field(gt=0.0, le=100.0)]
     weight_variance_total: Annotated[StrictFloat, Field(gt=0.0, le=100.0)]
-    standardize_pages: Annotated[StrictInt, Field(ge=2, le=1_000_000)]
-    percentile_window: Annotated[StrictInt, Field(ge=100, le=1_000_000)]
 
 
 @dataclass(frozen=True, slots=True, config=_POLICY)
 class FrontierPolicy:
-    """Parent percentiles (0–1) decide tiers and admission of discovered links."""
+    """The source page's value and reference percentile (0–1) decide admission and tiers of its links.
 
-    t1_pct: Unit
-    t3_pct: Unit
-    prune_pct: Unit
-    random_admission: Unit
+    A page at or above ``trust_value`` is trusted: its links come first, and
+    each page they lead to passes its own links once. A page at or above
+    ``admit_pct`` passes its links; ``exploration`` admits that share of the rest.
+    """
+
+    admit_pct: Unit
+    trust_value: Unit
+    exploration: Unit
     resource_pct: Unit
     attachment_pct: Unit
     new_lane_restart_seconds: Annotated[StrictFloat, Field(gt=0.0, le=86_400.0)]
     recrawl_share: Annotated[StrictFloat, Field(ge=0.0, lt=1.0)]
-
-    @model_validator(mode="after")
-    def _ordered(self) -> FrontierPolicy:
-        if not self.t3_pct <= self.prune_pct < self.t1_pct:
-            raise ValueError("percentiles must satisfy t3_pct <= prune_pct < t1_pct")
-        return self
 
 
 @dataclass(frozen=True, slots=True, config=_POLICY)
@@ -62,7 +59,6 @@ class LabelingPolicy:
     """Label about ``rate`` of fetched pages; arm shares sum to one."""
 
     rate: Annotated[StrictFloat, Field(gt=0.0, le=1.0)]
-    epistemic: Unit
     value: Unit
     random: Unit
     audit: Unit
@@ -72,7 +68,7 @@ class LabelingPolicy:
 
     @model_validator(mode="after")
     def _shares(self) -> LabelingPolicy:
-        if not math.isclose(self.epistemic + self.value + self.random + self.audit, 1.0, abs_tol=1e-9):
+        if not math.isclose(self.value + self.random + self.audit, 1.0, abs_tol=1e-9):
             raise ValueError("labeling arm shares must sum to 1")
         return self
 
@@ -87,7 +83,6 @@ class SweepPolicy:
     min_change_factor: Annotated[StrictFloat, Field(gt=0.0, le=1.0)]
     max_change_factor: Annotated[StrictFloat, Field(ge=1.0, le=100.0)]
     interest_floor: Unit
-    uncertainty_weight: Unit
     base_interval_seconds: Annotated[StrictFloat, Field(gt=0.0, le=_INT32_MAX)]
     completion_exponent: Annotated[StrictFloat, Field(ge=0.0, le=16.0)]
     urgency_scale: Annotated[StrictFloat, Field(ge=0.0, le=_INT32_MAX)]

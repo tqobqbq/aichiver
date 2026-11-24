@@ -20,7 +20,7 @@ from aichiver.learning.topic.term_proposals import prepare_text, propose
 
 
 _LOG = logging.getLogger(__name__)
-_CHECKPOINT_VERSION = 1
+_CHECKPOINT_VERSION = 2
 MAX_DECISIONS = 512
 MAX_DECISION_BYTES = 64 * 1_024
 
@@ -28,7 +28,9 @@ MAX_DECISION_BYTES = 64 * 1_024
 class TopicKeywordMatcherRuntime:
     """Operator term decisions and label-validated term proposals over a fixed profile."""
 
-    def __init__(self, base_profile: TopicProfile, *, checkpoint_path: Path | None = None) -> None:
+    def __init__(self, base_profile: TopicProfile, *, reference_texts: tuple[str, ...] = (),
+                 checkpoint_path: Path | None = None) -> None:
+        """``reference_texts``: the reference pages a term's lift is measured against; none validates no term."""
         self._base = KeywordMatcherSnapshot.from_terms(
             version="topic-keywords-v2",
             canonical_name=base_profile.canonical_name,
@@ -43,7 +45,7 @@ class TopicKeywordMatcherRuntime:
         self._learned_limit = MAX_MATCHER_TERMS - len(self._fixed)
         self._learned_bytes = MAX_MATCHER_SNAPSHOT_BYTES - _text_bytes(self._fixed)
         self._decisions: dict[str, str] = {}
-        self._term_evidence = TermCandidateEvidence(self._fixed)
+        self._term_evidence = TermCandidateEvidence(self._fixed, self._base.primary_terms, reference_texts)
         self._snapshot = self._base
         self._learned: tuple[str, ...] = ()
         self._checkpoint_path = None if checkpoint_path is None else Path(checkpoint_path)
@@ -74,13 +76,13 @@ class TopicKeywordMatcherRuntime:
         """
         if label not in {"strong", "weak", "irrelevant"}:
             raise ValueError("a categorical page label is required")
+        if label == "irrelevant":
+            return  # the reference pages are the background, not the pages chosen for labeling
         with self._lock:
             params = self._term_evidence.parameters
             text = prepare_text(text, params.observation_chars)
-            positive = label != "irrelevant"
-            offers = propose(text, limit=params.proposals_per_positive) if positive else ()
             self._term_evidence.observe(
-                text, positive=positive, proposals=offers,
+                text, propose(text, limit=params.proposals_per_positive),
                 excluded=(term for term, decision in self._decisions.items() if decision == "veto"),
             )
             self._publish()
@@ -138,8 +140,10 @@ class TopicKeywordMatcherRuntime:
                 decisions = {_term(term): decision for term, decision in payload["decisions"].items()}
                 if any(decision not in {"pin", "veto"} for decision in decisions.values()):
                     raise ValueError("invalid manual word decision")
-                evidence = TermCandidateEvidence.from_payload(payload["term_evidence"])
-                if evidence.fixed != tuple(sorted(self._fixed)) or evidence.parameters != self._term_evidence.parameters:
+                current = self._term_evidence
+                evidence = TermCandidateEvidence.from_payload(payload["term_evidence"], current.reference)
+                if (evidence.fixed, evidence.primary, evidence.parameters) != (
+                        current.fixed, current.primary, current.parameters):
                     raise ValueError("keyword checkpoint belongs to a different topic or policy")
                 self._decisions, self._term_evidence, self._dirty = decisions, evidence, False
             return self._publish()

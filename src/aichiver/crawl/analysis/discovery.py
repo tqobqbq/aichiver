@@ -20,7 +20,7 @@ from aichiver.url_identity import UrlIdentity, url_identity
 from aichiver.url_kinds import is_page_response
 
 from site_package_sdk.results import ProcessUrlResult
-from site_package_sdk.state import DiscoveredLinkReference, FetchRequest
+from site_package_sdk.state import DiscoveredLinkReference, FetchRequest, LearningPrediction
 from .page_value import PageObservation, observe_page_value
 
 if TYPE_CHECKING:
@@ -65,7 +65,7 @@ def process_page(
     with observe("link_references"):
         references = _discovered_references(
             extracted.ordered,
-            source_percentile=None if page is None else page.prediction.percentile,
+            source=LearningPrediction.unavailable() if page is None else page.prediction,
             check_cancelled=context.cancellation.raise_if_cancelled,
         )
     with observe("link_submission"):
@@ -76,7 +76,7 @@ def process_page(
 def _discovered_references(
     references: tuple[ExtractedLink | ExtractedAsset, ...],
     *,
-    source_percentile: float | None,
+    source: LearningPrediction,
     check_cancelled: Callable[[], None] | None = None,
 ) -> list[tuple[DiscoveredLinkReference, UrlIdentity]]:
     result = []
@@ -91,7 +91,7 @@ def _discovered_references(
         dependency = asset and reference.presentation_dependency
         kind = (UrlKind.ATTACHMENT if reference.kind == "attachment" else UrlKind.RESOURCE) if asset else UrlKind.PAGE
         link = DiscoveredLinkReference(
-            identity.canonical_url, kind=kind, source_percentile=source_percentile,
+            identity.canonical_url, kind=kind, source=source,
             anchor_text=(reference.semantic_text if asset else reference.anchor_text) or "",
             presentation_dependency=dependency,
         )

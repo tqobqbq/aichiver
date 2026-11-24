@@ -35,7 +35,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Offline check: deep execution readiness including "
             "Artifact storage, the no-model authoring preflight, and the topic "
-            "profile and learning policy files"
+            "profile, learning policy and reference sample files"
         ),
     )
     reset_schema_parser = subparsers.add_parser(

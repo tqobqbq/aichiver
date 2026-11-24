@@ -35,7 +35,6 @@ EXPECTED_SIGNED_INTEGER_COLUMNS = {
         "get_captures.content_type_code",
         "get_captures.http_status",
         "get_url_states.last_http_status",
-        "get_url_states.epistemic",
         "get_url_states.page_pct",
         "get_url_states.best_parent_pct",
         "get_url_states.frontier_rank",

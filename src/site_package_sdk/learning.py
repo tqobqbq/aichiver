@@ -15,7 +15,7 @@ class LearningLineageSnapshot:
     """Immutable frontier-policy and vocabulary snapshot.
 
     ``frontier`` is None while topic learning is disabled; discovery then
-    admits every target-accepted link.
+    admits every target-accepted page link.
     """
 
     frontier: FrontierPolicy | None = None

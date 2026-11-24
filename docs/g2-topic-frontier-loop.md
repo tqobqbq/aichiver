@@ -29,7 +29,7 @@ frontier/periodic 每次选择或恢复前重新确认专用 PostgreSQL session 
 | 表 | 职责 |
 |---|---|
 | `get_urls` | canonical GET 冷身份，保留完整 path 并用 path_digest 定位 |
-| `get_url_states` | 页面 score、epistemic、最佳来源分位、首抓 rank、准入及响应类型、suppression、processing 和 standard-fetch facts |
+| `get_url_states` | 页面 score、页面及最佳来源参照分位、首抓 rank、准入及响应类型、suppression、processing 和 standard-fetch facts |
 | `sweep_state` | cursor、sweep_started_at、fixed_tail、threshold_round、urgency_policy_state |
 | `apex_domains` | current/pending/waiting、success/failure 和 automatic_authoring_count |
 
@@ -81,9 +81,9 @@ completed/failed 的 apex 计数与自动 authoring 阈值判断共用调用方�
 
 ## Discovery、Learning 与首抓分层
 
-默认发现把同一页面的链接按 DOM 顺序一次提交。宿主按 canonical URL 去重、按目标 package 批量判断准入，再按来源页分位、锚文本或 URL 关键词和随机探索判断主题准入。高分位来源的网页优先首抓；低分位来源的资源与附件须分别满足其门槛。新到的父页面可改善最佳分位、准入和队列 rank。收到不同类型的实际响应时重新核对资格。
+默认发现把同一页面的链接按 DOM 顺序一次提交。宿主按 canonical URL 去重、按目标 package 批量判断准入，再按来源页是否可信及其参照分位、锚文本或 URL 关键词、可信页之后的免费一跳和随机探索判断主题准入。可信来源的网页优先首抓；资源与附件须分别满足其来源参照分位门槛。新到的父页面可改善最佳分位、准入和队列 rank。收到不同类型的实际响应时重新核对资格。
 
-页面学习使用静态多语种编码器和在线 Bayesian logistic 模型，输出 value、epistemic、information 和 percentile。宿主提交页面观察后，可用的分类样本由 warm-up、epistemic、value、random、audit 抽样并进入后台 FIFO。派发前核对当前 Capture、学习资格及已有人工标签；结果写入时再次核对证据和人工优先级。SDK 提供只读预测与 lineage。模型不可用时网页按冷启动处理，复抓调度仍可运行。
+页面学习使用静态多语种编码器和在线 Bayesian logistic 模型，以固定的无标注参照样本为标尺，输出 value、percentile 和 verify。宿主提交页面观察后，可用的分类样本由 warm-up、value、random、audit 抽样并进入后台 FIFO。派发前核对当前 Capture、学习资格及已有人工标签；结果写入时再次核对证据和人工优先级。SDK 提供只读预测与 lineage。模型不可用时网页链接直接准入，复抓调度仍可运行。
 
 具体参数、持久化边界与模型行为见[运行合同](site-ai-package-runtime-contract.md#urldiscoverylearning-与-frontier)。
 

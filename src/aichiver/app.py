@@ -35,6 +35,7 @@ from aichiver.crawl.learning.runtime import (
 from aichiver.db.session import build_session_factory
 from aichiver.crawl.learning.label_sampler import LabelSampler
 from aichiver.learning.policy import TopicLearningPolicy
+from aichiver.learning.reference import load_reference_sample
 from aichiver.learning.topic.profile import TopicProfile, load_topic_profile
 from aichiver.learning.scheduling import (
     RoundThresholdController, ThresholdParameters, UrgencyParameters,
@@ -173,11 +174,17 @@ def build_app_resources(settings: Settings | None = None) -> AppResources:
         except (OSError, ValueError) as exc:
             topic_profile = exc
             _LOG.exception("Topic profile unavailable")
+        try:
+            reference = load_reference_sample(settings.topic_reference_path)
+        except Exception:
+            reference = None
+            _LOG.exception("Reference sample unavailable")
         keyword_matcher = None
         if isinstance(topic_profile, TopicProfile):
             try:
                 keyword_matcher = TopicKeywordMatcherRuntime(
                     topic_profile,
+                    reference_texts=() if reference is None else reference.texts,
                     checkpoint_path=Path(settings.learning_checkpoint_dir) / "lexicon.json",
                 )
             except Exception:
@@ -193,7 +200,7 @@ def build_app_resources(settings: Settings | None = None) -> AppResources:
             checkpoint_dir=settings.learning_checkpoint_dir,
             checkpoint_every_updates=settings.learning_checkpoint_every_updates,
             encoder_dir=settings.page_encoder_dir,
-            profile=topic_profile if isinstance(topic_profile, TopicProfile) else None,
+            reference=reference,
             keyword_matcher=keyword_matcher,
         )
         cleanup.callback(learning.close)
@@ -352,7 +359,6 @@ def _frontier_policy(policy: TopicLearningPolicy | None) -> dict[str, object]:
     sweep = policy.sweep
     urgency_parameters = UrgencyParameters(
         urgency_max=URGENCY_MAX, interest_floor=sweep.interest_floor,
-        uncertainty_weight=sweep.uncertainty_weight,
         base_interval_seconds=sweep.base_interval_seconds,
         completion_exponent=sweep.completion_exponent, urgency_scale=sweep.urgency_scale,
     )

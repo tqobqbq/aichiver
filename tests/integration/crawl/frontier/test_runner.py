@@ -12,7 +12,7 @@ from site_package_sdk import ProcessUrlResult
 
 from aichiver.crawl.frontier.runner import FrontierRunner
 from aichiver.crawl.frontier.state import SWEEP_START_CURSOR, FrontierSweepPolicy, Lane
-from aichiver.db.enums import GetUrlErrorKind, UrlKind
+from aichiver.db.enums import GetUrlErrorKind
 from aichiver.db.models import ApexDomain, FullDomain, GetUrl, GetUrlState, SiteAiPackage, SweepState
 from aichiver.integer_limits import SIGNED_INT32_MIN
 from aichiver.packages.contracts import PackageCallTimedOut, PackageSettlementFailed
@@ -124,27 +124,6 @@ def test_revoked_discovery_cannot_bypass_admission_via_first_fetch(db: Session) 
     runner = _runner(db, min_sweep_interval_seconds=3_600)
     assert runner.reserve_next(db) is None
     assert runner.status()["safe_cursor"] == url.id
-
-
-@pytest.mark.parametrize("kind,epistemic", [("page", 100), ("resource", 0), ("attachment", 0)])
-def test_only_pages_receive_sweep_epistemic_bonus(db: Session, kind, epistemic) -> None:
-    url = _add_url(db, apex_hostname="kinds.example", path="/item")
-    state = _state(db, url.id)
-    state.response_kind = kind
-    state.last_fetch_attempted_at = decode_project_second(1)
-    state.last_processing_attempted_at = decode_project_second(1)
-    state.processing_completed_count = 1
-    state.epistemic = 100
-    db.commit()
-    seen = []
-    policy = FrontierSweepPolicy(
-        urgency_policy_state='{"test":"types"}', threshold_initial=10,
-        fetch_urgency=lambda facts: seen.append(facts.epistemic) or 100,
-        next_threshold=lambda stats: stats.threshold_round,
-    )
-    runner = _runner(db, sweep_policy=policy, min_sweep_interval_seconds=3_600)
-    assert runner.reserve_next(db).url_id == url.id
-    assert seen == [epistemic]
 
 
 @pytest.mark.parametrize(("outcome", "http_status", "expected_successes"), [

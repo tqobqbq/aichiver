@@ -78,10 +78,10 @@ class TopicReviewService:
     def __init__(self, *, storage: LocalArtifactStorage) -> None:
         self._storage = storage
         self._manual_batch = Lock()
-        self._online_label: Callable[[PageFeatureExtraction, str], None] | None = None
+        self._online_label: Callable[[PageFeatureExtraction, str, LabelArm], None] | None = None
         self._term_label: Callable[[str, str], None] | None = None
 
-    def bind_online_label(self, callback: Callable[[PageFeatureExtraction, str], None]) -> None:
+    def bind_online_label(self, callback: Callable[[PageFeatureExtraction, str, LabelArm], None]) -> None:
         self._online_label = callback
 
     def bind_term_label(self, callback: Callable[[str, str], None]) -> None:
@@ -93,7 +93,7 @@ class TopicReviewService:
         db: Session,
         *,
         limit: int = 25,
-        after: tuple[int, int, int] | None = None,
+        after: tuple[int, int] | None = None,
     ) -> dict[str, object]:
         page, next_cursor = self._review_page(
             db, limit=limit, after=after, unlabeled_only=False,
@@ -112,7 +112,7 @@ class TopicReviewService:
         db: Session,
         *,
         limit: int,
-        after: tuple[int, int, int] | None,
+        after: tuple[int, int] | None,
         unlabeled_only: bool,
     ):
         query = self._review_subject_query(db)
@@ -134,14 +134,11 @@ class TopicReviewService:
             GetUrlState.suppression_reason.is_(None),
             GetUrlState.learning_capture_id.is_not(None),
         )
-        epistemic = sa.func.coalesce(GetUrlState.epistemic, 0)
         if after is not None:
-            score, after_epistemic, url_id = after
-            query = query.filter(
-                sa.tuple_(-GetUrlState.score, -epistemic, GetUrl.id) > sa.tuple_(-score, -after_epistemic, url_id)
-            )
+            score, url_id = after
+            query = query.filter(sa.tuple_(-GetUrlState.score, GetUrl.id) > sa.tuple_(-score, url_id))
         rows = (
-            query.order_by(GetUrlState.score.desc(), epistemic.desc(), GetUrl.id.asc())
+            query.order_by(GetUrlState.score.desc(), GetUrl.id.asc())
             .limit(limit + 1)
             .all()
         )
@@ -151,7 +148,6 @@ class TopicReviewService:
             last_url, last_state = page[-1][:2]
             next_cursor = {
                 "score": int(last_state.score),
-                "epistemic": int(last_state.epistemic or 0),
                 "url_id": int(last_url.id),
             }
         return page, next_cursor
@@ -224,7 +220,7 @@ class TopicReviewService:
         provider: PageLabelProvider,
         vocabulary: KeywordMatcherSnapshot | None,
         limit: int,
-        after: tuple[int, int, int] | None = None,
+        after: tuple[int, int] | None = None,
     ) -> dict[str, object]:
         """Run one bounded manual batch; already committed pages remain saved."""
         if not self._manual_batch.acquire(blocking=False):
@@ -243,7 +239,7 @@ class TopicReviewService:
         provider: PageLabelProvider,
         vocabulary: KeywordMatcherSnapshot | None,
         limit: int,
-        after: tuple[int, int, int] | None,
+        after: tuple[int, int] | None,
     ) -> dict[str, object]:
         page, next_cursor = self._review_page(db, limit=limit, after=after, unlabeled_only=True)
         counts: Counter[str] = Counter()
@@ -387,7 +383,7 @@ class TopicReviewService:
         decision.record_outcome(outcome="persisted", url_id=row.url_id, capture_id=str(capture_id))
         if decision.persistent_label is not None and self._online_label is not None:
             try:
-                self._online_label(features, decision.label.value)
+                self._online_label(features, decision.label.value, arm)
             except Exception:
                 _LOG.exception("Online learning failed after the page label committed", extra={"url_id": url_id})
         if observe_term and self._term_label is not None:

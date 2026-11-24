@@ -1,27 +1,24 @@
 {
-  "version": "topic-learning-policy-v6-tiered-blr",
+  "version": "topic-learning-policy-v7-reference-rank",
   "model": {
     "prior_intercept": -7.313220387090301,
+    "prior_keyword_weight": 1.0,
     "intercept_variance": 4.0,
-    "weight_variance_total": 4.0,
-    "standardize_pages": 2000,
-    "percentile_window": 5000
+    "weight_variance_total": 4.0
   },
   "frontier": {
-    "t1_pct": 0.995,
-    "t3_pct": 0.5,
-    "prune_pct": 0.8,
-    "random_admission": 0.05,
+    "admit_pct": 0.998,
+    "trust_value": 0.27,
+    "exploration": 0.01,
     "resource_pct": 0.8,
     "attachment_pct": 0.95,
     "new_lane_restart_seconds": 60.0,
     "recrawl_share": 0.2
   },
   "labeling": {
-    "rate": 0.03,
-    "epistemic": 0.4,
-    "value": 0.3,
-    "random": 0.2,
+    "rate": 0.01,
+    "value": 0.6,
+    "random": 0.3,
     "audit": 0.1,
     "warm_labels": 200,
     "window": 5000,
@@ -36,7 +33,6 @@
     "min_change_factor": 0.8,
     "max_change_factor": 1.25,
     "interest_floor": 0.05,
-    "uncertainty_weight": 0.5,
     "base_interval_seconds": 86400.0,
     "completion_exponent": 0.5,
     "urgency_scale": 1000000.0

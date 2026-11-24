@@ -173,7 +173,7 @@ def test_human_label_version_fences_a_stale_package_score_writer(
     with postgres_session_factory() as readback:
         state = readback.get(GetUrlState, 10)
         assert state is not None
-        assert (state.score, state.epistemic, state.score_version) == (100, 20, 1)
+        assert (state.score, state.score_version) == (100, 1)
         persisted = readback.query(TopicPageLabelRecord).one()
         assert persisted.label is TopicPageLabel.STRONG
         assert persisted.source is PageLabelSource.HUMAN
@@ -257,7 +257,7 @@ def test_inflight_llm_batch_keeps_concurrent_human_label_and_does_not_train_it(
     monkeypatch.setattr(service, "page_evidence", lambda db, **kw: PageEvidence(123, features))
     entered, release = Event(), Event()
     outcomes, updates = [], []
-    service.bind_online_label(lambda _features, label: updates.append(label))
+    service.bind_online_label(lambda _features, label, _arm: updates.append(label))
 
     def label(request):
         assert request.capture_id == 123
@@ -389,7 +389,7 @@ def test_online_feedback_follows_commit_for_each_persisted_label(
     service = TopicReviewService(storage=MagicMock())
     calls = []
 
-    def consume(features, label):
+    def consume(features, label, arm):
         # A separate transaction observes the label: the callback follows COMMIT.
         with postgres_session_factory() as observer:
             assert observer.query(TopicPageLabelRecord).filter_by(url_id=10).one().label.value == label
@@ -507,7 +507,7 @@ def test_label_and_projection_roll_back_together_when_score_fence_is_exhausted(
     with postgres_session_factory() as readback:
         state = readback.get(GetUrlState, 10)
         assert state is not None
-        assert (state.score, state.epistemic, state.score_version) == (70, 20, SIGNED_INT32_MAX)
+        assert (state.score, state.score_version) == (70, SIGNED_INT32_MAX)
         assert readback.query(TopicPageLabelRecord).count() == 0
 
 
@@ -533,7 +533,7 @@ def test_operator_score_reset_fails_atomically_at_version_limit(
     with postgres_session_factory() as readback:
         state = readback.get(GetUrlState, 10)
         assert state is not None
-        assert (state.score, state.epistemic, state.score_version) == (70, 20, SIGNED_INT32_MAX)
+        assert (state.score, state.score_version) == (70, SIGNED_INT32_MAX)
 
 
 def _seed_review_subject(
@@ -563,7 +563,6 @@ def _seed_review_subject(
                 GetUrlState(
                     url_id=10,
                     score=70,
-                    epistemic=20,
                     score_version=score_version,
                     learning_capture_id=123,
                 ),
@@ -584,8 +583,7 @@ def _add_review_subject(postgres_session_factory, *, url_id: int, capture_id: in
         db.add(GetUrl(id=url_id, full_domain_id=1, is_https=True, path=path, path_digest=path_digest(path)))
         db.flush()
         db.add_all([
-            GetUrlState(url_id=url_id, score=70, epistemic=20,
-                        score_version=0, learning_capture_id=capture_id),
+            GetUrlState(url_id=url_id, score=70, score_version=0, learning_capture_id=capture_id),
             GetCapture(id=capture_id, url_id=url_id, artifact_id=1, content_type_code=1, http_status=200),
         ])
 

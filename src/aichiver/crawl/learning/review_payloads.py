@@ -9,7 +9,6 @@ from aichiver.fixed_point import normalize_url_score
 from aichiver.learning.topic.features import PageFeatureExtraction
 
 HIGH_TOPIC_THRESHOLD = 50
-HIGH_EPISTEMIC_HUNDREDTHS = 100
 
 
 def serialize_review_candidate(
@@ -28,7 +27,7 @@ def serialize_review_candidate(
         "observed_capture_id": (
             None if observed_capture_id is None else str(observed_capture_id)
         ),
-        "review_reason": review_reason(score=state.score, epistemic=state.epistemic),
+        "review_reason": "high-topic" if state.score >= HIGH_TOPIC_THRESHOLD else "frontier-candidate",
         "page_evidence": evidence,
         "evidence_complete": bool(
             page_features is not None
@@ -37,20 +36,11 @@ def serialize_review_candidate(
         "page_model": _page_prediction(page_prediction),
         "current_projection": {
             "score": normalize_url_score(state.score),
-            "epistemic": None if state.epistemic is None else state.epistemic / 100,
             "page_percentile": None if state.page_pct is None else state.page_pct / 1000,
             "best_parent_percentile": None if state.best_parent_pct is None else state.best_parent_pct / 1000,
             "admission_propensity": state.admission_propensity / 1000,
         },
     }
-
-
-def review_reason(*, score: int, epistemic: int | None) -> str:
-    if score >= HIGH_TOPIC_THRESHOLD:
-        return "high-topic"
-    if epistemic is not None and epistemic >= HIGH_EPISTEMIC_HUNDREDTHS:
-        return "uncertain-topic"
-    return "frontier-candidate"
 
 
 def _page_evidence(features: PageFeatureExtraction | None) -> dict[str, object] | None:
@@ -88,8 +78,6 @@ def _page_prediction(prediction: LearningPrediction | None) -> dict[str, object]
         return None
     return {
         "value": prediction.value,
-        "epistemic": prediction.epistemic,
-        "information": prediction.information,
         "percentile": prediction.percentile,
         "verify": prediction.verify,
     }

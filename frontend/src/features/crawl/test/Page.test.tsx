@@ -21,11 +21,11 @@ const frontierSummary = (): FrontierSummaryPayload => ({
   },
   sweep: { persisted_cursor: 41, sweep_started_at: 1000, fixed_tail: 100, threshold_round: 0, urgency_policy_state: 'steady' },
   runner: { new_lane: { queue_size: 5, in_flight_count: 1, exhausted: false }, recrawl_lane: { queue_size: 2, in_flight_count: 0 } },
-  decisions: { percentile: 4, keyword: 2, random: 1, pruned: 9, tier_t1: 3, tier_t2: 2, tier_t3: 2 },
+  decisions: { trusted: 3, percentile: 4, keyword: 2, random: 1, pruned: 9 },
 });
 const frontierItem = (overrides: Partial<FrontierItem> = {}): FrontierItem => ({
   full_domain_id: 1, apex_domain_id: 1, apex_hostname: 'example.com', site_ai_package_id: 0, discovered_kind: 'page', response_kind: null, processing_completed_count: 0, last_fetch_success_at: null,
-  id: 7, url: 'https://example.com/item', score: 3, epistemic: 120, page_percentile: null, best_parent_percentile: 996, frontier_rank: 4, admission_propensity: 1000,
+  id: 7, url: 'https://example.com/item', score: 3, page_percentile: null, best_parent_percentile: 996, frontier_rank: 1, admission_propensity: 1000,
   admitted: false, suppression_reason: null, last_processing_error_kind: null,
   processing_consecutive_failures: 0, last_fetch_error_kind: null, last_http_status: null, ...overrides,
 });
@@ -79,13 +79,13 @@ describe('frontier display counts', () => {
     expect(summary).toHaveBeenLastCalledWith(true);
   });
 
-  it('shows discovery decisions by tier and reason with the live lanes', async () => {
+  it('shows discovery decisions by reason with the live lanes', async () => {
     setup();
     renderCrawlPage();
     const decisions = await screen.findByLabelText('Frontier decisions');
     expect(within(decisions).getByText('Pruned').nextElementSibling).toHaveTextContent('9');
-    expect(within(decisions).getByText('T1').nextElementSibling).toHaveTextContent('3');
-    expect(within(decisions).getByText('Cold start').nextElementSibling).toHaveTextContent('0');
+    expect(within(decisions).getByText('From a trusted page').nextElementSibling).toHaveTextContent('3');
+    expect(within(decisions).getByText('Free hop').nextElementSibling).toHaveTextContent('0');
     expect(within(decisions).getByText('New lane queued').nextElementSibling).toHaveTextContent('5');
     expect(within(decisions).getByText('Recrawl queued').nextElementSibling).toHaveTextContent('2');
   });
