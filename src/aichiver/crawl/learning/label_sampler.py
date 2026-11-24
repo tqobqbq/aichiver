@@ -1,9 +1,16 @@
-"""Choose about ``rate`` of fetched pages for asynchronous LLM labeling.
+"""Adaptive active label sampler with convergence-driven rate decay and novelty wake-up.
 
-Arms, checked in order: warm-up (the first labels), value (highest predicted
-relevance), random, and audit (a second check of likely positives). Every
-label keeps its arm and inclusion propensity so evaluation can reweight the
-biased arms.
+Arms, checked in order:
+  1. ``WARM``: host-diversified cold-start labels (at most 3 per apex domain).
+  2. ``VALUE``: highest-leverage active selection combining Fisher information,
+     dense-vs-sparse disagreement, and relevance uncertainty, subject to a per-apex
+     cap (``max_active_per_apex``) plus immediate novelty wake-up when
+     ``disagreement >= disagreement_wakeup``.
+  3. ``RANDOM``: unbiased inclusion at ``random * current_rate`` for IPW calibration.
+  4. ``AUDIT``: unbiased check of verify-flagged positives for precision tracking.
+
+As labeled pages grow and model weights stabilize (small ``delta_w``), ``current_rate``
+decays smoothly from ``policy.rate`` toward ``policy.min_rate``.
 """
 
 from __future__ import annotations
@@ -25,13 +32,15 @@ from site_package_sdk import LearningPrediction
 from aichiver.archive.persistence import lock_get_url_state_and_latest_capture
 from aichiver.crawl.learning.providers import PageLabelProviderClosed, PageLabelRequest
 from aichiver.db.enums import LabelArm, PageLabelSource, UrlKind
-from aichiver.db.models import GetCapture, GetUrlState, TopicPageLabelRecord
+from aichiver.db.models import FullDomain, GetCapture, GetUrl, GetUrlState, TopicPageLabelRecord
 from aichiver.infra.durable_fs import atomic_replace_bytes
 from aichiver.infra.process.tree import AuthoringProcessCancelled
 from aichiver.learning.policy import LabelingPolicy
 from aichiver.learning.topic.features import PageFeatureExtraction
 
 _LOG = logging.getLogger(__name__)
+_MAX_WARM_PER_APEX = 3
+_MAX_PERSISTED_APEXES = 2_000
 
 
 class _Ring:
@@ -45,7 +54,7 @@ class _Ring:
         self.size = min(self.size + 1, len(self.values))
 
     def quantile(self, q: float) -> float:
-        return float(np.quantile(self.values[:self.size], q))
+        return float(np.quantile(self.values[:self.size], min(1.0, max(0.0, q))))
 
     def mean(self) -> float:
         return float(self.values[:self.size].mean())
@@ -59,6 +68,7 @@ class _Pending:
     prediction: LearningPrediction
     arm: LabelArm
     propensity: float
+    apex_id: int | None = None
 
 
 class LabelSampler:
@@ -73,11 +83,16 @@ class LabelSampler:
         self.policy = policy
         self.path = checkpoint_path
         self._rng = random.Random() if rng is None else rng
-        self._value = _Ring(policy.window)
+        self._acq = _Ring(policy.window)
         self._verify = _Ring(policy.window)
         self._warm_selected = 0
+        self._apex_active_counts: Counter[int] = Counter()
+        self._apex_warm_counts: Counter[int] = Counter()
         if self.path.exists():
-            self._warm_selected = int(json.loads(self.path.read_text(encoding="utf-8"))["warm_selected"])
+            saved = json.loads(self.path.read_text(encoding="utf-8"))
+            self._warm_selected = int(saved["warm_selected"])
+            for k, v in saved.get("apex_active_counts", {}).items():
+                self._apex_active_counts[int(k)] = int(v)
         self._counts: Counter[str] = Counter()
         self._last_error: str | None = None
         self._queue: Queue[_Pending] = Queue(maxsize=policy.max_pending)
@@ -89,6 +104,23 @@ class LabelSampler:
         self._thread = Thread(target=self._run, name="label-sampler", daemon=True)
         self._thread.start()
 
+    def current_rate(self) -> float:
+        """Adaptive labeling rate decaying from ``policy.rate`` toward ``policy.min_rate``."""
+        policy = self.policy
+        if policy.min_rate >= policy.rate:
+            return policy.rate
+        metrics_fn = getattr(self.learning, "convergence_metrics", None)
+        if metrics_fn is None:
+            return policy.rate
+        labels, delta_w = metrics_fn()
+        if labels <= policy.warm_labels:
+            return policy.rate
+        excess = labels - policy.warm_labels
+        time_decay = 0.5 ** (excess / policy.decay_half_labels)
+        conv_boost = min(1.0, max(0.0, delta_w) / 0.15)
+        factor = max(0.0, min(1.0, 0.5 * time_decay + 0.5 * time_decay * conv_boost))
+        return policy.min_rate + (policy.rate - policy.min_rate) * factor
+
     def offer(self, url_id: int, capture_id: int, extraction: PageFeatureExtraction,
               prediction: LearningPrediction) -> None:
         """A fetched page committed; mark it as this capture's learning page and maybe queue it."""
@@ -98,18 +130,28 @@ class LabelSampler:
             state, latest = lock_get_url_state_and_latest_capture(db, url_id)
             if latest != capture_id or state.response_kind not in {None, UrlKind.PAGE}:
                 return
+            apex_id = db.scalar(
+                select(FullDomain.apex_domain_id)
+                .join(GetUrl, GetUrl.full_domain_id == FullDomain.id)
+                .where(GetUrl.id == url_id)
+            ) if hasattr(db, "scalar") else None
             state.learning_capture_id = capture_id
             db.commit()
+        observe_unlabeled = getattr(self.learning, "observe_unlabeled", None)
+        if observe_unlabeled is not None:
+            observe_unlabeled(extraction, apex_key=apex_id)
         if extraction.label_skip_reason is not None:
             return
-        arm, propensity = self._choose(prediction)
+        arm, propensity = self._choose(prediction, apex_id=apex_id)
         if arm is None:
             return
         with self._dispatch:
             if self._stopping:
                 return
             try:
-                self._queue.put_nowait(_Pending(url_id, capture_id, extraction, prediction, arm, propensity))
+                self._queue.put_nowait(_Pending(
+                    url_id, capture_id, extraction, prediction, arm, propensity, apex_id,
+                ))
             except Full:
                 with self._lock:
                     self._counts["dropped_full"] += 1
@@ -118,27 +160,46 @@ class LabelSampler:
                 self._counts[f"selected_{arm.name.lower()}"] += 1
                 if arm is LabelArm.WARM:
                     self._warm_selected += 1
+                    if apex_id is not None:
+                        self._apex_warm_counts[apex_id] += 1
                     self._flush()
+                elif arm is LabelArm.VALUE and apex_id is not None:
+                    self._apex_active_counts[apex_id] += 1
+                    if sum(self._apex_active_counts.values()) % 25 == 0:
+                        self._flush()
             self._dispatch.notify_all()
 
-    def _choose(self, prediction: LearningPrediction) -> tuple[LabelArm | None, float]:
-        policy, draw = self.policy, self._rng.random()
+    def _choose(
+        self,
+        prediction: LearningPrediction,
+        *,
+        apex_id: int | None = None,
+    ) -> tuple[LabelArm | None, float]:
+        policy = self.policy
+        eff_rate = self.current_rate()
+        draw = self._rng.random()
+        acq = prediction.acquisition if prediction.acquisition > 0.0 else prediction.value
         with self._lock:
             self._counts["offered"] += 1
             if prediction.available:
-                self._value.add(prediction.value)
+                self._acq.add(acq)
                 self._verify.add(float(prediction.verify))
             if self._warm_selected < policy.warm_labels:
-                return LabelArm.WARM, 1.0
+                if apex_id is None or self._apex_warm_counts[apex_id] < _MAX_WARM_PER_APEX:
+                    return LabelArm.WARM, 1.0
             if not prediction.available:
                 return None, 0.0
-            if self._full(self._value) and prediction.value >= self._value.quantile(1 - policy.value * policy.rate):
+            under_apex_cap = apex_id is None or self._apex_active_counts[apex_id] < policy.max_active_per_apex
+            if under_apex_cap and prediction.disagreement >= policy.disagreement_wakeup:
+                self._counts["wakeup_disagreement"] += 1
                 return LabelArm.VALUE, 1.0
-            random_share = policy.random * policy.rate
+            if under_apex_cap and self._full(self._acq) and acq >= self._acq.quantile(1.0 - policy.value * eff_rate):
+                return LabelArm.VALUE, 1.0
+            random_share = policy.random * eff_rate
             if draw < random_share:
                 return LabelArm.RANDOM, random_share
             if prediction.verify:
-                audit = min(1.0, policy.audit * policy.rate / max(self._verify.mean(), 1e-3))
+                audit = min(1.0, policy.audit * eff_rate / max(self._verify.mean(), 1e-3))
                 if self._rng.random() < audit:
                     return LabelArm.AUDIT, audit
         return None, 0.0
@@ -215,10 +276,14 @@ class LabelSampler:
     def _finish(self, pending: _Pending, outcome: str, *, persisted: bool) -> None:
         with self._lock:
             self._counts[f"outcome_{outcome}"] += 1
-            if pending.arm is LabelArm.WARM and not persisted:
-                # Warm-up counts labels, so an unlabeled page returns its slot.
-                self._warm_selected -= 1
-                self._flush()
+            if not persisted:
+                if pending.arm is LabelArm.WARM:
+                    self._warm_selected = max(0, self._warm_selected - 1)
+                    if pending.apex_id is not None and self._apex_warm_counts[pending.apex_id] > 0:
+                        self._apex_warm_counts[pending.apex_id] -= 1
+                    self._flush()
+                elif pending.arm is LabelArm.VALUE and pending.apex_id is not None and self._apex_active_counts[pending.apex_id] > 0:
+                    self._apex_active_counts[pending.apex_id] -= 1
         self._log(pending, outcome)
 
     def _skip_reason(self, pending: _Pending) -> str | None:
@@ -245,7 +310,8 @@ class LabelSampler:
             self.learning.append_log("label-decisions.jsonl", {
                 "url_id": pending.url_id, "capture_id": pending.capture_id, "arm": pending.arm.name.lower(),
                 "propensity": pending.propensity, "value": prediction.value,
-                "percentile": prediction.percentile, "outcome": outcome,
+                "percentile": prediction.percentile, "acquisition": prediction.acquisition,
+                "disagreement": prediction.disagreement, "outcome": outcome,
             })
         except Exception:
             _LOG.exception("label decision log failed")
@@ -257,15 +323,23 @@ class LabelSampler:
 
     def _flush(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_replace_bytes(self.path, json.dumps({"warm_selected": self._warm_selected}).encode("utf-8"))
+        top_apex = dict(self._apex_active_counts.most_common(_MAX_PERSISTED_APEXES))
+        payload = {
+            "warm_selected": self._warm_selected,
+            "apex_active_counts": {str(k): v for k, v in top_apex.items()},
+        }
+        atomic_replace_bytes(self.path, json.dumps(payload).encode("utf-8"))
 
     def status_snapshot(self) -> dict[str, object]:
         with self._dispatch:
             active = self._active
+        eff_rate = self.current_rate()
         with self._lock:
             return {
                 "state": "stopped" if self._stopping else "ready",
                 "rate": self.policy.rate,
+                "min_rate": self.policy.min_rate,
+                "current_rate": round(eff_rate, 6),
                 "warm_selected": self._warm_selected,
                 "warm_labels": self.policy.warm_labels,
                 "counts": dict(self._counts),
@@ -286,6 +360,9 @@ class LabelSampler:
         if self._closed:
             return
         self._closed = True
+        with self._lock:
+            if self._warm_selected or self._apex_active_counts:
+                self._flush()
         # The application cancels the provider after request_stop, before joining us.
         self._thread.join()
 

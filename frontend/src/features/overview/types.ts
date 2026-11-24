@@ -33,7 +33,24 @@ export interface OperatorPayload {
     };
     learning: {
       state: string;
-      model: { labels: number; reference_pages: number; keyword_weight: number; census: LabelCensusBlock[] } | null;
+      model: {
+        labels: number;
+        reference_pages: number;
+        reference_mode?: string;
+        keyword_weight: number;
+        calib_shift?: number;
+        delta_w?: number;
+        sparse_active?: boolean;
+        meta_model?: string;
+        census: LabelCensusBlock[];
+      } | null;
+      sampling?: {
+        rate: number;
+        min_rate?: number;
+        current_rate?: number;
+        warm_selected: number;
+        warm_labels: number;
+      } | null;
     };
   };
   counts: DisplayCounts;

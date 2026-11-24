@@ -80,4 +80,6 @@ def _page_prediction(prediction: LearningPrediction | None) -> dict[str, object]
         "value": prediction.value,
         "percentile": prediction.percentile,
         "verify": prediction.verify,
+        "acquisition": prediction.acquisition,
+        "disagreement": prediction.disagreement,
     }

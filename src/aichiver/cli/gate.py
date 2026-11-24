@@ -30,10 +30,11 @@ def build_productization_gate() -> dict[str, object]:
         load_topic_learning_policy()
     except PolicyError as exc:
         configuration_errors["topic_learning_policy"] = str(exc)
-    try:
-        load_reference_sample(settings.topic_reference_path)
-    except Exception as exc:  # a damaged archive fails in several ways; serve treats them alike
-        configuration_errors["topic_reference_sample"] = str(exc)
+    if settings.topic_reference_path:
+        try:
+            load_reference_sample(settings.topic_reference_path)
+        except Exception as exc:  # a damaged archive fails in several ways; serve treats them alike
+            configuration_errors["topic_reference_sample"] = str(exc)
     return {
         "status": readiness["execution_readiness"]["status"],
         "degraded": authoring.get("status") != "ready" or bool(configuration_errors),

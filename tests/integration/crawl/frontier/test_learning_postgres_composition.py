@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-import math
 from types import SimpleNamespace
 
 import httpx
@@ -22,6 +21,7 @@ from aichiver.infra.browser import DirectBrowserClient
 from aichiver.infra.http import DirectHttpClient
 from aichiver.learning.page_model import ModelParameters, PageModel
 from aichiver.learning.policy import load_topic_learning_policy
+from aichiver.learning.reference import ReferenceSample
 from aichiver.packages.environment import ProductionRunEnvironment
 from aichiver.packages.factory import apex_quota_reservation
 from aichiver.packages.layout import PackageLayout
@@ -74,9 +74,9 @@ def select(url, function_name, kwargs):
 class _Encoder:
     dimension = 4
 
-    def raw_features(self, text: str, keyword_score: float) -> np.ndarray:
+    def encode(self, text: str) -> np.ndarray:
         vector = np.random.default_rng(sum(map(ord, text)) % 997).normal(size=self.dimension)
-        return np.append(vector, 3.0 * math.log1p(keyword_score))
+        return vector / np.linalg.norm(vector)
 
 
 class _Draw:
@@ -124,11 +124,14 @@ def _learning(root, *, enabled: bool) -> CoordinatorLearningRuntime:
     parameters = ModelParameters(
         prior_intercept=-2.0, prior_keyword_weight=1.0, intercept_variance=4.0, weight_variance_total=4.0,
     )
-    reference = np.random.default_rng(0).normal(size=(100, _Encoder.dimension))
+    reference = ReferenceSample(
+        np.random.default_rng(0).normal(size=(100, _Encoder.dimension)).astype(np.float32),
+        ("ordinary page text",) * 100,
+    )
     arms = tuple(arm.name.lower() for arm in LabelArm)
     return CoordinatorLearningRuntime(
         policy=policy, encoder=_Encoder() if enabled else None,
-        model=PageModel(reference, parameters, arms) if enabled else None,
+        model=PageModel(_Encoder.dimension, parameters, arms, reference=reference) if enabled else None,
         checkpoint_path=root / "models" / "page-model.npz", checkpoint_every_updates=10_000,
     )
 

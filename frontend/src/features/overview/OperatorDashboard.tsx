@@ -62,8 +62,20 @@ const Dashboard = ({ data, busy, onRecompute }: { data: OperatorPayload; busy: b
     { primary: 'Blocked packages', secondary: runtime.blocked_package_ids.length ? runtime.blocked_package_ids.map((id) => `#${id}`).join(', ') : 'None' },
   ];
   const model = data.runtime.learning.model;
+  const sampling = data.runtime.learning.sampling;
+  const modelMeta = model && (model.meta_model !== undefined || model.calib_shift !== undefined || sampling?.current_rate !== undefined)
+    ? [{
+      primary: 'Dual-view status',
+      secondary: [
+        model.sparse_active ? `dense + sparse (${model.meta_model ?? 'linear'})` : `dense (${model.meta_model ?? 'linear'})`,
+        model.calib_shift !== undefined ? `calib shift ${model.calib_shift.toFixed(2)}` : null,
+        sampling?.current_rate !== undefined ? `label rate ${(sampling.current_rate * 100).toFixed(2)}%` : null,
+      ].filter(Boolean).join(' · '),
+    }]
+    : [];
   const modelRows = model ? [
     { primary: 'Labels learned', secondary: `${model.labels} · ${model.reference_pages} reference pages · keyword weight ${model.keyword_weight.toFixed(2)}` },
+    ...modelMeta,
     ...model.census.filter((block) => block.labels).slice(-CENSUS_ROWS).reverse().map(censusRow),
   ] : [];
   const countsFooter = <div className="section-actions"><CountsStamp computedAt={counts.computed_at} busy={busy} onRecompute={onRecompute} /></div>;

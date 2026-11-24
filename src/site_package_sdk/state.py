@@ -125,14 +125,17 @@ class FetchedResponse:
 class LearningPrediction:
     """One read-only page-model estimate, or an explicit unavailable result.
 
-    ``value`` is the relevance probability, ``percentile`` the share (0–1) of a
-    fixed reference sample of ordinary pages that this page outranks, and
-    ``verify`` asks for a second check of a likely positive.
+    ``value`` is the calibrated relevance probability, ``percentile`` the share (0–1)
+    of the aligned reference sample this page outranks, ``verify`` flags likely positives,
+    ``acquisition`` scores active-learning utility (boundary Fisher + dual-view disagreement),
+    and ``disagreement`` records |p_dense - p_sparse| for novelty wake-up.
     """
 
     value: float | None
     percentile: float | None = None
     verify: bool = False
+    acquisition: float = 0.0
+    disagreement: float = 0.0
 
     @classmethod
     def unavailable(cls) -> LearningPrediction:

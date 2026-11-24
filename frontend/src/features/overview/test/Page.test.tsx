@@ -129,10 +129,19 @@ describe('shared Runtime', () => {
   });
 
   it('shows what the page model has learned per block of labels', async () => {
-    vi.spyOn(overviewApi, 'operator').mockResolvedValue(operatorPayload());
+    const payload = operatorPayload();
+    payload.runtime.learning.model = {
+      ...payload.runtime.learning.model!,
+      sparse_active: true,
+      meta_model: 'lgbm',
+      calib_shift: -1.25,
+    };
+    payload.runtime.learning.sampling = { rate: 0.01, min_rate: 0.001, current_rate: 0.0035, warm_selected: 80, warm_labels: 80 };
+    vi.spyOn(overviewApi, 'operator').mockResolvedValue(payload);
     renderOverview();
     expect(await screen.findByText('Labels learned')).toBeVisible();
     expect(rowValue('Labels learned')).toBe('260 · 2000 reference pages · keyword weight 1.25');
+    expect(rowValue('Dual-view status')).toBe('dense + sparse (lgbm) · calib shift -1.25 · label rate 0.35%');
     expect(rowValue('Labels 1–200')).toBe('log loss 0.412 (80) · verify precision 0.800 (30) · missed 4 · false alarms 6');
     expect(rowValue('Labels 201–260')).toBe('log loss n/a (0) · verify precision 1.000 (12) · missed 1 · false alarms 0');
   });

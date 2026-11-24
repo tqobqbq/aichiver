@@ -1,14 +1,17 @@
 {
-  "version": "topic-learning-policy-v7-reference-rank",
+  "version": "topic-learning-policy-v8-coopt-dualview",
   "model": {
     "prior_intercept": -7.313220387090301,
     "prior_keyword_weight": 1.0,
     "intercept_variance": 4.0,
-    "weight_variance_total": 4.0
+    "weight_variance_total": 4.0,
+    "reservoir_size": 2000,
+    "refit_every": 25,
+    "lgbm_min_labels": 200
   },
   "frontier": {
     "admit_pct": 0.998,
-    "trust_value": 0.27,
+    "trust_value": 0.1,
     "exploration": 0.01,
     "resource_pct": 0.8,
     "attachment_pct": 0.95,
@@ -17,12 +20,16 @@
   },
   "labeling": {
     "rate": 0.01,
+    "min_rate": 0.001,
     "value": 0.6,
     "random": 0.3,
     "audit": 0.1,
-    "warm_labels": 200,
+    "warm_labels": 80,
     "window": 5000,
-    "max_pending": 32
+    "max_pending": 32,
+    "max_active_per_apex": 5,
+    "decay_half_labels": 180,
+    "disagreement_wakeup": 0.45
   },
   "sweep": {
     "threshold_initial": 1000000,

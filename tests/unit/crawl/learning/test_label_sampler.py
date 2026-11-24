@@ -22,7 +22,11 @@ PAGE = extract_page_features(
 
 
 def _policy(**changes) -> LabelingPolicy:
-    values = dict(rate=0.03, value=0.6, random=0.3, audit=0.1, warm_labels=0, window=5000, max_pending=100)
+    rate = changes.get("rate", 0.03)
+    values = dict(
+        rate=rate, min_rate=changes.get("min_rate", rate),
+        value=0.6, random=0.3, audit=0.1, warm_labels=0, window=5000, max_pending=100,
+    )
     return LabelingPolicy(**{**values, **changes})
 
 
@@ -30,9 +34,9 @@ def _policy(**changes) -> LabelingPolicy:
 def sampler_factory(tmp_path):
     created = []
 
-    def build(policy: LabelingPolicy, *, seed: int = 0, sessions=None) -> LabelSampler:
+    def build(policy: LabelingPolicy, *, seed: int = 0, sessions=None, learning=None) -> LabelSampler:
         sampler = LabelSampler(
-            learning=SimpleNamespace(append_log=lambda *_args: None), review=None,
+            learning=learning or SimpleNamespace(append_log=lambda *_args: None), review=None,
             sessions=sessions, provider=SimpleNamespace(concurrency_limit=lambda: 0),
             policy=policy, checkpoint_path=tmp_path / "sampling.json", rng=random.Random(seed),
         )
@@ -72,7 +76,6 @@ def test_arm_shares_follow_the_policy_on_a_synthetic_stream(sampler_factory) -> 
     shares = {arm: selected.count(arm) / len(selected) for arm in LabelArm if arm not in {LabelArm.WARM, LabelArm.MANUAL}}
     assert shares[LabelArm.VALUE] == pytest.approx(0.6, abs=0.07)
     assert shares[LabelArm.RANDOM] == pytest.approx(0.3, abs=0.05)
-    # The value arm ranks first, so the likely positives it takes are not audited again.
     assert 0 < shares[LabelArm.AUDIT] <= 0.15
 
 
@@ -89,8 +92,42 @@ def test_propensities_are_one_for_the_ranked_arm_and_the_draw_rate_otherwise(sam
     assert all(0 < value < 1 for value in seen[LabelArm.AUDIT])
 
 
+def test_adaptive_rate_decays_with_convergence_and_wakes_on_disagreement(sampler_factory) -> None:
+    metrics = [80, 0.20]
+    learning = SimpleNamespace(
+        append_log=lambda *_args: None,
+        convergence_metrics=lambda: tuple(metrics),
+    )
+    policy = _policy(rate=0.01, min_rate=0.001, warm_labels=80, decay_half_labels=180, disagreement_wakeup=0.45)
+    sampler = sampler_factory(policy, learning=learning)
+    assert sampler.current_rate() == pytest.approx(0.01)
+
+    metrics[:] = [440, 0.03]  # 2 half-lives past warm-up + stabilized weights
+    decayed = sampler.current_rate()
+    assert 0.001 < decayed < 0.003
+
+    # High disagreement wakes up the VALUE arm immediately even at decayed rate
+    sampler._warm_selected = 80
+    arm, prop = sampler._choose(LearningPrediction(0.3, 0.5, acquisition=0.2, disagreement=0.55), apex_id=42)
+    assert (arm, prop) == (LabelArm.VALUE, 1.0)
+    assert sampler.status_snapshot()["counts"]["wakeup_disagreement"] == 1
+
+
+def test_per_apex_cap_prevents_single_site_from_monopolizing_active_budget(sampler_factory) -> None:
+    policy = _policy(rate=0.5, min_rate=0.5, warm_labels=0, max_active_per_apex=2, disagreement_wakeup=0.4)
+    sampler = sampler_factory(policy)
+    high = LearningPrediction(0.5, 0.99, acquisition=0.9, disagreement=0.6)
+    sampler._apex_active_counts[7] = 2
+    # Apex 7 hit its active cap -> VALUE arm must NOT fire for apex 7
+    arm7, _ = sampler._choose(high, apex_id=7)
+    assert arm7 is not LabelArm.VALUE
+    # Fresh apex 8 is under cap -> VALUE arm fires immediately
+    arm8, _ = sampler._choose(high, apex_id=8)
+    assert arm8 is LabelArm.VALUE
+
+
 def test_the_value_arm_waits_for_a_window_and_unscored_pages_are_skipped(sampler_factory) -> None:
-    sampler = sampler_factory(_policy(rate=1.0, value=0.0, random=1.0, audit=0.0))
+    sampler = sampler_factory(_policy(rate=1.0, min_rate=1.0, value=0.0, random=1.0, audit=0.0))
     assert sampler._choose(LearningPrediction(0.9, 1.0, verify=True)) == (LabelArm.RANDOM, 1.0)
     assert sampler._choose(LearningPrediction.unavailable()) == (None, 0.0)
 
@@ -109,8 +146,7 @@ def test_warm_up_labels_the_first_pages_and_survives_restart(sampler_factory, tm
     assert state.learning_capture_id == 30
     status = sampler.status_snapshot()
     assert status["warm_selected"] == 2 and status["counts"]["selected_warm"] == 2
-    assert json.loads((tmp_path / "sampling.json").read_text()) == {"warm_selected": 2}
-    # Restart keeps labeled warm-up slots; pages still queued at shutdown return theirs.
+    assert json.loads((tmp_path / "sampling.json").read_text())["warm_selected"] == 2
     sampler._warm_selected = 3
     sampler.close()
     assert sampler_factory(_policy(warm_labels=2)).status_snapshot()["warm_selected"] == 1
@@ -149,4 +185,4 @@ def test_a_failed_warm_label_returns_its_warm_up_slot(sampler_factory, tmp_path,
     sampler._label(pending)
     status = sampler.status_snapshot()
     assert status["warm_selected"] == 0 and status["counts"]["outcome_failed"] == 1
-    assert json.loads((tmp_path / "sampling.json").read_text()) == {"warm_selected": 0}
+    assert json.loads((tmp_path / "sampling.json").read_text())["warm_selected"] == 0

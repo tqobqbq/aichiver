@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import math
 from threading import Event, Thread
 import time
 from unittest.mock import MagicMock
@@ -23,7 +22,10 @@ PARAMETERS = ModelParameters(
     prior_intercept=-2.0, prior_keyword_weight=1.0, intercept_variance=4.0, weight_variance_total=4.0,
 )
 ARMS = tuple(arm.name.lower() for arm in LabelArm)
-REFERENCE = np.random.default_rng(0).normal(size=(50, 5))
+REFERENCE = ReferenceSample(
+    np.random.default_rng(0).normal(size=(50, 5)).astype(np.float32),
+    ("ordinary reference page text",) * 50,
+)
 PAGE = extract_page_features(
     "<main><p>Rosarium notes describe the characters and their school in readable detail.</p></main>"
 )
@@ -32,14 +34,14 @@ PAGE = extract_page_features(
 class _Encoder:
     dimension = 5
 
-    def raw_features(self, text: str, keyword_score: float) -> np.ndarray:
+    def encode(self, text: str) -> np.ndarray:
         seed = sum(map(ord, text)) % 997
-        vector = np.random.default_rng(seed).normal(size=self.dimension)
-        return np.append(vector, 3.0 * math.log1p(keyword_score))
+        vec = np.random.default_rng(seed).normal(size=self.dimension)
+        return vec / np.linalg.norm(vec)
 
 
-def _model() -> PageModel:
-    return PageModel(REFERENCE, PARAMETERS, ARMS)
+def _model(*, reference: ReferenceSample | None = REFERENCE) -> PageModel:
+    return PageModel(_Encoder.dimension, PARAMETERS, ARMS, reference=reference)
 
 
 def _runtime(tmp_path, *, every: int = 2, model: PageModel | None = None, **kwargs) -> CoordinatorLearningRuntime:
@@ -71,24 +73,27 @@ def test_prediction_ranks_a_page_from_the_first_one(tmp_path) -> None:
     first = runtime.predict_page(PAGE)
     assert first.available and 0.0 <= first.percentile <= 1.0
     assert first.verify is (first.value >= 0.5)
+    assert first.acquisition > 0.0
     assert runtime.predict_page(PAGE) == first
-    assert runtime.status_snapshot()["model"]["reference_pages"] == len(REFERENCE)
+    assert runtime.status_snapshot()["model"]["reference_pages"] == len(REFERENCE.texts)
 
 
 def test_labels_checkpoint_on_schedule_and_close_saves_the_rest(tmp_path) -> None:
     keyword_matcher = MagicMock()
+    keyword_matcher.snapshot.return_value.confirmed_dictionary = ()
     runtime = _runtime(tmp_path, every=2, keyword_matcher=keyword_matcher)
     path = tmp_path / "page-model.npz"
-    runtime.record_page_label(PAGE, "weak", LabelArm.VALUE)
+    runtime.record_page_label(PAGE, "weak", LabelArm.VALUE, propensity=1.0, apex_key=1)
     assert not path.exists()
-    runtime.record_page_label(PAGE, "irrelevant", LabelArm.RANDOM)
+    runtime.record_page_label(PAGE, "irrelevant", LabelArm.RANDOM, propensity=0.05, apex_key=2)
     assert path.exists()
-    runtime.record_page_label(PAGE, "strong", LabelArm.MANUAL)
+    runtime.record_page_label(PAGE, "strong", LabelArm.MANUAL, propensity=1.0, apex_key=3)
+    assert runtime.convergence_metrics()[0] == 3
     runtime.close()
-    restored = PageModel.load(path, REFERENCE, PARAMETERS, ARMS)
+    restored = PageModel.load(path, _Encoder.dimension, PARAMETERS, ARMS, reference=REFERENCE)
     assert restored.labels == 3
     arms = restored.status()["census"][0]["arms"]
-    assert {arm: row["positives"] for arm, row in arms.items()} == {"value": 1, "random": 0, "manual": 1}  # weak is relevant
+    assert {arm: row["positives"] for arm, row in arms.items()} == {"value": 1, "random": 0, "manual": 1}
     keyword_matcher.flush.assert_called_once_with()
     with pytest.raises(RuntimeError, match="closed"):
         runtime.record_page_label(PAGE, "strong", LabelArm.MANUAL)
@@ -146,13 +151,25 @@ def test_frontier_decisions_are_counted_and_logged(tmp_path) -> None:
     assert runtime.status_snapshot()["frontier_decisions"]["pruned"] == 3
 
 
-@pytest.mark.parametrize("missing", ["reference", "encoder", "dimension"])
-def test_builder_disables_learning_without_reference_or_matching_encoder(tmp_path, monkeypatch, missing) -> None:
+def test_builder_enables_online_reservoir_when_reference_omitted(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("aichiver.crawl.learning.runtime.PageEncoder", lambda _path: _Encoder())
+    runtime = build_coordinator_learning_runtime(
+        checkpoint_dir=tmp_path, checkpoint_every_updates=1, encoder_dir=tmp_path / "encoder",
+        reference=None,
+    )
+    assert runtime.enabled
+    assert runtime.status_snapshot()["model"]["reference_mode"] == "online_reservoir"
+    runtime.observe_unlabeled(PAGE, apex_key=1)
+    assert runtime._model._res_seen == 1
+
+
+@pytest.mark.parametrize("missing", ["encoder", "dimension"])
+def test_builder_disables_learning_without_matching_encoder(tmp_path, monkeypatch, missing) -> None:
     if missing == "dimension":
-        monkeypatch.setattr("aichiver.crawl.learning.runtime.PageEncoder", lambda path: _Encoder())
+        monkeypatch.setattr("aichiver.crawl.learning.runtime.PageEncoder", lambda _path: _Encoder())
     runtime = build_coordinator_learning_runtime(
         checkpoint_dir=tmp_path, checkpoint_every_updates=1, encoder_dir=tmp_path / "absent",
-        reference=None if missing == "reference" else ReferenceSample(REFERENCE[:, :4], ("page",) * len(REFERENCE)),
+        reference=ReferenceSample(REFERENCE.embeddings[:, :4], REFERENCE.texts),
     )
     assert not runtime.enabled
     assert runtime.policy == POLICY

@@ -78,13 +78,13 @@ class TopicReviewService:
     def __init__(self, *, storage: LocalArtifactStorage) -> None:
         self._storage = storage
         self._manual_batch = Lock()
-        self._online_label: Callable[[PageFeatureExtraction, str, LabelArm], None] | None = None
-        self._term_label: Callable[[str, str], None] | None = None
+        self._online_label: Callable[..., None] | None = None
+        self._term_label: Callable[..., None] | None = None
 
-    def bind_online_label(self, callback: Callable[[PageFeatureExtraction, str, LabelArm], None]) -> None:
+    def bind_online_label(self, callback: Callable[..., None]) -> None:
         self._online_label = callback
 
-    def bind_term_label(self, callback: Callable[[str, str], None]) -> None:
+    def bind_term_label(self, callback: Callable[..., None]) -> None:
         """Observe only a Capture's first persisted result, if categorical."""
         self._term_label = callback
 
@@ -330,6 +330,7 @@ class TopicReviewService:
         capture_id = expected_capture_id
         provenance = decision.provenance
         discard_reason = "stale_capture"
+        apex_id: int | None = None
         try:
             state, current_capture_id = lock_get_url_state_and_latest_capture(db, url_id)
             if state.response_kind not in {None, "page"}:
@@ -339,6 +340,11 @@ class TopicReviewService:
                 raise PageEvidenceUnavailable(
                     "page evidence changed after review; reload before labeling"
                 )
+            apex_id = db.scalar(
+                sa.select(FullDomain.apex_domain_id)
+                .join(GetUrl, GetUrl.full_domain_id == FullDomain.id)
+                .where(GetUrl.id == url_id)
+            )
             row = self._authoritative_page_label(db, url_id=url_id)
             if (
                 provenance.source is PageLabelSource.LLM
@@ -383,12 +389,14 @@ class TopicReviewService:
         decision.record_outcome(outcome="persisted", url_id=row.url_id, capture_id=str(capture_id))
         if decision.persistent_label is not None and self._online_label is not None:
             try:
-                self._online_label(features, decision.label.value, arm)
+                self._online_label(
+                    features, decision.label.value, arm, propensity=propensity, apex_key=apex_id,
+                )
             except Exception:
                 _LOG.exception("Online learning failed after the page label committed", extra={"url_id": url_id})
         if observe_term and self._term_label is not None:
             try:
-                self._term_label(features.readable_text, decision.label.value)
+                self._term_label(features.readable_text, decision.label.value, apex_key=apex_id)
             except Exception:
                 _LOG.exception("Term evidence learning failed after the page label committed", extra={"url_id": url_id})
         return row

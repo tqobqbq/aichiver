@@ -13,18 +13,23 @@ from aichiver.learning.page_model import PageEncoder
 pytestmark = pytest.mark.integration
 
 
-def test_real_encoder_embeds_multilingual_text_and_zeroes_unknown_text() -> None:
+def test_real_encoder_embeds_multilingual_text_without_512_token_truncation() -> None:
     model_dir = Path(Settings().page_encoder_dir)
     if not (model_dir / "config.json").is_file():
         pytest.skip(f"page encoder files are not downloaded to {model_dir}")
     encoder = PageEncoder(model_dir)
 
-    topic = encoder.raw_features("マリア様がみてる 福沢祐巳と小笠原祥子の物語。リリアン女学園。", 4.0)
-    other = encoder.raw_features("Quarterly earnings of the semiconductor industry rose sharply.", 0.0)
-    empty = encoder.raw_features("", 0.0)
+    topic = encoder.encode("マリア様がみてる 福沢祐巳と小笠原祥子の物語。リリアン女学園。")
+    other = encoder.encode("Quarterly earnings of the semiconductor industry rose sharply.")
+    empty = encoder.encode("")
 
-    assert topic.shape == (encoder.dimension + 1,)
-    assert np.linalg.norm(topic[:-1]) == pytest.approx(1.0)
-    assert np.linalg.norm(other[:-1]) == pytest.approx(1.0) and not np.allclose(topic[:-1], other[:-1])
-    assert topic[-1] == pytest.approx(3 * np.log1p(4.0))
+    assert topic.shape == (encoder.dimension,)
+    assert np.linalg.norm(topic) == pytest.approx(1.0)
+    assert np.linalg.norm(other) == pytest.approx(1.0) and not np.allclose(topic, other)
     assert np.isfinite(empty).all() and not empty.any()
+
+    # Long Japanese text beyond 512 tokens must still influence the embedding (no truncation at ~650 chars)
+    prefix = "一般的なニュース記事の本文が続きます。" * 120  # ~2,160 Japanese chars (>1,000 tokens)
+    long_plain = encoder.encode(prefix)
+    long_late_topic = encoder.encode(prefix + "マリア様がみてる 福沢祐巳 小笠原祥子 リリアン女学園 山百合会" * 10)
+    assert not np.allclose(long_plain, long_late_topic)

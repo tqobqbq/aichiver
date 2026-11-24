@@ -6,70 +6,153 @@ import numpy as np
 import pytest
 
 from aichiver.learning.page_model import CENSUS_BLOCK_LABELS, ModelParameters, PageModel
+from aichiver.learning.reference import ReferenceSample
+from aichiver.learning.topic.features import SCALAR_FEATURE_COUNT
 
 PARAMETERS = ModelParameters(
-    prior_intercept=-2.0, prior_keyword_weight=1.0, intercept_variance=4.0, weight_variance_total=4.0,
+    prior_intercept=-2.0,
+    prior_keyword_weight=1.0,
+    intercept_variance=4.0,
+    weight_variance_total=4.0,
+    reservoir_size=200,
+    refit_every=25,
+    lgbm_min_labels=60,
 )
 ARMS = ("warm", "value", "random", "audit", "manual")
+DIM = 5
 
 
-def _raw(rng: np.random.Generator, positive: bool, dimension: int = 5) -> np.ndarray:
-    raw = rng.normal(size=dimension + 1)
-    raw[0] += 2.0 if positive else -2.0
-    raw[-1] = 3.0 * math.log1p(4.0 if positive else 0.0)
-    return raw
+def _sample(rng: np.random.Generator, positive: bool, dimension: int = DIM) -> tuple[np.ndarray, np.ndarray, str]:
+    emb = rng.normal(size=dimension)
+    emb[0] += 2.2 if positive else -2.2
+    emb /= max(np.linalg.norm(emb), 1e-8)
+    scalars = np.zeros(SCALAR_FEATURE_COUNT, dtype=np.float64)
+    if positive:
+        scalars[0] = 2.5 * math.log1p(3.0)
+        scalars[1] = 1.5 * math.log1p(2.0)
+        scalars[4] = 0.25
+        text = "リリアン女学園 山百合会 福沢祐巳 小笠原祥子 薔薇さまの物語"
+    else:
+        scalars[3] = math.log1p(1.0)
+        text = "決算報告 半導体 株価 ニュース 通販 ショップ カート ログイン"
+    return emb, scalars, text
 
 
-def _reference(rng: np.random.Generator, pages: int = 400) -> np.ndarray:
-    return np.array([_raw(rng, False)[:-1] for _ in range(pages)])
+def _reference(rng: np.random.Generator, pages: int = 200) -> ReferenceSample:
+    embs = []
+    texts = []
+    for _ in range(pages):
+        emb, _, txt = _sample(rng, False)
+        embs.append(emb)
+        texts.append(txt)
+    return ReferenceSample(np.asarray(embs, dtype=np.float32), tuple(texts))
 
 
-def _model(rng: np.random.Generator) -> PageModel:
-    return PageModel(_reference(rng), PARAMETERS, ARMS)
-
-
-def test_unlabeled_model_scores_from_the_prior_and_the_keyword_feature() -> None:
-    model = _model(np.random.default_rng(0))
-    plain = model.score(np.append(model.center, 0.0))
-    named = model.score(np.append(model.center, 3.0 * math.log1p(3.0)))
+def test_unlabeled_model_scores_from_prior_and_decomposed_scalars() -> None:
+    rng = np.random.default_rng(0)
+    ref = _reference(rng)
+    model = PageModel(DIM, PARAMETERS, ARMS, reference=ref)
+    zeros = np.zeros(SCALAR_FEATURE_COUNT, dtype=np.float64)
+    named_scalars = zeros.copy()
+    named_scalars[0] = 2.5 * math.log1p(3.0)
+    plain = model.score(model.center, zeros)
+    named = model.score(model.center, named_scalars)
     assert plain.p == pytest.approx(1 / (1 + math.exp(2.0)))
-    assert named.p == pytest.approx(1 / (1 + math.exp(2.0 - 3.0 * math.log1p(3.0))))
-    # Every reference page carries the prior logit; a keyword lifts a page above all of them.
+    assert named.p == pytest.approx(1 / (1 + math.exp(2.0 - named_scalars[0])))
     assert (plain.percentile, named.percentile) == (0.0, 1.0)
+    assert plain.fisher_info > 0.0
 
 
-def test_labels_teach_the_direction_and_rank_against_the_reference_pages() -> None:
+def test_online_reservoir_self_bootstraps_without_reference_file() -> None:
+    rng = np.random.default_rng(1)
+    model = PageModel(DIM, PARAMETERS, ARMS, reference=None)
+    assert model.reference_mode == "online_reservoir"
+    assert model.status()["reference_pages"] == 0
+
+    for _ in range(64):
+        emb, _, txt = _sample(rng, False)
+        model.observe_unlabeled(emb)
+    assert model.status()["reference_pages"] == 64
+
+    for i in range(60):
+        pos = i % 2 == 0
+        emb, sc, txt = _sample(rng, pos)
+        model.update(emb, sc, float(pos), "random", text=txt, propensity=0.5, apex_key=i % 20)
+
+    pos_s = model.score(*_sample(rng, True))
+    neg_s = model.score(*_sample(rng, False))
+    assert pos_s.p > 0.75 > 0.25 > neg_s.p
+    assert pos_s.percentile > 0.95 > neg_s.percentile
+    assert model.status()["sparse_active"] is True
+
+
+def test_dual_view_exact_map_lgbm_fusion_and_ipw_calibration(tmp_path) -> None:
     rng = np.random.default_rng(2)
-    model = _model(rng)
-    for index in range(200):
-        label = index % 2 == 0
-        model.update(_raw(rng, label), float(label), "random")
-    positive, negative = model.score(_raw(rng, True)), model.score(_raw(rng, False))
+    ref = _reference(rng, pages=200)
+    model = PageModel(DIM, PARAMETERS, ARMS, reference=ref)
+    # Train 100 labels with active oversampling (value arm heavy on positives) + unbiased random stream (~10% positive)
+    for i in range(100):
+        if i % 3 == 0:
+            arm, prop = "random", 0.01
+            pos = (i % 30 == 0)
+        else:
+            arm, prop = "value", 1.0
+            pos = (i % 2 == 0)
+        emb, sc, txt = _sample(rng, pos)
+        model.update(emb, sc, float(pos), arm, text=txt, propensity=prop, apex_key=i % 25)
 
-    assert positive.p > 0.8 > 0.2 > negative.p
-    assert positive.percentile > 0.99 > negative.percentile
+    status = model.status()
+    assert status["sparse_active"] is True
+    assert status["meta_model"] == "lgbm"
+    assert -5.0 <= status["calib_shift"] <= 0.0
     assert np.all(np.linalg.eigvalsh(model.variance) > 0)
 
+    pos_score = model.score(*_sample(rng, True))
+    neg_score = model.score(*_sample(rng, False))
+    assert pos_score.p > neg_score.p
+    assert pos_score.percentile > 0.95 > neg_score.percentile
 
-def test_percentile_ignores_the_keyword_feature_of_reference_pages() -> None:
-    rng = np.random.default_rng(3)
-    model = _model(rng)
-    for index in range(100):
-        model.update(_raw(rng, index % 2 == 0), float(index % 2 == 0), "warm")
-    embedding = _raw(rng, False)[:-1]
-    assert model.score(np.append(embedding, 5.0)).percentile >= model.score(np.append(embedding, 0.0)).percentile
-    logits = model.mean[0] + (np.array([embedding]) - model.center) / model.scale @ model.mean[1:-1]
-    assert model.score(np.append(embedding, 0.0)).p == pytest.approx(1 / (1 + math.exp(-logits[0])))
+    # Full v3 checkpoint round-trip including LightGBM booster, sparse weights, calibration, and buffer
+    path = tmp_path / "page-model.npz"
+    probe = _sample(rng, True)
+    model.save(path)
+    restored = PageModel.load(path, DIM, PARAMETERS, ARMS, reference=ref)
+    assert restored.score(*probe) == model.score(*probe)
+    assert restored.status() == model.status()
+    with pytest.raises(ValueError, match="does not match"):
+        PageModel.load(path, DIM, PARAMETERS, ARMS, reference=ReferenceSample(ref.embeddings[:-1], ref.texts[:-1]))
+    with pytest.raises(ValueError, match="does not match"):
+        PageModel.load(path, DIM, PARAMETERS, ARMS[:-1], reference=ref)
 
 
-def test_census_holds_the_estimate_before_each_label_by_block_and_arm() -> None:
+def test_online_reservoir_checkpoint_round_trip(tmp_path) -> None:
+    rng = np.random.default_rng(8)
+    path = tmp_path / "reservoir-model.npz"
+    model = PageModel(DIM, PARAMETERS, ARMS, reference=None)
+    for _ in range(32):
+        emb, _, _ = _sample(rng, False)
+        model.observe_unlabeled(emb)
+    for i in range(30):
+        pos = i % 3 == 0
+        emb, sc, txt = _sample(rng, pos)
+        model.update(emb, sc, float(pos), "manual", text=txt, apex_key=i % 10)
+    probe = _sample(rng, True)
+    model.save(path)
+    restored = PageModel.load(path, DIM, PARAMETERS, ARMS, reference=None)
+    assert restored.score(*probe) == model.score(*probe)
+    assert restored.status() == model.status()
+
+
+def test_census_holds_estimate_before_each_label_by_block_and_arm() -> None:
     rng = np.random.default_rng(4)
-    model = _model(rng)
-    raw = _raw(rng, True)
-    before = model.score(raw).p
-    model.update(raw, 1.0, "value")
+    model = PageModel(DIM, PARAMETERS, ARMS, reference=_reference(rng))
+    sample = _sample(rng, True)
+    before = model.score(*sample).p
+    model.update(*sample[:2], 1.0, "value", text=sample[2])
     for index in range(CENSUS_BLOCK_LABELS):
-        model.update(_raw(rng, index % 4 == 0), float(index % 4 == 0), "random" if index % 2 else "audit")
+        pos = index % 4 == 0
+        emb, sc, txt = _sample(rng, pos)
+        model.update(emb, sc, float(pos), "random" if index % 2 else "audit", text=txt, propensity=0.05)
     first, second = model.status()["census"]
 
     assert (first["first_label"], first["labels"]) == (1, CENSUS_BLOCK_LABELS)
@@ -81,25 +164,6 @@ def test_census_holds_the_estimate_before_each_label_by_block_and_arm() -> None:
     assert second["unbiased_labels"] == 1 and second["verify_precision"] in {None, 0.0, 1.0}
 
 
-def test_checkpoint_round_trip_restores_predictions_and_census(tmp_path) -> None:
-    rng = np.random.default_rng(5)
-    path = tmp_path / "page-model.npz"
-    reference = _reference(rng)
-    model = PageModel(reference, PARAMETERS, ARMS)
-    for index in range(30):
-        model.update(_raw(rng, index % 3 == 0), float(index % 3 == 0), "manual")
-    probe = _raw(rng, True)
-    model.save(path)
-    restored = PageModel.load(path, reference, PARAMETERS, ARMS)
-
-    assert restored.score(probe) == model.score(probe)
-    assert restored.status() == model.status()
-    with pytest.raises(ValueError, match="does not match"):
-        PageModel.load(path, reference[:-1], PARAMETERS, ARMS)
-    with pytest.raises(ValueError, match="does not match"):
-        PageModel.load(path, reference, PARAMETERS, ARMS[:-1])
-
-
 def test_missing_checkpoint_starts_from_the_prior(tmp_path) -> None:
-    model = PageModel.load(tmp_path / "absent.npz", _reference(np.random.default_rng(6)), PARAMETERS, ARMS)
-    assert (model.mean[0], model.mean[-1], model.labels) == (-2.0, 1.0, 0)
+    model = PageModel.load(tmp_path / "absent.npz", DIM, PARAMETERS, ARMS, reference=None)
+    assert (model.mean[0], model.mean[1 + DIM], model.labels) == (-2.0, 1.0, 0)

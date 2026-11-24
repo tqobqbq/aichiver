@@ -174,11 +174,13 @@ def build_app_resources(settings: Settings | None = None) -> AppResources:
         except (OSError, ValueError) as exc:
             topic_profile = exc
             _LOG.exception("Topic profile unavailable")
-        try:
-            reference = load_reference_sample(settings.topic_reference_path)
-        except Exception:
-            reference = None
-            _LOG.exception("Reference sample unavailable")
+        reference = None
+        if settings.topic_reference_path:
+            try:
+                reference = load_reference_sample(settings.topic_reference_path)
+            except Exception:
+                reference = None
+                _LOG.exception("Reference sample unavailable; falling back to online reservoir")
         keyword_matcher = None
         if isinstance(topic_profile, TopicProfile):
             try:

@@ -12,7 +12,7 @@ from aichiver.keyword_matcher import KeywordMatcherSnapshot
 from aichiver.learning.policy import load_topic_learning_policy
 from aichiver.packages.context.urls import _Admission, _decide, _Existing, _merge
 
-FRONTIER = load_topic_learning_policy().frontier  # admit 0.998, trust 0.27, exploration 0.01
+FRONTIER = load_topic_learning_policy().frontier  # admit 0.998, trust 0.10, exploration 0.01
 MATCHER = KeywordMatcherSnapshot(version="v", primary_terms=("rosarium",))
 UNSCORED = LearningPrediction.unavailable()
 
@@ -28,9 +28,9 @@ def _decide_page(source, *, hop=False, draw=0.99, **link):
 
 
 @pytest.mark.parametrize("source,reason,rank", [
-    (LearningPrediction(0.27, 0.9), "trusted", FRONTIER_RANK_TRUSTED),
+    (LearningPrediction(0.10, 0.9), "trusted", FRONTIER_RANK_TRUSTED),
     (LearningPrediction(0.9, 1.0), "trusted", FRONTIER_RANK_TRUSTED),
-    (LearningPrediction(0.26, 0.998), "percentile", FRONTIER_RANK_ADMITTED),
+    (LearningPrediction(0.09, 0.998), "percentile", FRONTIER_RANK_ADMITTED),
     (LearningPrediction(0.001, 1.0), "percentile", FRONTIER_RANK_ADMITTED),
 ])
 def test_trusted_and_top_ranked_pages_pass_their_links(source, reason, rank) -> None:

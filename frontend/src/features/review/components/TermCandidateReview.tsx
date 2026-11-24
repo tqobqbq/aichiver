@@ -17,6 +17,15 @@ const evidenceLabels: Record<TermEvidenceStatus, string> = {
 const percentage = (value: number | null) => value === null ? 'No data' : formatPercent(value);
 const isManual = (candidate: TermCandidate) => candidate.status === 'pin' || candidate.status === 'veto';
 
+const statusBadgeLabel = (candidate: TermCandidate) => {
+  if (candidate.status === 'pin') return 'Pinned';
+  if (candidate.status === 'veto') return 'Excluded';
+  if (candidate.evidence_status !== 'contrasting') return 'Pending';
+  if (candidate.tier === 'tier_a') return 'Enabled (Tier A)';
+  if (candidate.tier === 'tier_b') return 'Context (Tier B)';
+  return 'Enabled';
+};
+
 const TermCard = ({ candidate, busy, onDecision }: {
   candidate: TermCandidate;
   busy: boolean;
@@ -26,7 +35,7 @@ const TermCard = ({ candidate, busy, onDecision }: {
     <header>
       <div><span className="eyebrow">{isManual(candidate) ? 'Manual decision' : 'Term'}</span><h3>{candidate.term}</h3></div>
       <StatusBadge status={candidate.status} tone={candidate.evidence_status === 'contrasting' && !isManual(candidate) ? 'ok' : undefined}>
-        {candidate.status === 'pin' ? 'Pinned' : candidate.status === 'veto' ? 'Excluded' : candidate.evidence_status === 'contrasting' ? 'Enabled' : 'Pending'}
+        {statusBadgeLabel(candidate)}
       </StatusBadge>
     </header>
     <dl className="status-detail-grid term-discovery">

@@ -66,11 +66,14 @@ def test_sampler_skips_paid_call_for_current_human_label(postgres_session_factor
                                     provider="human", prompt_version="human", arm=LabelArm.MANUAL, propensity=1))
     provider = MagicMock()
     sampler = LabelSampler(
-        learning=MagicMock(), review=MagicMock(), sessions=postgres_session_factory, provider=provider,
+        learning=MagicMock(convergence_metrics=lambda: (0, 1.0)), review=MagicMock(),
+        sessions=postgres_session_factory, provider=provider,
         policy=load_topic_learning_policy().labeling, checkpoint_path=tmp_path / "sampling.json",
     )
     try:
-        pending = SimpleNamespace(url_id=10, capture_id=123, arm=LabelArm.VALUE, prediction=MagicMock(), propensity=1)
+        pending = SimpleNamespace(
+            url_id=10, capture_id=123, arm=LabelArm.VALUE, prediction=MagicMock(), propensity=1, apex_id=1,
+        )
         sampler._label(pending)
         provider.label.assert_not_called()
         assert sampler.status_snapshot()["counts"]["outcome_human_label_current"] == 1
@@ -190,7 +193,7 @@ def test_response_correction_rejects_inflight_label_even_without_a_new_capture(p
     updates = []
     outcomes = []
     service = TopicReviewService(storage=MagicMock())
-    service.bind_online_label(lambda *args: updates.append(args))
+    service.bind_online_label(lambda *args, **kwargs: updates.append(args))
     with postgres_session_factory() as db:
         with pytest.raises(PageEvidenceUnavailable, match="response type changed"):
             service.record_page_label(
@@ -257,7 +260,7 @@ def test_inflight_llm_batch_keeps_concurrent_human_label_and_does_not_train_it(
     monkeypatch.setattr(service, "page_evidence", lambda db, **kw: PageEvidence(123, features))
     entered, release = Event(), Event()
     outcomes, updates = [], []
-    service.bind_online_label(lambda _features, label, _arm: updates.append(label))
+    service.bind_online_label(lambda _features, label, _arm, **_kwargs: updates.append(label))
 
     def label(request):
         assert request.capture_id == 123
@@ -389,7 +392,7 @@ def test_online_feedback_follows_commit_for_each_persisted_label(
     service = TopicReviewService(storage=MagicMock())
     calls = []
 
-    def consume(features, label, arm):
+    def consume(features, label, arm, **_kwargs):
         # A separate transaction observes the label: the callback follows COMMIT.
         with postgres_session_factory() as observer:
             assert observer.query(TopicPageLabelRecord).filter_by(url_id=10).one().label.value == label
@@ -414,7 +417,7 @@ def test_term_observations_use_only_each_captures_first_persisted_result(postgre
     service = TopicReviewService(storage=MagicMock())
     features = _page_features()
     observed = []
-    service.bind_term_label(lambda readable, label: observed.append((readable, label)))
+    service.bind_term_label(lambda readable, label, **_kwargs: observed.append((readable, label)))
 
     with postgres_session_factory() as db:
         service.record_page_label(
@@ -465,7 +468,7 @@ def test_concurrent_same_capture_labels_emit_one_postcommit_term_observation(pos
     barrier = Barrier(2)
     observed = []
 
-    def term_label(readable, label):
+    def term_label(readable, label, **_kwargs):
         with postgres_session_factory() as observer:
             assert observer.get(TopicPageLabelRecord, 10).capture_id == 123
         observed.append((readable, label))

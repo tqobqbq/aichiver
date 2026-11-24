@@ -83,3 +83,13 @@ def test_authoring_or_configuration_faults_degrade_without_blocking(planes, faul
     if fault != "authoring":
         key = {"profile": "topic_profile", "policy": "topic_learning_policy", "reference": "topic_reference_sample"}[fault]
         assert result["configuration_errors"] == {key: "broken"}
+
+
+def test_gate_allows_omitted_bootstrap_reference_sample(planes, monkeypatch) -> None:
+    monkeypatch.setattr(gate, "get_settings", lambda: SimpleNamespace(
+        site_ai_authoring_cgroup_root="/cgroup", site_ai_authoring_run_root="/runs",
+        topic_reference_path=None,
+    ))
+    planes.reference_error = "should not be called"
+    result = gate.build_productization_gate()
+    assert (result["status"], result["degraded"], result["configuration_errors"]) == ("ready", False, {})

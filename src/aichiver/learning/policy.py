@@ -1,4 +1,4 @@
-"""Strict topic-learning policy: page model, frontier admission and tiers, labeling, recrawl.
+"""Strict topic-learning policy: dual-view page model, frontier tiers, adaptive labeling, recrawl.
 
 Parsing never fills in missing or malformed production values.
 """
@@ -34,11 +34,14 @@ class ModelPolicy:
     prior_keyword_weight: Annotated[StrictFloat, Field(ge=0.0, le=10.0)]
     intercept_variance: Annotated[StrictFloat, Field(gt=0.0, le=100.0)]
     weight_variance_total: Annotated[StrictFloat, Field(gt=0.0, le=100.0)]
+    reservoir_size: Annotated[StrictInt, Field(ge=16, le=20_000)] = 2000
+    refit_every: Annotated[StrictInt, Field(ge=1, le=500)] = 25
+    lgbm_min_labels: Annotated[StrictInt, Field(ge=50, le=50_000)] = 200
 
 
 @dataclass(frozen=True, slots=True, config=_POLICY)
 class FrontierPolicy:
-    """The source page's value and reference percentile (0–1) decide admission and tiers of its links.
+    """The source page's calibrated value and reference percentile (0–1) decide admission and tiers of its links.
 
     A page at or above ``trust_value`` is trusted: its links come first, and
     each page they lead to passes its own links once. A page at or above
@@ -56,20 +59,26 @@ class FrontierPolicy:
 
 @dataclass(frozen=True, slots=True, config=_POLICY)
 class LabelingPolicy:
-    """Label about ``rate`` of fetched pages; arm shares sum to one."""
+    """Adaptive active labeling: starts near ``rate`` and decays toward ``min_rate`` as the model converges."""
 
     rate: Annotated[StrictFloat, Field(gt=0.0, le=1.0)]
+    min_rate: Annotated[StrictFloat, Field(gt=0.0, le=1.0)]
     value: Unit
     random: Unit
     audit: Unit
     warm_labels: Annotated[StrictInt, Field(ge=0, le=100_000)]
     window: Annotated[StrictInt, Field(ge=10, le=1_000_000)]
     max_pending: Annotated[StrictInt, Field(ge=1, le=10_000)]
+    max_active_per_apex: Annotated[StrictInt, Field(ge=1, le=1_000)] = 5
+    decay_half_labels: Annotated[StrictInt, Field(ge=10, le=100_000)] = 180
+    disagreement_wakeup: Unit = 0.45
 
     @model_validator(mode="after")
-    def _shares(self) -> LabelingPolicy:
+    def _validate(self) -> LabelingPolicy:
         if not math.isclose(self.value + self.random + self.audit, 1.0, abs_tol=1e-9):
             raise ValueError("labeling arm shares must sum to 1")
+        if self.min_rate > self.rate:
+            raise ValueError("min_rate must not exceed rate")
         return self
 
 

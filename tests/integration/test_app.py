@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-import math
 from pathlib import Path
 
 import numpy as np
@@ -49,9 +48,9 @@ class _Encoder:
     def __init__(self, model_dir) -> None:
         pass
 
-    def raw_features(self, text: str, keyword_score: float) -> np.ndarray:
+    def encode(self, text: str) -> np.ndarray:
         vector = np.random.default_rng(len(text)).normal(size=self.dimension)
-        return np.append(vector, 3.0 * math.log1p(keyword_score))
+        return vector / np.linalg.norm(vector)
 
 
 @pytest.mark.parametrize("learning_state,rejected_lexicon,console_only", [

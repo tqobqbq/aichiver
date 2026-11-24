@@ -1,10 +1,10 @@
-"""Published keyword snapshots: the topic profile plus pinned and label-validated terms."""
+"""Published two-tier keyword snapshots: profile + pinned + dual-contrast correlated terms."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import logging
-from dataclasses import replace
 from pathlib import Path
 from threading import RLock
 
@@ -20,19 +20,23 @@ from aichiver.learning.topic.term_proposals import prepare_text, propose
 
 
 _LOG = logging.getLogger(__name__)
-_CHECKPOINT_VERSION = 2
+_CHECKPOINT_VERSION = 3
 MAX_DECISIONS = 512
 MAX_DECISION_BYTES = 64 * 1_024
 
 
 class TopicKeywordMatcherRuntime:
-    """Operator term decisions and label-validated term proposals over a fixed profile."""
+    """Operator term decisions and two-tier host-dispersed correlated term validation."""
 
-    def __init__(self, base_profile: TopicProfile, *, reference_texts: tuple[str, ...] = (),
-                 checkpoint_path: Path | None = None) -> None:
-        """``reference_texts``: the reference pages a term's lift is measured against; none validates no term."""
+    def __init__(
+        self,
+        base_profile: TopicProfile,
+        *,
+        reference_texts: tuple[str, ...] = (),
+        checkpoint_path: Path | None = None,
+    ) -> None:
         self._base = KeywordMatcherSnapshot.from_terms(
-            version="topic-keywords-v2",
+            version="topic-keywords-v3",
             canonical_name=base_profile.canonical_name,
             aliases=base_profile.aliases,
             transliterations=base_profile.transliterations,
@@ -45,9 +49,16 @@ class TopicKeywordMatcherRuntime:
         self._learned_limit = MAX_MATCHER_TERMS - len(self._fixed)
         self._learned_bytes = MAX_MATCHER_SNAPSHOT_BYTES - _text_bytes(self._fixed)
         self._decisions: dict[str, str] = {}
-        self._term_evidence = TermCandidateEvidence(self._fixed, self._base.primary_terms, reference_texts)
+        self._term_evidence = TermCandidateEvidence(
+            self._fixed,
+            self._base.primary_terms,
+            reference_texts,
+            auditable_approved=self._base.approved_terms,
+        )
         self._snapshot = self._base
-        self._learned: tuple[str, ...] = ()
+        self._learned_tier_a: tuple[str, ...] = ()
+        self._learned_tier_b: tuple[str, ...] = ()
+        self._learned_negative: tuple[str, ...] = ()
         self._checkpoint_path = None if checkpoint_path is None else Path(checkpoint_path)
         self._lock = RLock()
         self._dirty = False
@@ -62,28 +73,40 @@ class TopicKeywordMatcherRuntime:
                 self._checkpoint_path.rename(self._checkpoint_path.with_name(self._checkpoint_path.name + ".rejected"))
 
     def snapshot(self) -> KeywordMatcherSnapshot:
-        """The profile's terms plus the learned ones, as used by admission and page features."""
+        """Current two-tier vocabulary used by admission, tokenizer, and page features."""
         return self._snapshot
 
     def base_snapshot(self) -> KeywordMatcherSnapshot:
         """Fixed teacher definition; learned words never redefine the topic."""
         return self._base
 
-    def observe_term_label(self, text: str, label: str) -> None:
-        """First persisted classification for a Capture, from the review owner.
+    def observe_background(self, text: str, *, apex_key: int | None = None) -> None:
+        """Feed one fetched page into the online unlabeled background reservoir."""
+        if not text:
+            return
+        with self._lock:
+            prepared = prepare_text(text, self._term_evidence.parameters.observation_chars)
+            self._term_evidence.observe_background(prepared, apex_key=apex_key)
 
-        Predictions and repeated/revised labels must never enter it as new observations.
-        """
+    def observe_term_label(self, text: str, label: str, *, apex_key: int | None = None) -> None:
+        """First persisted categorical label for a capture (both positive AND irrelevant!)."""
         if label not in {"strong", "weak", "irrelevant"}:
             raise ValueError("a categorical page label is required")
-        if label == "irrelevant":
-            return  # the reference pages are the background, not the pages chosen for labeling
         with self._lock:
             params = self._term_evidence.parameters
-            text = prepare_text(text, params.observation_chars)
+            prepared = prepare_text(text, params.observation_chars)
+            confirmed = self._snapshot.confirmed_dictionary
+            proposals = propose(
+                prepared,
+                limit=params.proposals_per_positive if label != "irrelevant" else 96,
+                confirmed_terms=confirmed,
+            )
             self._term_evidence.observe(
-                text, propose(text, limit=params.proposals_per_positive),
+                prepared,
+                proposals,
                 excluded=(term for term, decision in self._decisions.items() if decision == "veto"),
+                is_positive=(label != "irrelevant"),
+                apex_key=apex_key,
             )
             self._publish()
             self._dirty = True
@@ -127,7 +150,10 @@ class TopicKeywordMatcherRuntime:
         with self._lock:
             return {
                 "decision_count": len(self._decisions),
-                "learned_count": len(self._learned),
+                "learned_count": len(self._learned_tier_a) + len(self._learned_tier_b),
+                "tier_a_count": len(self._learned_tier_a),
+                "tier_b_count": len(self._learned_tier_b),
+                "learned_negative_count": len(self._learned_negative),
                 "term_review": self._term_evidence.stats(),
             }
 
@@ -143,7 +169,8 @@ class TopicKeywordMatcherRuntime:
                 current = self._term_evidence
                 evidence = TermCandidateEvidence.from_payload(payload["term_evidence"], current.reference)
                 if (evidence.fixed, evidence.primary, evidence.parameters) != (
-                        current.fixed, current.primary, current.parameters):
+                    current.fixed, current.primary, current.parameters,
+                ):
                     raise ValueError("keyword checkpoint belongs to a different topic or policy")
                 self._decisions, self._term_evidence, self._dirty = decisions, evidence, False
             return self._publish()
@@ -161,26 +188,60 @@ class TopicKeywordMatcherRuntime:
             atomic_replace_bytes(path, payload)
             self._dirty = False
 
-    def _learned_terms(self) -> tuple[str, ...]:
-        """Pinned terms, then those later labels validated; a veto excludes either."""
-        ordered = (
-            *sorted(term for term, decision in self._decisions.items() if decision == "pin"),
-            *(term for term in self._term_evidence.contrasting_terms() if term not in self._decisions),
-        )
-        learned, size = [], 0
-        for term in ordered:
-            size += len(term.encode("utf-8")) + 1
-            if len(learned) >= self._learned_limit or size > self._learned_bytes:
-                break
-            learned.append(term)
-        return tuple(learned)
-
     def _publish(self) -> KeywordMatcherSnapshot:
-        """Learned terms join the profile's approved terms; they never redefine the base."""
-        learned = self._learned_terms()
-        if learned != self._learned:
-            self._learned = learned
-            self._snapshot = replace(self._base, approved_terms=(*self._base.approved_terms, *learned))
+        """Build two-tier snapshot respecting total capacity bounds, pinned terms first."""
+        pins = sorted(term for term, decision in self._decisions.items() if decision == "pin")
+        tier_a_raw = [(t, w) for t, w in self._term_evidence.tier_a_terms() if t not in self._decisions]
+        tier_b_raw = [(t, w) for t, w in self._term_evidence.tier_b_terms() if t not in self._decisions]
+        neg_raw = [t for t in self._term_evidence.mined_negative_terms() if t not in self._decisions and t not in self._fixed]
+
+        used_count = 0
+        used_bytes = 0
+
+        def take(term: str) -> bool:
+            nonlocal used_count, used_bytes
+            cost = len(term.encode("utf-8")) + 1
+            if used_count >= self._learned_limit or used_bytes + cost > self._learned_bytes:
+                return False
+            used_count += 1
+            used_bytes += cost
+            return True
+
+        approved_added: list[str] = []
+        weights: dict[str, float] = dict(self._term_evidence.audited_profile_weights())
+        for term in pins:
+            if take(term):
+                approved_added.append(term)
+                weights[term] = 1.5
+        for term, weight in tier_a_raw:
+            if take(term):
+                approved_added.append(term)
+                weights[term] = weight
+
+        context_added: list[tuple[str, float]] = []
+        for term, weight in tier_b_raw:
+            if take(term):
+                context_added.append((term, weight))
+
+        neg_added: list[str] = []
+        pos_seen = set(self._base.primary_terms) | set(self._base.approved_terms) | set(approved_added)
+        for term in neg_raw:
+            if term not in pos_seen and take(term):
+                neg_added.append(term)
+
+        self._learned_tier_a = tuple(approved_added)
+        self._learned_tier_b = tuple(term for term, _ in context_added)
+        self._learned_negative = tuple(neg_added)
+        if not approved_added and not context_added and not neg_added and not weights:
+            self._snapshot = self._base
+            return self._snapshot
+        self._snapshot = replace(
+            self._base,
+            approved_terms=(*self._base.approved_terms, *approved_added),
+            negative_terms=(*self._base.negative_terms, *neg_added),
+            term_weights=tuple(sorted(weights.items())),
+            context_terms=tuple(context_added),
+        )
         return self._snapshot
 
 

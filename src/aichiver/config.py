@@ -77,7 +77,8 @@ class Settings(ClientSettings):
         lt=ARTIFACT_OFFSET_LIMIT,
     )
     topic_profile_path: str = "config/topic-profile.json"
-    topic_reference_path: str = "config/topic-reference-sample.npz"
+    # Optional bootstrap reference sample; None self-bootstraps from an online reservoir.
+    topic_reference_path: str | None = None
     public_suffix_list_path: str | None = None
     tldextract_offline: bool = False
 

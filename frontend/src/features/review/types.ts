@@ -38,6 +38,8 @@ interface PageModelPrediction {
   value: number;
   percentile: number | null;
   verify: boolean;
+  acquisition?: number;
+  disagreement?: number;
 }
 
 export interface TopicReviewItem {
@@ -102,15 +104,22 @@ export interface TermCandidate {
   term: string;
   status: TermEvidenceStatus | 'pin' | 'veto';
   evidence_status: TermEvidenceStatus;
+  tier?: 'tier_a' | 'tier_b' | 'pending' | 'unobserved';
   proposal_source: string | null;
   discovery_positive_hits: number;
   positive_hits: number;
   positive_exposure: number;
   positive_rate: number | null;
+  positive_hosts?: number;
+  negative_hits?: number;
+  negative_hosts?: number;
   /** Reference pages containing the term; counted once the term has enough positive hits, and no further than the gate needs. */
   reference_hits: number | null;
   reference_pages: number;
   lift: number | null;
+  coherence?: number;
+  boundary_entropy?: number;
+  weight?: number | null;
 }
 
 export interface TermCandidatesPayload {
@@ -119,9 +128,13 @@ export interface TermCandidatesPayload {
   pending_items: TermCandidate[];
   pending_total: number;
   evidence: {
-    kind: 'later_positive_observations_against_reference_pages';
+    kind: 'host_dispersed_dual_contrast_correlated' | 'later_positive_observations_against_reference_pages';
     positive_observations: number;
+    negative_observations?: number;
+    positive_hosts?: number;
+    negative_hosts?: number;
     reference_pages: number;
+    reference_hosts?: number;
     min_positive_hits: number;
     min_lift: number;
   };

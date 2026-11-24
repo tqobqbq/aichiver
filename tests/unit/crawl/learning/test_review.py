@@ -230,7 +230,9 @@ def test_current_label_shares_one_subject_lookup_and_bounded_evidence_snapshot(
     assert item["page_evidence"]["keyword_matches"] == [
         {"term": "rosarium", "kind": "approved", "occurrences": 1}
     ]
-    assert item["page_model"] == {"value": 0.61, "percentile": 0.9, "verify": True}
+    assert item["page_model"] == {
+        "value": 0.61, "percentile": 0.9, "verify": True, "acquisition": 0.0, "disagreement": 0.0,
+    }
     assert item["current_projection"] == {
         "score": 0.58, "page_percentile": 0.9,
         "best_parent_percentile": None, "admission_propensity": 1.0,
@@ -615,9 +617,9 @@ def test_online_label_runs_after_commit_and_records_the_sampling_arm() -> None:
         assert db.committed
         outcomes.append(outcome)
 
-    def consume(passed_features, label, arm):
+    def consume(passed_features, label, arm, **kwargs):
         assert db.committed
-        observed.append((passed_features, label, arm))
+        observed.append((passed_features, label, arm, kwargs.get("propensity")))
 
     service.bind_online_label(consume)
     row = service.record_page_label(
@@ -625,7 +627,7 @@ def test_online_label_runs_after_commit_and_records_the_sampling_arm() -> None:
         expected_capture_id=123, arm=LabelArm.RANDOM, propensity=0.006,
     )
     assert (row.arm, row.propensity) == (LabelArm.RANDOM, 0.006)
-    assert observed == [(features, "weak", LabelArm.RANDOM)]
+    assert observed == [(features, "weak", LabelArm.RANDOM, 0.006)]
     assert outcomes == [{"outcome": "persisted", "url_id": 10, "capture_id": "123"}]
 
 
@@ -645,7 +647,7 @@ def test_first_persisted_term_label_observes_the_page_text() -> None:
     features = _features()
     calls = []
 
-    def term_label(readable_text, label):
+    def term_label(readable_text, label, **_kwargs):
         assert db.committed
         calls.append((readable_text, label))
 
@@ -688,7 +690,7 @@ def test_postcommit_learning_callbacks_are_ordered_and_fail_independently(caplog
     calls = []
 
     def callback(name):
-        def consume(*_args):
+        def consume(*_args, **_kwargs):
             assert db.committed
             calls.append(name)
             if name == failed_callback:
@@ -916,6 +918,8 @@ class _Db:
         sql = str(statement)
         if "max(get_captures.id)" in sql:
             return self.latest_capture_ids.get(url_id)
+        if "full_domains.apex_domain_id" in sql:
+            return 1
         if "FROM get_url_states" in sql:
             return next(
                 (
