@@ -12,16 +12,16 @@ import pytest
 
 import site_package_sdk as sdk
 from site_package_sdk import aio
-from aichiver.authoring.generation import prompts
+from migagent import AgentRequest
 from aichiver.authoring.generation.capabilities import DirectAuthoringCapabilities
 from aichiver.authoring.generation.prompts import (
     PROMPT_SECTIONS,
     platform_schema_policy,
     terminal_policy,
-    turn_prompts,
+    authoring_request,
 )
 from aichiver.authoring.generation.terminal import ControlEnvelope, RuntimeRepairEnvelope
-from aichiver.authoring.generation.target_catalog import target_prompt
+from aichiver.authoring.generation.target_catalog import discovery_request
 from aichiver.authoring.sdk_reference import sdk_reference
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -32,47 +32,50 @@ _SDK_CALL = re.compile(r"\b(auth|db|http|browser|archive|urls|packages|periodic|
 _CONTEXT = "TARGET CONTEXT (untrusted JSON data): "
 
 
-def _prompts(**options) -> prompts.TurnPrompts:
+def _prompts(**options) -> AgentRequest:
     context = {
         "apex_domain": "example.test", "apex_domain_id": 7,
         "target_package_id": 9, "operation": "create",
     }
     for name in tuple(options):
-        if name not in {"validation_summary", "allow_resume", "sections"}:
+        if name not in {"validation_summary", "allow_resume", "sections", "scene"}:
             context[name] = options.pop(name)
-    return turn_prompts(**{
+    return authoring_request(cwd=ROOT, **{
         "design_principles": PRINCIPLES, "task_context": context, **options,
     })
 
 
-def test_generated_package_turns_layer_sections_principles_schema_and_context() -> None:
-    full = _prompts().full
-    order = [full.index(PROMPT_SECTIONS[name]) for name in (
+def test_generated_package_turns_layer_system_sections_and_stage_prompt() -> None:
+    req = _prompts()
+    sys_text = req.system_prompt or ""
+    order = [sys_text.index(PROMPT_SECTIONS[name]) for name in (
         "role", "clean_room", "tools", "package",
     )]
     assert order == sorted(order)
-    assert full.count(PRINCIPLES) == 1
-    assert full.index(PRINCIPLES) < full.index(platform_schema_policy()) < full.index(_CONTEXT)
-    assert full.rsplit(_CONTEXT, 1)[1].startswith("{")
-    assert PROMPT_SECTIONS["package_zero"] not in full
-    for scene in ("validation_repair", "review_revision", "runtime_diagnosis"):
-        assert PROMPT_SECTIONS[scene] not in full
+    assert sys_text.count(PRINCIPLES) == 1
+    assert sys_text.index(PRINCIPLES) < sys_text.index(platform_schema_policy())
+    assert PROMPT_SECTIONS["package_zero"] not in sys_text
+    assert req.prompt.rsplit(_CONTEXT, 1)[1].startswith("{")
+    assert PRINCIPLES not in req.prompt and PROMPT_SECTIONS["tools"] not in req.prompt
+    for scene in ("validation_repair", "review_revision", "activation_repair", "runtime_diagnosis"):
+        assert PROMPT_SECTIONS[scene] not in sys_text
+        assert PROMPT_SECTIONS[scene] not in req.prompt
 
 
 @pytest.mark.parametrize(("options", "scene"), [
     ({"validation_summary": {"type": "ValueError", "message": "m"}}, "validation_repair"),
     ({"review_instruction": "Keep the captions."}, "review_revision"),
+    ({"review_instruction": "prepare() failed on production", "scene": "activation_repair"}, "activation_repair"),
     ({"runtime_error": {"type": "KeyError"}, "allow_resume": True}, "runtime_diagnosis"),
 ])
-def test_a_continued_session_receives_only_its_scene_terminal_and_context(options, scene) -> None:
+def test_stage_prompt_carries_only_its_scene_terminal_and_context(options, scene) -> None:
     turn = _prompts(**options)
-    assert turn.resume.startswith(PROMPT_SECTIONS[scene])
-    assert PRINCIPLES not in turn.resume and PROMPT_SECTIONS["tools"] not in turn.resume
-    for part in turn.resume.split("\n\n"):
-        assert part in turn.full
-    context = json.loads(turn.resume.split(_CONTEXT, 1)[1])
-    assert set(options) - {"allow_resume"} <= set(context)
-    assert turn.full.index(platform_schema_policy()) < turn.full.index(PROMPT_SECTIONS[scene])
+    assert turn.system_prompt is not None
+    assert PRINCIPLES in turn.system_prompt and platform_schema_policy() in turn.system_prompt
+    assert turn.prompt.startswith(PROMPT_SECTIONS[scene])
+    assert PRINCIPLES not in turn.prompt and PROMPT_SECTIONS["tools"] not in turn.prompt
+    context = json.loads(turn.prompt.split(_CONTEXT, 1)[1])
+    assert set(options) - {"allow_resume", "scene"} <= set(context)
 
 
 def test_terminal_policy_names_exactly_the_schema_actions() -> None:
@@ -81,27 +84,29 @@ def test_terminal_policy_names_exactly_the_schema_actions() -> None:
         text = terminal_policy(actions, bindings=True)
         assert all(f"- {action} " in text for action in actions)
         assert all(field in text for field in ControlEnvelope.model_json_schema()["properties"])
-    assert "- resume " not in _prompts().full
-    assert "- resume " in _prompts(runtime_error={"type": "KeyError"}, allow_resume=True).full
+    assert "- resume " not in _prompts().prompt
+    assert "- resume " in _prompts(runtime_error={"type": "KeyError"}, allow_resume=True).prompt
 
 
 @pytest.mark.parametrize(("operation", "binds"), [("create", True), ("reuse", True), ("repair", False)])
 def test_only_creation_and_reuse_may_bind_apexes(operation: str, binds: bool) -> None:
-    assert ("bind_apexes is always empty" in _prompts(operation=operation).full) is not binds
+    assert ("bind_apexes is always empty" in _prompts(operation=operation).prompt) is not binds
 
 
 def test_package_zero_repair_keeps_its_shared_scope() -> None:
-    full = _prompts(target_package_id=0, operation="repair", runtime_error={"type": "RuntimeFailureBatch"},
-                    allow_resume=True).full
-    assert full.startswith(PROMPT_SECTIONS["package_zero"])
+    req = _prompts(target_package_id=0, operation="repair", runtime_error={"type": "RuntimeFailureBatch"},
+                   allow_resume=True)
+    assert req.system_prompt is not None
+    assert req.system_prompt.startswith(PROMPT_SECTIONS["package_zero"])
     for generic in ("role", "package"):
-        assert PROMPT_SECTIONS[generic] not in full
-    assert "bind_apexes is always empty" in full
-    assert full.count(PRINCIPLES) == 1
+        assert PROMPT_SECTIONS[generic] not in req.system_prompt
+    assert "bind_apexes is always empty" in req.prompt
+    assert req.system_prompt.count(PRINCIPLES) == 1
+    assert req.prompt.startswith(PROMPT_SECTIONS["runtime_diagnosis"])
 
 
 def test_target_context_is_the_untrusted_json_tail() -> None:
-    full = _prompts(review_instruction='repair the "parser"\n保留内容', discovery_reason="media host").full
+    full = _prompts(review_instruction='repair the "parser"\n保留内容', discovery_reason="media host").prompt
     payload = json.loads(full.rsplit(_CONTEXT, 1)[1])
     assert payload == {
         "apex_domain": "example.test", "apex_domain_id": 7, "target_package_id": 9, "operation": "create",
@@ -117,21 +122,23 @@ def test_platform_protection_tracks_metadata(package_id: int) -> None:
 
     added = Table("test_new_platform_table", Base.metadata, schema="platform_test")
     try:
-        full = _prompts(target_package_id=package_id).full
+        sys_text = _prompts(target_package_id=package_id).system_prompt or ""
         for name in Base.metadata.tables:
-            assert json.dumps(name) in full
+            assert json.dumps(name) in sys_text
     finally:
         Base.metadata.remove(added)
 
 
 def _model_texts() -> dict[str, str]:
+    discovery = discovery_request(
+        SimpleNamespace(review_instruction=None, resolution=None), "example.test",
+        subject_term="subject", design_principles=PRINCIPLES, package_ids=[], cwd=ROOT,
+    )
     return {
         **PROMPT_SECTIONS,
         "quickstart": QUICKSTART.read_text(encoding="utf-8"),
         "principles": (ROOT / "scripts/site_packages/knowledge/script-design-principles.md").read_text(encoding="utf-8"),
-        "discovery": target_prompt(
-            SimpleNamespace(review_instruction=None, resolution=None), "example.test", subject_term="subject",
-        ),
+        "discovery": f"{discovery.system_prompt}\n\n{discovery.prompt}",
     }
 
 

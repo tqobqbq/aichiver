@@ -457,7 +457,7 @@ def _decide(
     trusted = source.available and source.value >= frontier.trust_value
     ranked = pct is not None and pct >= frontier.admit_pct
     if kind != UrlKind.PAGE:
-        passes = pct is not None and not (kind == UrlKind.ATTACHMENT and reference.presentation_dependency)
+        passes = trusted and pct is not None and not (kind == UrlKind.ATTACHMENT and reference.presentation_dependency)
         passes = passes and _non_page_passes(frontier, kind, pct)
         rank = FRONTIER_RANK_TRUSTED if trusted else FRONTIER_RANK_ADMITTED if ranked else FRONTIER_RANK_HOP
         return _Admission(passes, "non_page" if passes else "non_page_rejected", parent_pct, rank)

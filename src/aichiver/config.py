@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 from functools import lru_cache
-from typing import Literal
 
 from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -10,14 +9,12 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
 from aichiver.artifact_locator import ARTIFACT_OFFSET_LIMIT
-from aichiver.authoring.llm import LLMConfig
 from aichiver.capture_identity import CAPTURE_TIMEOUT_MAX_SECONDS
 from aichiver.paths import (
     DEFAULT_LOCAL_ARTIFACT_ROOT,
     DEFAULT_PROJECT_ROOT,
     DEFAULT_SCRIPTS_ROOT,
 )
-
 
 
 def validation_summary(error: ValidationError) -> str:
@@ -120,20 +117,15 @@ class Settings(ClientSettings):
     site_ai_llm_sweep_batch_size: int = Field(default=256, gt=0)
 
     @model_validator(mode="after")
-    def _validate_llm_queue(self) -> "Settings":
+    def _validate_llm_queue(self) -> Settings:
         if self.site_ai_llm_queue_low_watermark >= self.site_ai_llm_queue_capacity:
             raise ValueError("LLM queue low watermark must be below capacity")
         return self
     # JSON {"routes": [{"name", "url"}]} offered to authoring agents' tools.
     site_ai_authoring_proxy_pool_json: SecretStr = SecretStr('{"routes":[]}')
-    # Initial database policy only; running calls use the saved scene policy.
-    site_ai_llm_adapter: Literal["codex", "claude"] = "codex"
-    site_ai_llm_model: str | None = None
-    site_ai_llm_effort: str | None = None
-    site_ai_turn_timeout_seconds: float = Field(default=5400.0, gt=0, allow_inf_nan=False)
 
     @model_validator(mode="after")
-    def _normalize_app_origin(self) -> "Settings":
+    def _normalize_app_origin(self) -> Settings:
         from aichiver.url_identity import canonical_origin
 
         try:
@@ -148,17 +140,6 @@ class Settings(ClientSettings):
         from aichiver.capture.politeness.policy import normalize_windows
 
         return normalize_windows(value)
-
-    @property
-    def site_ai_llm(self) -> LLMConfig:
-        """Resolve bootstrap defaults without validating unused defaults at startup."""
-        model, effort = self.site_ai_llm_model, self.site_ai_llm_effort
-        if self.site_ai_llm_adapter == "codex":
-            model = "gpt-6.1-sol" if model is None else model
-            effort = "max" if effort is None else effort
-        elif model is None or effort is None:
-            raise ValueError("Claude requires a site_ai_llm_model and a low..ultra site_ai_llm_effort")
-        return LLMConfig(self.site_ai_llm_adapter, model, effort)
 
     @field_validator("database_owner_role")
     @classmethod

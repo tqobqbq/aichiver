@@ -9,7 +9,7 @@ description = "Python-first archival crawler for forums, blogs, and personal sit
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-  "migagent>=0.3,<0.4",
+  "migagent[web,sqlalchemy]>=0.3.2,<0.4",
   "fastapi>=0.141.1,<1.0",
   "uvicorn[standard]>=0.30,<1.0",
   "sqlalchemy>=2.0,<3.0",

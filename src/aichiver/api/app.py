@@ -30,11 +30,10 @@ WEB_DIR = Path(__file__).resolve().parents[1] / "web"
 DIST_DIR = WEB_DIR / "dist"
 DIST_INDEX = DIST_DIR / "index.html"
 
-# These operations only save settings or format a command; neither starts work.
-_CONSOLE_CONFIGURATION_WRITES = {
-    ("PUT", "/api/site-ai/llm-config"),
-    ("POST", "/api/site-ai/llm-config/preview"),
-}
+# These operations only save settings, format a command or clear cooldown state; none starts work.
+def _is_console_config_write(method: str, path: str) -> bool:
+    normalized = path.rstrip("/")
+    return method in {"PUT", "POST", "DELETE"} and normalized.startswith("/api/site-ai/llm-config/api/")
 
 _FRONTEND_NOT_BUILT_PAGE = """<!doctype html>
 <html lang="en">
@@ -98,7 +97,7 @@ def create_app(
         if settings.console_only and (
             (
                 request.method not in {"GET", "HEAD", "OPTIONS"}
-                and (request.method, request.url.path.rstrip("/")) not in _CONSOLE_CONFIGURATION_WRITES
+                and not _is_console_config_write(request.method, request.url.path)
                 and not request.url.path.startswith("/replay/render/")
             )
             or request.url.path.startswith("/frontend/")

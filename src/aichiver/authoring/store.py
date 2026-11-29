@@ -39,6 +39,7 @@ from aichiver.authoring.state import (
     STATE_GENERATING,
     STATE_VALIDATING,
     STATE_AWAITING_REVIEW,
+    STATE_AWAITING_HUMAN,
     STATE_PUBLISHING,
     STATE_SUCCEEDED,
     STATE_FAILED,
@@ -375,10 +376,9 @@ class AuthoringJobRepository:
                 f"{apex.apex_hostname} · 选包与生成" if operation == OP_SELECT
                 else f"Package #{target} · {'运行故障修复' if automatic else '修改脚本'}"
             )
-            conversation = LlmConversation(title=title[:160], source="automatic" if automatic else "manual")
-            self.db.add(conversation)
-            self.db.flush()
-            conversation_id = conversation.id
+            conversation_id = LlmConversation.create(
+                self.db, title=title[:160], source="automatic" if automatic else "manual",
+            ).id
         row = AuthoringWorkflow(
             conversation_id=conversation_id,
             conversation_mode=conversation_mode,
@@ -401,10 +401,7 @@ class AuthoringJobRepository:
         return job_snapshot(row)
 
     def _record_message(self, job: AuthoringWorkflow, instruction: str) -> None:
-        self.db.add(LlmConversationMessage(
-            conversation_id=job.conversation_id, job_id=job.id, content=instruction,
-        ))
-        self.db.flush()
+        LlmConversationMessage.append(self.db, conversation_id=job.conversation_id, job_id=job.id, content=instruction)
 
     def take_claim(self, job_id: int) -> tuple[ClaimToken, JobSnapshot]:
         """Start one run of a claimable job under a new epoch."""
@@ -515,6 +512,25 @@ class AuthoringJobRepository:
         job.manual_review_required = True
         job.resolution = resolution
         self.db.flush()
+        return job_snapshot(job)
+
+    def mark_awaiting_human(self, token: ClaimToken, resolution: str) -> JobSnapshot:
+        job = self._claimed(token, states=(STATE_GENERATING, STATE_QUEUED))
+        self.consume_llm(token)
+        job.state = STATE_AWAITING_HUMAN
+        job.resolution = resolution
+        self.db.flush()
+        return job_snapshot(job)
+
+    def resume_from_human(self, job_id: int, *, phase: LlmJobPhase) -> JobSnapshot:
+        job = self._get(AuthoringWorkflow, job_id, "job", lock=True)
+        if job.state != STATE_AWAITING_HUMAN:
+            raise WorkflowConflict("workflow is not awaiting human input")
+        job.state = STATE_QUEUED
+        job.resolution = None
+        job.llm_job_id = None
+        self.db.flush()
+        LlmJobRepository(self.db).create(job, phase)
         return job_snapshot(job)
 
     def rollback_activation(self, token: ClaimToken, instruction: str) -> JobSnapshot:

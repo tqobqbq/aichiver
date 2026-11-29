@@ -11,16 +11,16 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Protocol
+from typing import Annotated, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema
 
 from aichiver.db.enums import PageDiscoveryLabel, PageLabelSource, TopicPageLabel
 from aichiver.learning.topic.features import PageFeatureExtraction
 
 
 PAGE_LABEL_DECISION_SCHEMA_VERSION = "page-label-decision-v2"
-PAGE_LABEL_PROMPT_VERSION = "page-label-rubric-v4"
+PAGE_LABEL_PROMPT_VERSION = "page-label-rubric-v5"
 
 
 class PageLabelChoice(str, Enum):
@@ -95,11 +95,39 @@ class PageLabelProvider(Protocol):
 
 
 class PageLabelOutput(BaseModel):
-    """The one wire contract used for provider schema and final parsing."""
+    """The one wire contract used for provider schema and final parsing.
+
+    Inline enum schemas avoid `$ref` sibling keywords rejected by strict structured-output providers.
+    """
 
     model_config = ConfigDict(extra="forbid", strict=True)
-    direct: PageLabelChoice = Field(strict=False)
-    discovery: PageDiscoveryLabel = Field(strict=False)
+    direct: Annotated[
+        PageLabelChoice,
+        WithJsonSchema({
+            "type": "string",
+            "enum": [choice.value for choice in PageLabelChoice],
+            "title": "主题直接相关性 (direct)",
+            "x-enum-labels": {
+                "strong": "强相关 (strong)",
+                "weak": "弱相关 (weak)",
+                "irrelevant": "无关 (irrelevant)",
+                "abstain": "弃权 (abstain)",
+            },
+        }),
+    ] = Field(strict=False)
+    discovery: Annotated[
+        PageDiscoveryLabel,
+        WithJsonSchema({
+            "type": "string",
+            "enum": [choice.value for choice in PageDiscoveryLabel],
+            "title": "链接发现价值 (discovery)",
+            "x-enum-labels": {
+                "useful": "有发现价值 (useful)",
+                "not_useful": "无发现价值 (not_useful)",
+                "unknown": "不确定 (unknown)",
+            },
+        }),
+    ] = Field(strict=False)
 
 
 def human_page_label_decision(

@@ -19,6 +19,7 @@ class UrlUrgencyState:
     last_processing_attempted_at: int | None
     last_fetch_attempted_at: int | None
     sweep_started_at: int
+    processing_consecutive_failures: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,7 +37,7 @@ def fetch_urgency(
     state: UrlUrgencyState,
     parameters: UrgencyParameters,
 ) -> int:
-    """Compute fixed-point urgency without failure-derived backoff."""
+    """Compute fixed-point urgency with exponential backoff for consecutive failures."""
 
     if state.last_processing_attempted_at is None:
         return parameters.urgency_max
@@ -62,11 +63,12 @@ def fetch_urgency(
         )
     except OverflowError:
         return 0
+    failure_backoff = math.pow(2.0, min(max(0, state.processing_consecutive_failures), 10))
     raw = (
         parameters.urgency_scale
         * interest
         * (age / parameters.base_interval_seconds)
-        / completion_factor
+        / (completion_factor * failure_backoff)
     )
     if math.isinf(raw) and raw > 0.0:
         return parameters.urgency_max

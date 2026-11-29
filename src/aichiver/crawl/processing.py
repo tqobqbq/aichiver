@@ -115,9 +115,22 @@ def write_processing_facts(
         apex.failure_count += 1
     elif status == "completed" and observations.http_status is not None and 200 <= observations.http_status < 300:
         apex.success_count += 1
+    if state is not None:
+        observations.settled_score = state.score
+        observations.settled_page_pct = state.page_pct
     job = None
-    if not observations.host_failure and ((status == "completed" and observations.http_status is not None
-                                          and 200 <= observations.http_status < 300)
-                                         or (status == "failed" and apex.site_ai_package_id != 0)):
+    topic_qualified = (
+        apex.site_ai_package_id != 0
+        or state is None
+        or (state.response_kind is None and state.page_pct is None)
+        or (state.page_pct is not None and state.score >= 10 and state.page_pct >= 950)
+    )
+    if (
+        not observations.host_failure
+        and topic_qualified
+        and ((status == "completed" and observations.http_status is not None
+              and 200 <= observations.http_status < 300)
+             or (status == "failed" and apex.site_ai_package_id != 0))
+    ):
         job = AuthoringJobRepository(db).maybe_create_automatic(apex)
     return None if job is None else job.job_id

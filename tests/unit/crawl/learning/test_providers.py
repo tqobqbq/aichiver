@@ -48,7 +48,14 @@ def test_output_contract_requires_only_two_enums() -> None:
     parsed = _parse(_VALID)
     assert parsed.label is PageLabelChoice.WEAK
     assert parsed.discovery is PageDiscoveryLabel.USEFUL
-    assert set(PageLabelOutput.model_json_schema()["properties"]) == {"direct", "discovery"}
+    schema = PageLabelOutput.model_json_schema()
+    assert set(schema["properties"]) == {"direct", "discovery"}
+    assert "$defs" not in schema
+    for name in ("direct", "discovery"):
+        prop = schema["properties"][name]
+        assert "$ref" not in prop
+        assert prop["type"] == "string"
+        assert "enum" in prop and "x-enum-labels" in prop
 
 
 @pytest.mark.parametrize("payload", [

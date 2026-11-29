@@ -109,7 +109,10 @@ def runtime_workflow(postgres_session_factory, tmp_path):
         failure_handler=runtime_failure_handler(sessions), default_timeout=10,
         route_reader=RouteReader(sessions),
     )
-    generator = SimpleNamespace(generation_conversation=lambda *a, **kw: nullcontext(), requests=[],
+    from tests.helpers.llm import workflow_executor
+
+    generator = SimpleNamespace(executor=workflow_executor(tmp_path / "runs"), design_principles=lambda: "test principles",
+                                generation_conversation=lambda *a, **kw: nullcontext(), requests=[],
                                 record_submission=lambda commit, submission: None,
                                 record_validation=lambda commit, outcome: None)
 

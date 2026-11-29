@@ -39,19 +39,19 @@ def test_live_arrival_must_beat_lower_priority_even_with_free_capacity():
     assert queue.pop().phase == LlmJobPhase.REVIEW
 
 
-def test_terminal_prefix_ignores_out_of_order_completion_until_first_gap_finishes(workflow):
+def test_only_queued_tickets_appear_during_out_of_order_completion(workflow):
     selected = jobs(workflow, 3)
     ids = [job.llm_job_id for job in selected]
     with workflow.sessions() as db:
         store = LlmJobRepository(db)
-        assert store.watermarks() == (-1, 2)
+        assert [item.job_id for item in store.page(-1, ids[-1], 10)] == ids
         store.finish(ids[2], LlmJobState.SUCCEEDED)
-        assert store.watermarks() == (-1, 2)
+        assert [item.job_id for item in store.page(-1, ids[-1], 10)] == ids[:2]
         store.start(ids[1])
         store.finish(ids[0], LlmJobState.CANCELLED)
-        assert store.watermarks() == (0, 2)
+        assert store.queued_tail() is None
         store.finish(ids[1], LlmJobState.FAILED)
-        assert store.watermarks() == (2, 2)
+        assert not store.page(-1, ids[-1], 10)
         with pytest.raises(WorkflowConflict, match="finished"):
             store.finish(ids[1], LlmJobState.SUCCEEDED)
         with pytest.raises(WorkflowConflict, match="queued"):
@@ -59,19 +59,20 @@ def test_terminal_prefix_ignores_out_of_order_completion_until_first_gap_finishe
         db.commit()
 
 
-def test_rolled_back_registration_returns_its_id_without_advancing_tail(workflow):
+def test_rolled_back_registration_does_not_leave_an_active_ticket(workflow):
     job = workflow.begin(repair=True)
     with workflow.sessions() as db:
         store = LlmJobRepository(db)
         store.finish(job.llm_job_id, LlmJobState.SUCCEEDED)
         db.commit()
         row = db.get(AuthoringWorkflow, job.job_id)
-        assert store.create(row, LlmJobPhase.AUTHORING) == 1
+        rolled_back = store.create(row, LlmJobPhase.AUTHORING)
         db.rollback()
-        assert store.watermarks() == (0, 0)
-        assert store.create(db.get(AuthoringWorkflow, job.job_id), LlmJobPhase.AUTHORING) == 1
+        assert db.get(LlmJob, rolled_back) is None
+        assert store.queued_tail() is None
+        committed = store.create(db.get(AuthoringWorkflow, job.job_id), LlmJobPhase.AUTHORING)
         db.commit()
-        assert store.watermarks() == (0, 1)
+        assert store.queued_tail() == committed
 
 
 @pytest.mark.parametrize("action", ["accept", "modify"])
@@ -84,13 +85,14 @@ def test_manual_review_and_next_phase_have_separate_execution_ids(workflow, acti
         executions = list(db.scalars(select(LlmJob).order_by(LlmJob.id)))
         assert [row.phase for row in executions] == [LlmJobPhase.DISCOVERY, LlmJobPhase.AUTHORING]
         assert all(row.state == LlmJobState.SUCCEEDED for row in executions)
-        assert LlmJobRepository(db).watermarks() == (1, 1)
+        previous = executions[-1].id
+        assert LlmJobRepository(db).queued_tail() is None
     kwargs = dict(expected_commit_oid=review.candidate_commit_oid, expected_review_epoch=review.claim_epoch)
     result = (workflow.service.accept(job.job_id, **kwargs) if action == "accept" else
               workflow.service.modify(job.job_id, instruction="Add coverage", **kwargs))
-    assert result.llm_job_id == (None if action == "accept" else 2)
+    assert result.llm_job_id is None if action == "accept" else result.llm_job_id > previous
     with workflow.sessions() as db:
-        assert db.get(LlmJob, 1).state == LlmJobState.SUCCEEDED
+        assert db.get(LlmJob, previous).state == LlmJobState.SUCCEEDED
 
 
 def test_startup_finishes_all_pages_before_dispatch_and_keeps_skips_durable(workflow, monkeypatch):
@@ -114,11 +116,11 @@ def test_startup_finishes_all_pages_before_dispatch_and_keeps_skips_durable(work
     monkeypatch.setattr(service, "_has_capacity", lambda lane, limit: lane == "authoring" and not dispatched)
     service.reconcile()
     assert dispatched == [selected[-1].job_id]
-    assert len(pages) == 4 and all(tail == 3 and limit == 1 for _, tail, limit in pages)
+    assert len(pages) == 4 and all(tail == selected[-1].llm_job_id and limit == 1 for _, tail, limit in pages)
     assert len(service._queue) == 1 and selected[1].llm_job_id in service._queue
     with workflow.sessions() as db:
         assert db.get(LlmJob, selected[0].llm_job_id).state == LlmJobState.QUEUED
-        assert LlmJobRepository(db).watermarks() == (-1, 3)
+        assert LlmJobRepository(db).queued_tail() == selected[-1].llm_job_id
 
 
 def test_idle_reconcile_does_not_scan_jobs_or_dependencies_again(workflow):
@@ -135,6 +137,26 @@ def test_idle_reconcile_does_not_scan_jobs_or_dependencies_again(workflow):
     finally:
         event.remove(engine, "before_cursor_execute", record)
     assert statements == []
+
+
+def test_due_repair_filling_the_queue_preserves_evicted_work(workflow):
+    normal, repair = jobs(workflow, 2)
+    service = workflow.service
+    service._queue = LlmQueue(1, 0)
+    now = 10.0
+    with workflow.sessions() as db:
+        store = LlmJobRepository(db)
+        normal_item, repair_item = store.page(-1, store.queued_tail(), 2)
+    service._queue.offer(normal_item)
+    service._deferred_repairs[repair.job_id] = (replace(repair_item, priority=0), now)
+    service._release_due_deferred_repairs(now)
+    assert service._queue.pop().workflow_id == repair.job_id
+    assert service._backlog
+    with workflow.sessions() as db:
+        LlmJobRepository(db).start(repair.llm_job_id)
+        db.commit()
+    service._sweep()
+    assert service._queue.pop().workflow_id == normal.job_id
 
 
 def test_committed_notifications_survive_a_refresh_failure(workflow, monkeypatch):
@@ -191,11 +213,8 @@ def test_low_watermark_rediscovers_evicted_jobs_and_running_jobs_are_not_in_queu
     workflow.service._sweep_batch_size = 1
     started, release = block_generators(workflow, monkeypatch, selected)
     try:
-        batches = [
-            ((selected[3], selected[1]), -1),
-            ((selected[0], selected[2]), 3),
-        ]
-        for batch, completed_cursor in batches:
+        remaining = {job.llm_job_id for job in selected}
+        for batch in ((selected[3], selected[1]), (selected[0], selected[2])):
             workflow.service.reconcile()
             assert all(started[job.job_id].wait(3) for job in batch)
             with workflow.service._running_lock:
@@ -206,8 +225,9 @@ def test_low_watermark_rediscovers_evicted_jobs_and_running_jobs_are_not_in_queu
             for job in batch:
                 release[job.job_id].set()
                 running[job.job_id].result(timeout=5)
+            remaining.difference_update(job.llm_job_id for job in batch)
             with workflow.sessions() as db:
-                assert LlmJobRepository(db).watermarks() == (completed_cursor, 3)
+                assert {row.job_id for row in LlmJobRepository(db).page(-1, selected[-1].llm_job_id, 10)} == remaining
     finally:
         release_all(workflow, release)
     assert sorted(request.job.job_id for request in workflow.generator.requests) == [job.job_id for job in selected]
@@ -246,18 +266,18 @@ def test_switching_pending_llm_review_to_manual_cancels_only_that_execution(work
     from aichiver.authoring.execution_policy import Scene, default_execution_policy
 
     policy = default_execution_policy()
-    policy.scenes[Scene.MANUAL_REPAIR].review_mode = "llm"
+    policy.configuration.scenes[Scene.REVIEW.value].profiles = ["default"]
     workflow.service.execution_policy = lambda: policy
     job = workflow.begin(repair=True)
     workflow.reconcile()
     review = workflow.job(job.job_id)
-    assert review.state == "awaiting_review" and review.llm_job_id == 1
-    policy.scenes[Scene.MANUAL_REPAIR].review_mode = "manual"
+    assert review.state == "awaiting_review" and review.llm_job_id > job.llm_job_id
+    policy.configuration.scenes[Scene.REVIEW.value].profiles = ["human"]
     workflow.reconcile()
     with workflow.sessions() as db:
-        assert db.get(LlmJob, 0).state == LlmJobState.SUCCEEDED
-        assert db.get(LlmJob, 1).state == LlmJobState.CANCELLED
-        assert LlmJobRepository(db).watermarks() == (1, 1)
+        assert db.get(LlmJob, job.llm_job_id).state == LlmJobState.SUCCEEDED
+        assert db.get(LlmJob, review.llm_job_id).state == LlmJobState.CANCELLED
+        assert LlmJobRepository(db).queued_tail() is None
     assert workflow.job(job.job_id).llm_job_id is None
     assert len(workflow.service._queue) == 0
 

@@ -279,7 +279,7 @@ def test_review_changing_an_admitted_job_redispatches_it_to_publication(workflow
                                 expected_review_epoch=review.claim_epoch)
         try:
             assert reviewing.wait(3)
-            policy.scenes[Scene.INITIAL_GENERATION].review_mode = 'llm'
+            policy.configuration.scenes[Scene.REVIEW.value].profiles = ["default"]
             env.service.reconcile()
             assert job_lock.contended.wait(3)
             with env.service._running_lock:
@@ -465,10 +465,8 @@ def test_reconcile_publishes_newly_accepted_review_while_authoring_capacity_is_f
     generating_job = second_job(env)
     queued_job = second_job(env, 3)
     env.generator.target = DiscoveryEnvelope(action="reuse", package_id=2, apex_id=None, reason="same site")
-    policy = env.service.execution_policy()
-    policy = policy.model_copy(update={
-        'concurrency': policy.concurrency.model_copy(update={'authoring': 1}),
-    })
+    policy = env.service.execution_policy().model_copy(deep=True)
+    policy.configuration.concurrency.scopes['authoring'] = 1
     monkeypatch.setattr(env.service, 'execution_policy', lambda: policy)
     started, release, published = Event(), Event(), Event()
     generate = env.generator.generate

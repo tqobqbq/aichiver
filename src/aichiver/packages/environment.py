@@ -170,6 +170,7 @@ class ProductionRunEnvironment:
         self._pending_receipts: list[FailureReceipt] = []
         self._stored_attempts = self._parent._stored_attempts if self._parent is not None else {}
         self._last_response: FetchedResponse | None = None
+        self._last_failure_elapsed_ns: int = 0
         capture_request = _capture_request(invocation)
         source = capture_request if capture_request is not None and capture_request.method == "GET" else None
         atomic = invocation.entry in {"lifecycle", "admission"}
@@ -186,16 +187,21 @@ class ProductionRunEnvironment:
                 observations.http_status = response.status_code
                 observations.request_error = None
                 self._last_response = response
+                self._last_failure_elapsed_ns = 0
                 if self._parent is not None:
                     self._parent._last_response = response
+                    self._parent._last_failure_elapsed_ns = 0
                     self._parent._observations.http_status = response.status_code
                     self._parent._observations.request_error = None
 
         def request_failed(fetch: FetchRequest, failure: BaseException) -> None:
+            elapsed = max(0, int(getattr(failure, "elapsed_ns", 0) or 0))
             if capture_request is not None and _same_request(fetch, capture_request):
                 observations.request_error = exception_error_kind(failure)
+                self._last_failure_elapsed_ns = elapsed
                 if self._parent is not None:
                     self._parent._observations.request_error = observations.request_error
+                    self._parent._last_failure_elapsed_ns = elapsed
 
         def response_type(response: FetchedResponse) -> bool:
             if source is None or not _matches_request(response, source):
@@ -275,9 +281,11 @@ class ProductionRunEnvironment:
                     response = self._last_response
                     if response is not None and not _matches_request(response, capture_request):
                         response = None
+                    elapsed_ns = max(0, int(getattr(failure, "elapsed_ns", 0) or self._last_failure_elapsed_ns))
                     self._stage_receipt(
                         capture_request, exception_error_kind(failure), str(failure), response,
                         count_apex_failure=not observations.host_failure,
+                        elapsed_ns=elapsed_ns,
                     )
                 raise
             finally:
@@ -288,14 +296,16 @@ class ProductionRunEnvironment:
                     self._stored_attempts.clear()
                 self._pending_receipts.clear()
                 self._last_response = None
+                self._last_failure_elapsed_ns = 0
             if invocation.commit and self._parent is None:
                 self._publish_discovery(urls, source_url_id)
 
-    def _stage_receipt(self, request, kind, message, response, *, count_apex_failure=True):
+    def _stage_receipt(self, request, kind, message, response, *, count_apex_failure=True, elapsed_ns: int = 0):
         receipt = FailureReceipt(
             request, kind, message, response, datetime.now(UTC),
             capture=self._stored_attempts.pop(_attempt_key(response), None),
             count_apex_failure=count_apex_failure,
+            elapsed_ns=elapsed_ns if response is None else response.elapsed_ns,
         )
         self._pending_receipts.append(receipt)
 
@@ -397,7 +407,10 @@ class ProductionRunEnvironment:
             if capture_request is not None and _same_request(fetch, capture_request):
                 self._last_response = response
                 self._root_failed_attempts.add(_attempt_key(response))
-            self._stage_receipt(fetch, kind, error_message, response)
+            self._stage_receipt(
+                fetch, kind, error_message, response,
+                elapsed_ns=self._last_failure_elapsed_ns if response is None else response.elapsed_ns,
+            )
             if (source is not None and fetch.method == "GET"
                     and canonical_wire_url(fetch.url) == source.url
                     and kind in {GetUrlErrorKind.NETWORK_ERROR, GetUrlErrorKind.TIMEOUT}):

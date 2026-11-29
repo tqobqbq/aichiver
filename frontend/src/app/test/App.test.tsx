@@ -14,8 +14,7 @@ vi.mock('@/features/archive/Page', () => ({ ArchivePage: () => <p>Archive conten
 vi.mock('@/features/crawl/Page', () => ({ CrawlPage: () => <p>Crawl content</p> }));
 vi.mock('@/features/site_ai/Workspace', () => ({ SiteAiWorkspace: () => <p>Site AI content</p> }));
 vi.mock('@/features/review/Page', () => ({ ReviewPage: () => <p>Review content</p> }));
-vi.mock('@/features/llm_config/Page', () => ({ LLMConfigurationPage: () => <p>Configuration content</p> }));
-vi.mock('@/features/conversations/Page', () => ({ ConversationsPage: () => <p>Conversation content</p> }));
+vi.mock('@/features/llm/Page', () => ({ LLMPage: () => <p>LLM content</p> }));
 
 const clients: QueryClient[] = [];
 const setup = (children?: ReactNode) => {
@@ -249,17 +248,17 @@ describe('shell refresh', () => {
 });
 
 describe('shell navigation', () => {
-  it('preserves conversation detail routes and their package context', async () => {
-    window.history.replaceState(null, '', '/conversations/42?package_id=7');
+  it('preserves LLM conversation deep-link routes and their package context', async () => {
+    window.history.replaceState(null, '', '/llm/conversations/42?package_id=7');
     setup();
-    expect(await screen.findByText('Conversation content')).toBeVisible();
-    expect(window.location.pathname).toBe('/conversations/42');
+    expect(await screen.findByText('LLM content')).toBeVisible();
+    expect(window.location.pathname).toBe('/llm/conversations/42');
     expect(window.location.search).toBe('?package_id=7');
-    expect(screen.getByRole('link', { name: 'LLM 对话' })).toHaveAttribute('aria-current', 'page');
-    act(() => navigate('/conversations/new?package_id=7'));
-    expect(window.location.pathname).toBe('/conversations/new');
+    expect(screen.getByRole('link', { name: 'LLM' })).toHaveAttribute('aria-current', 'page');
+    act(() => navigate('/llm/conversations/new?package_id=7'));
+    expect(window.location.pathname).toBe('/llm/conversations/new');
     expect(window.location.search).toBe('?package_id=7');
-    expect(document.title).toBe('LLM 对话 · Aichiver');
+    expect(document.title).toBe('LLM · Aichiver');
   });
 
   it('names the current route and focuses its heading only after push navigation', async () => {

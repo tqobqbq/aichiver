@@ -1,15 +1,15 @@
-"""Durable LLM jobs with serialized registration and a completed-prefix cursor."""
+"""Durable LLM jobs and the candidate query for authoring dispatch."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-from sqlalchemy import case, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy import case, func, select, update
+from sqlalchemy.orm import Session, aliased
 
 from aichiver.authoring.state import WorkflowConflict
-from aichiver.db.enums import LlmJobPhase, LlmJobState, LlmOperation, TERMINAL_LLM_JOB_STATES
-from aichiver.db.models import AuthoringWorkflow, LlmJob, LlmSchedulerState
+from aichiver.db.enums import LlmJobPhase, LlmJobState, LlmOperation, LlmState, TERMINAL_LLM_JOB_STATES
+from aichiver.db.models import AuthoringWorkflow, LlmJob
 
 
 @dataclass(frozen=True, slots=True)
@@ -18,16 +18,45 @@ class QueuedJob:
     workflow_id: int
     phase: LlmJobPhase
     priority: int
+    target_package_id: int | None = None
+    is_auto_repair: bool = False
 
 
+_PRIOR_WORKFLOW = aliased(AuthoringWorkflow)
+_PRIOR_AUTO_REPAIRS = (
+    select(func.count(_PRIOR_WORKFLOW.id))
+    .where(
+        _PRIOR_WORKFLOW.target_package_id == AuthoringWorkflow.target_package_id,
+        _PRIOR_WORKFLOW.operation == LlmOperation.REPAIR,
+        _PRIOR_WORKFLOW.runtime_error.is_not(None),
+        _PRIOR_WORKFLOW.state == LlmState.SUCCEEDED,
+        _PRIOR_WORKFLOW.id < AuthoringWorkflow.id,
+    )
+    .correlate(AuthoringWorkflow)
+    .scalar_subquery()
+)
+_IS_AUTO_REPAIR = (
+    (AuthoringWorkflow.operation == LlmOperation.REPAIR)
+    & AuthoringWorkflow.runtime_error.is_not(None)
+    & AuthoringWorkflow.target_package_id.is_not(None)
+    & (AuthoringWorkflow.target_package_id != 0)
+)
 _PRIORITY = case(
     (AuthoringWorkflow.runtime_error.is_not(None) & (AuthoringWorkflow.target_package_id == 0), 0),
-    (AuthoringWorkflow.runtime_error.is_not(None), 1),
-    (AuthoringWorkflow.candidate_commit_oid.is_not(None) | (AuthoringWorkflow.operation == LlmOperation.REPAIR), 2),
-    (AuthoringWorkflow.operation == LlmOperation.SELECT, 3),
-    else_=4,
+    (AuthoringWorkflow.runtime_error.is_not(None) & (_PRIOR_AUTO_REPAIRS < 2), 1),
+    (
+        AuthoringWorkflow.candidate_commit_oid.is_not(None)
+        | ((AuthoringWorkflow.operation == LlmOperation.REPAIR) & AuthoringWorkflow.runtime_error.is_(None)),
+        2,
+    ),
+    (AuthoringWorkflow.runtime_error.is_not(None), 4),
+    (AuthoringWorkflow.operation != LlmOperation.SELECT, 3),
+    else_=5,
 )
-_QUEUED = select(LlmJob.id, LlmJob.workflow_id, LlmJob.phase, _PRIORITY).join(
+_QUEUED = select(
+    LlmJob.id, LlmJob.workflow_id, LlmJob.phase, _PRIORITY,
+    AuthoringWorkflow.target_package_id, _IS_AUTO_REPAIR,
+).join(
     AuthoringWorkflow, AuthoringWorkflow.id == LlmJob.workflow_id,
 ).where(LlmJob.state == LlmJobState.QUEUED)
 
@@ -43,30 +72,25 @@ class LlmJobRepository:
                 if previous.phase != phase:
                     raise WorkflowConflict("an unfinished LLM job owns another phase")
                 return previous.id
-        identity = self.db.scalar(update(LlmSchedulerState).where(LlmSchedulerState.id == 1).values(
-            registered_tail=LlmSchedulerState.registered_tail + 1,
-        ).returning(LlmSchedulerState.registered_tail))
-        if identity is None:
-            raise RuntimeError("LLM scheduler state is not initialized")
-        self.db.add(LlmJob(id=identity, workflow_id=workflow.id, phase=phase, state=LlmJobState.QUEUED))
-        workflow.llm_job_id = identity
+        job = LlmJob(workflow_id=workflow.id, phase=phase, state=LlmJobState.QUEUED)
+        self.db.add(job)
         self.db.flush()
-        return identity
+        workflow.llm_job_id = job.id
+        self.db.flush()
+        return job.id
 
-    def watermarks(self) -> tuple[int, int]:
-        return tuple(self.db.execute(select(
-            LlmSchedulerState.completed_cursor, LlmSchedulerState.registered_tail,
-        ).where(LlmSchedulerState.id == 1)).one())
+    def queued_tail(self) -> int | None:
+        return self.db.scalar(select(func.max(LlmJob.id)).where(LlmJob.state == LlmJobState.QUEUED))
 
     def page(self, after: int, tail: int, limit: int) -> tuple[QueuedJob, ...]:
-        return tuple(QueuedJob(*row) for row in self.db.execute(
+        return tuple(_queued_job(row) for row in self.db.execute(
             _QUEUED.where(LlmJob.id > after, LlmJob.id <= tail).order_by(LlmJob.id).limit(limit),
         ))
 
     def queued(self, identities: set[int]) -> tuple[QueuedJob, ...]:
         if not identities:
             return ()
-        return tuple(QueuedJob(*row) for row in self.db.execute(
+        return tuple(_queued_job(row) for row in self.db.execute(
             _QUEUED.where(LlmJob.id.in_(identities)).order_by(LlmJob.id),
         ))
 
@@ -80,12 +104,7 @@ class LlmJobRepository:
     def finish(self, identity: int, state: LlmJobState) -> None:
         if state not in TERMINAL_LLM_JOB_STATES:
             raise ValueError("LLM jobs finish in a terminal state")
-        # Serialize terminal writes before reading the prefix. Registering a job
-        # locks this same row until its transaction commits or rolls back.
-        cursor = self.db.scalar(select(LlmSchedulerState).where(
-            LlmSchedulerState.id == 1,
-        ).with_for_update().execution_options(populate_existing=True))
-        row = self.db.get(LlmJob, identity, with_for_update=True)
+        row = self.db.get(LlmJob, identity, with_for_update=True, populate_existing=True)
         if row is None:
             raise WorkflowConflict("LLM job does not exist")
         if row.state in TERMINAL_LLM_JOB_STATES:
@@ -94,13 +113,6 @@ class LlmJobRepository:
             return
         row.state = state
         self.db.flush()
-        if identity == cursor.completed_cursor + 1:
-            first = self.db.scalar(select(LlmJob.id).where(
-                LlmJob.id > cursor.completed_cursor,
-                LlmJob.state.in_((LlmJobState.QUEUED, LlmJobState.RUNNING)),
-            ).order_by(LlmJob.id).limit(1))
-            cursor.completed_cursor = cursor.registered_tail if first is None else first - 1
-            self.db.flush()
 
     def release(self, workflow_id: int) -> None:
         row = self.db.scalar(select(LlmJob).where(
@@ -117,3 +129,7 @@ class LlmJobRepository:
         ).values(
             state=LlmJobState.QUEUED,
         ))
+
+
+def _queued_job(row) -> QueuedJob:
+    return QueuedJob(row[0], row[1], row[2], row[3], row[4], bool(row[5]))

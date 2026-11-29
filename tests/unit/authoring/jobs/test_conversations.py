@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import pytest
+from migagent import RunMetrics
 from sqlalchemy import select
 
 from aichiver.authoring.generation.terminal import ConversationEnvelope
-from aichiver.authoring.llm import LLMError, TurnMetrics
+from aichiver.authoring.llm import LLMError
 from aichiver.authoring.state import PackageWriterBusy, WorkflowConflict
 from aichiver.authoring.store import AuthoringJobRepository
 from aichiver.db.models import LlmConversation, LlmConversationMessage, SiteAiPackage
@@ -177,7 +178,7 @@ def test_resumed_answer_cannot_discard_edits_from_an_interrupted_turn(workflow):
 
     def interrupted(request):
         (request.workspace / "unfinished.py").write_text("value = 42\n")
-        raise LLMError("temporary provider outage", metrics=TurnMetrics(
+        raise LLMError("temporary provider outage", metrics=RunMetrics(
             adapter="codex", model="test", effort="low", elapsed_seconds=1,
             failure_category="provider_unavailable",
         ))

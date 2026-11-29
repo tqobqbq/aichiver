@@ -19,7 +19,9 @@ from functools import lru_cache
 
 import regex
 
-from aichiver.extract.primitives.lexical import grapheme_spans, lexical_words, normalize_text
+from aichiver.extract.primitives.lexical import (
+    _lexical_words_normalized, compound_term_boundaries, grapheme_spans, lexical_words, normalize_text,
+)
 from aichiver.extract.primitives.unicode_scripts import has_no_space_content
 
 
@@ -30,6 +32,9 @@ _KANA = regex.compile(r"[\p{Hiragana}\p{Katakana}\p{M}\u30fc]+\Z")
 _CORE_SCRIPT = regex.compile(r"[\p{Han}\p{Katakana}\p{M}\p{N}\u30fc]+\Z")
 _GOOD_CONTENT = regex.compile(r"[\p{Han}\p{Katakana}\p{Latin}\p{Hangul}]")
 _JAPANESE = regex.compile(r"[\p{Hiragana}\p{Katakana}]")
+_OTHER_UNSPACED = regex.compile(
+    r"[\p{Thai}\p{Lao}\p{Myanmar}\p{Khmer}\p{Hangul}][\p{Thai}\p{Lao}\p{Myanmar}\p{Khmer}\p{Hangul}\p{M}]*"
+)
 _HAN = regex.compile(r"\p{Han}")
 _LINE_BREAK = regex.compile(r"\R")
 _LATIN_JOINS = frozenset(("", "-", "‐", "'", "’"))
@@ -73,17 +78,24 @@ class _DomainTrie:
             node[""] = term
         self._root = root
 
-    def match_at(self, text: str, pos: int) -> tuple[str, int] | None:
-        node = self._root
-        best: tuple[str, int] | None = None
-        i = pos
-        n = len(text)
-        while i < n and (nxt := node.get(text[i])) is not None:
-            node = nxt
-            i += 1
-            if "" in node:
-                best = (node[""], i)
-        return best
+    def spans(self, text: str):
+        """Longest valid non-overlapping matches, including a shorter valid prefix."""
+        boundaries = compound_term_boundaries(text)
+        pos = 0
+        while pos < len(text):
+            node = self._root
+            best = pos
+            i = pos
+            if boundaries[pos]:
+                while i < len(text) and (node := node.get(text[i])) is not None:
+                    i += 1
+                    if "" in node and boundaries[i]:
+                        best = i
+            if best > pos:
+                yield pos, best
+                pos = best
+            else:
+                pos += 1
 
 
 @lru_cache(maxsize=16)
@@ -98,6 +110,19 @@ def _mecab_tagger():
         return fugashi.Tagger()
     except Exception:
         return None
+
+
+def _language_sections(text: str):
+    """Keep dictionary-segmented Southeast Asian and Korean runs out of Japanese morphology."""
+    cursor = 0
+    if _JAPANESE.search(text):
+        for run in _OTHER_UNSPACED.finditer(text):
+            if cursor < run.start():
+                yield cursor, text[cursor:run.start()]
+            yield run.start(), run.group()
+            cursor = run.end()
+    if cursor < len(text):
+        yield cursor, text[cursor:]
 
 
 def prepare_text(text: str, limit: int = 8192) -> str:
@@ -135,22 +160,17 @@ def sparse_lexical_tokens(
     tokens: list[str] = []
     trie = _cached_trie(confirmed_terms) if confirmed_terms else None
 
-    # Emit confirmed domain phrases first so domain vocabulary stays atomic even inside compounds.
     if trie is not None:
-        i, n = 0, len(bounded)
-        while i < n:
-            hit = trie.match_at(bounded, i)
-            if hit is not None:
-                term, end = hit
-                tokens.append(f"__dom__{term}")
-                i = end
-            else:
-                i += 1
+        tokens.extend(f"__dom__{bounded[start:end]}" for start, end in trie.spans(bounded))
 
-    tagger = _mecab_tagger() if _JAPANESE.search(bounded) else None
-    if tagger is not None:
+    for _, section in _language_sections(bounded):
+        tagger = _mecab_tagger() if _JAPANESE.search(section) else None
+        if tagger is None:
+            tokens.extend(word.value for word in lexical_words(section)
+                          if len(word.value) >= 2 and not word.value.isdecimal())
+            continue
         noun_run: list[str] = []
-        for word in tagger(bounded):
+        for word in tagger(section):
             surf = word.surface.strip()
             if not surf:
                 continue
@@ -166,17 +186,13 @@ def sparse_lexical_tokens(
                     tokens.append(surf)
         if len(noun_run) >= 2:
             tokens.append("".join(noun_run[:3]))
-    else:
-        for word in lexical_words(bounded):
-            if len(word.value) >= 2 and not word.value.isdecimal():
-                tokens.append(word.value)
     return tokens
 
 
 def _tokens(text: str) -> list[_Token]:
     """Keep Latin connector compounds atomic instead of exposing their parts."""
     result: list[_Token] = []
-    words = lexical_words(text, preserve_newlines=True)
+    words = _lexical_words_normalized(text)
     index = 0
     while index < len(words):
         first = last = words[index]
@@ -254,6 +270,9 @@ def propose(
         and not has_no_space_content(clusters[index])
     }
     distinct: dict[str, Proposal] = {}
+    locked = list(_cached_trie(confirmed_terms).spans(text)) if confirmed_terms else []
+    for start, end in locked:
+        cuts_atom.update(range(start + 1, end))
 
     def offer(start: int, end: int, source: str, priority: float) -> None:
         while start < end and text[start] == " ":
@@ -292,12 +311,19 @@ def propose(
         elif char in _QUOTE_CLOSES:
             stack.clear()
 
-    # 2. Japanese MeCab POS-guided noun & compound-noun chunking (when Japanese script present)
-    tagger = _mecab_tagger() if _JAPANESE.search(text) else None
-    if tagger is not None:
-        _propose_mecab_chunks(text, tagger, confirmed_terms, offer, max_phrase_tokens=max_phrase_tokens)
-    else:
-        _propose_icu_chunks(text, start_indices, end_indices, offer, max_phrase_tokens=max_phrase_tokens)
+    for start, end in locked:
+        offer(start, end, "domain_term", 0.95)
+    for offset, section in _language_sections(text):
+        tagger = _mecab_tagger() if _JAPANESE.search(section) else None
+
+        def offer_section(start, end, source, priority, *, section_offset=offset):
+            offer(section_offset + start, section_offset + end, source, priority)
+
+        if tagger is not None:
+            local_locked = [(s - offset, e - offset) for s, e in locked if offset <= s < e <= offset + len(section)]
+            _propose_mecab_chunks(section, tagger, local_locked, offer_section, max_phrase_tokens=max_phrase_tokens)
+        else:
+            _propose_icu_chunks(section, offset, start_indices, end_indices, offer_section, max_phrase_tokens=max_phrase_tokens)
 
     if len(distinct) <= limit:
         selected = list(distinct.values())
@@ -307,9 +333,9 @@ def propose(
         remaining = limit - len(selected)
         if remaining:
             groups = [
-                [item for item in distinct.values() if item.source in ("mecab_noun", "icu_token", "latin_compound")],
+                [item for item in distinct.values() if item.source in ("mecab_noun", "icu_token", "latin_compound", "domain_term")],
                 [item for item in distinct.values() if item.source in ("mecab_compound", "bounded_phrase", "script_compound", "mecab_interjection")],
-                [item for item in distinct.values() if item.source == "token_phrase"],
+                [item for item in distinct.values() if item.source in ("token_phrase", "unsegmented_span")],
             ]
             quotas = [remaining * 6 // 10, remaining * 3 // 10, remaining // 10]
             quotas = [min(count, len(group)) for count, group in zip(quotas, groups)]
@@ -331,21 +357,9 @@ def propose(
 
 
 def _propose_mecab_chunks(
-    text: str, tagger, confirmed_terms: tuple[str, ...], offer, *, max_phrase_tokens: int,
+    text: str, tagger, locked_spans: list[tuple[int, int]], offer, *, max_phrase_tokens: int,
 ) -> None:
     """Extract clean noun tokens, contiguous noun compounds, and domain-aligned chunks."""
-    trie = _cached_trie(confirmed_terms) if confirmed_terms else None
-    # Locate confirmed domain spans so MeCab keeps confirmed domain phrases atomic.
-    locked_spans: list[tuple[int, int]] = []
-    if trie is not None:
-        i, n = 0, len(text)
-        while i < n:
-            hit = trie.match_at(text, i)
-            if hit is not None:
-                locked_spans.append((i, hit[1]))
-                i = hit[1]
-            else:
-                i += 1
     locked_idx = 0
 
     # Walk MeCab tokens with exact offsets into `text`
@@ -431,10 +445,13 @@ def _propose_mecab_chunks(
             offer(tok.start, tok.end, "icu_token", 0.78)
 
 
-def _propose_icu_chunks(text: str, start_indices: dict[int, int], end_indices: dict[int, int], offer, *, max_phrase_tokens: int) -> None:
+def _propose_icu_chunks(text: str, offset: int, start_indices: dict[int, int], end_indices: dict[int, int], offer, *, max_phrase_tokens: int) -> None:
     tokens = _tokens(text)
     for index, token in enumerate(tokens):
-        size = end_indices[token.end] - start_indices[token.start]
+        start, end = start_indices.get(offset + token.start), end_indices.get(offset + token.end)
+        if start is None or end is None:
+            continue
+        size = end - start
         if size == 1 and _KANA.fullmatch(token.value):
             continue
         if token.value.isdecimal():
@@ -452,6 +469,14 @@ def _propose_icu_chunks(text: str, start_indices: dict[int, int], end_indices: d
             token.start, token.end,
             "latin_compound" if token.latin_compound else "icu_token", priority,
         )
+        if size >= 10 and has_no_space_content(token.value):
+            # ICU can leave a complete unspaced run as one word. A few weak
+            # grapheme windows allow later cross-site evidence to learn its parts.
+            edges = [token.start, *(token.start + e for _, e in grapheme_spans(token.value))]
+            stride = max(1, (size + 63) // 64)
+            for begin in range(0, size - 1, stride):
+                for after in range(begin + 2, min(size, begin + 6) + 1):
+                    offer(edges[begin], edges[after], "unsegmented_span", 0.25)
 
     runs: list[list[_Token]] = []
     for token in tokens:

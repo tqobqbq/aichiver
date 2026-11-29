@@ -13,6 +13,7 @@ def test_authoring_workflows_store_only_current_workflow_coordination() -> None:
     assert set(table.c.keys()) == {
         "id",
         "llm_job_id",
+        "workflow_checkpoint",
         "validation_feedback",
         "validation_failures",
         "conversation_id",
@@ -38,6 +39,8 @@ def test_authoring_workflows_store_only_current_workflow_coordination() -> None:
         "claim_epoch",
     }
     assert not isinstance(table.c.operation.type, Enum)
+    assert table.c.workflow_checkpoint.nullable
+    assert {"migagent_wf_runs", "llm_scheduler_state"}.isdisjoint(Base.metadata.tables)
     assert not isinstance(table.c.state.type, Enum)
     assert table.c.apex_domain_id.nullable is True
     assert table.c.claim_epoch.nullable is False

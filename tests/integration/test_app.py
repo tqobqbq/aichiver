@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from migagent import default_profile
 from site_package_sdk import FetchedResponse
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
@@ -16,7 +17,6 @@ from aichiver.infra.postgres_locks import CoordinatorLeadershipUnavailable
 from aichiver.config import Settings
 from aichiver.authoring.execution import SceneExecutor
 from aichiver.authoring.execution_policy import default_execution_policy
-from aichiver.authoring.llm import LLMConfig
 from aichiver.crawl.frontier.state import RECRAWL_ALL_POLICY
 from aichiver.crawl.learning.keyword_matcher import TopicKeywordMatcherRuntime
 from aichiver.crawl.learning.providers import PageLabelChoice
@@ -33,7 +33,7 @@ from aichiver.packages.runtime import PackageRuntime
 class _Authoring:
     def __init__(self) -> None:
         self.closed = False
-        self.llm_config = LLMConfig("codex", "fake-model", "low")
+        self.llm_config = default_profile("codex", model="fake-model", effort="low")
         self.executor = SceneExecutor(default_execution_policy)
 
     def close(self) -> None:

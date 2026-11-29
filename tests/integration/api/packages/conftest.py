@@ -18,6 +18,7 @@ from aichiver.packages.source.exports import CommitExportStore
 from aichiver.packages.source.repository import PackageRepository
 from aichiver.packages.source.workspaces import CandidateWorkspaceStore
 from aichiver.authoring.jobs import WorkflowService
+from tests.helpers.llm import workflow_executor
 
 
 @pytest.fixture()
@@ -54,7 +55,10 @@ def api(
         repository=repository,
         exports=exports,
         frontend_storage=FrontendReleaseStorage(layout.frontend_releases),
-        generator=SimpleNamespace(cancel=lambda _job_id: None, audit_root=tmp_path / "audit"),
+        generator=SimpleNamespace(
+            cancel=lambda _job_id: None, audit_root=tmp_path / "audit",
+            executor=workflow_executor(tmp_path / "runs"), design_principles=lambda: "test principles",
+        ),
     )
     console = SiteAiConsoleService(layout=layout, exports=exports, workflow=workflow)
     db.add_all(

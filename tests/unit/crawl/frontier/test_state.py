@@ -154,3 +154,77 @@ def test_next_sweep_resets_only_the_recrawl_lane() -> None:
     assert frontier.threshold_round == 20
     _recrawl(frontier, [SIGNED_INT32_MIN], SIGNED_INT32_MIN)
     assert set(_drain(frontier)) == {(Lane.NEW, 50), (Lane.RECRAWL, SIGNED_INT32_MIN)}
+
+
+def test_dispatch_skips_busy_packages_and_diversifies_across_apexes() -> None:
+    frontier = _frontier(recrawl_share=0.0)
+    # Four URLs from pkg=13/apex=100 followed by pkg=18/apex=200 and pkg=0/apex=300
+    frontier.observe_new_scan(
+        [(2, 1, 13, 100), (2, 2, 13, 100), (2, 3, 18, 200), (2, 4, 0, 300)],
+        exhausted=False,
+        now_monotonic=0.0,
+    )
+    first = frontier.dispatch_next(busy_packages=set(), max_in_flight_per_apex=1)
+    assert first.url_id == 1
+    assert frontier.busy_apexes(1) == {100}
+    # pkg 13 is now saturated -> skip url 2, dispatch pkg 18 (url 3)
+    second = frontier.dispatch_next(busy_packages={13}, max_in_flight_per_apex=1)
+    assert second.url_id == 3
+    # pkg 13 & 18 busy -> dispatch pkg 0 (url 4)
+    third = frontier.dispatch_next(busy_packages={13, 18}, max_in_flight_per_apex=1)
+    assert third.url_id == 4
+    # Only url 2 left (pkg 13 busy) -> must NOT dispatch to saturated package
+    assert frontier.dispatch_next(busy_packages={13, 18}, max_in_flight_per_apex=1) is None
+    # Once pkg 13 settles, url 2 dispatches
+    frontier.settle(first)
+    assert frontier.dispatch_next(busy_packages={18}, max_in_flight_per_apex=1).url_id == 2
+
+
+def test_apex_consecutive_failures_trigger_cooldown_and_evict_queued_urls() -> None:
+    frontier = _frontier(recrawl_share=0.0)
+    frontier.observe_new_scan(
+        [(0, 1, 0, 100), (0, 2, 0, 100), (0, 3, 0, 200)],
+        exhausted=False,
+        now_monotonic=10.0,
+    )
+    # 3 consecutive failures do not trigger cooldown yet
+    for step in range(3):
+        assert frontier.record_apex_outcome(100, site_failure=True, now_monotonic=10.0 + step) is None
+    assert frontier.cooled_apexes(13.0) == set()
+    # 4th consecutive failure triggers 60s cooldown and evicts queued urls for apex 100
+    duration = frontier.record_apex_outcome(100, site_failure=True, now_monotonic=15.0)
+    assert duration == 60.0
+    assert frontier.cooled_apexes(15.0) == {100}
+    # Only healthy apex 200 remains queued
+    sel = frontier.dispatch_next(excluded_apexes=frontier.cooled_apexes(15.0))
+    assert sel is not None and sel.url_id == 3
+    # Cooldown expires at 75.0 and healthy outcome resets streak
+    assert frontier.cooled_apexes(76.0) == set()
+    assert frontier.record_apex_outcome(100, site_failure=False, now_monotonic=76.0) is None
+    assert frontier.record_apex_outcome(100, site_failure=True, now_monotonic=77.0) is None
+
+
+def test_wants_recrawl_defers_empty_scans_and_404_or_low_relevance_trigger_soft_cooldown() -> None:
+    frontier = _frontier(recrawl_share=0.25)
+    frontier.observe_new_scan([(0, 1, 0, 10), (0, 2, 0, 20)], exhausted=False, now_monotonic=0.0)
+    # New lane has work and recrawl credit is 0.0 -> do not scan recrawl yet
+    assert frontier.wants_recrawl() is False
+    # After 3 dispatches credit reaches 0.75; 0.75 + 0.25 >= 1.0 -> recrawl turn due
+    frontier._recrawl_credit = 0.75
+    assert frontier.wants_recrawl() is True
+    # Empty recrawl scan resets credit so next dispatch doesn't scan recrawl again
+    frontier.observe_recrawl_scan([], scanned_through=5, considered_count=5, now_monotonic=1.0)
+    assert frontier.wants_recrawl() is False
+
+    # 10 consecutive 404s trigger 120s cooldown
+    for i in range(9):
+        assert frontier.record_apex_404(10, now_monotonic=10.0 + i) is None
+    assert frontier.record_apex_404(10, now_monotonic=20.0) == 120.0
+    assert 10 in frontier.cooled_apexes(20.0)
+
+    # 20 consecutive low-relevance pkg=0 pages trigger 300s soft cooldown and reset streak
+    for i in range(19):
+        assert frontier.record_apex_relevance(20, low_relevance=True, now_monotonic=20.0 + i) is None
+    assert frontier.record_apex_relevance(20, low_relevance=True, now_monotonic=40.0) == 300.0
+    assert 20 in frontier.cooled_apexes(40.0)
+    assert 20 not in frontier.cooled_apexes(341.0)

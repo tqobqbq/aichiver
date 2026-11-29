@@ -13,15 +13,12 @@ from aichiver.archive.artifacts.shared import store_artifact
 from aichiver.artifact_identity import artifact_content_key
 from aichiver.authoring.execution_policy import ExecutionPolicyRepository, default_execution_policy
 from aichiver.authoring.policy import AuthoringPolicy, AuthoringPolicyRepository
-from aichiver.config import Settings
 from aichiver.db.bootstrap import bootstrap_complete, bootstrap_database
 from aichiver.db.models import (
     ApexDomain,
     Artifact,
     ArtifactFile,
     CrawlPlan,
-    AuthoringWorkflow,
-    LlmExecutionPolicy,
     SiteAiAuthoringPolicy,
     SiteAiPackage,
 )
@@ -63,31 +60,10 @@ def test_bootstrap_seeds_required_rows_once(db: Session, storage: LocalArtifactS
     assert [_count(db, model) for model in (SiteAiPackage, SiteAiAuthoringPolicy, ArtifactFile, Artifact)] == [1] * 4
 
 
-@pytest.mark.parametrize("adapter,effort", [("codex", "max"), ("codex", "ultra"), ("claude", "ultra")])
-def test_bootstrap_persists_a_validated_execution_policy(db, storage, monkeypatch, adapter, effort):
-    settings = Settings(
-        _env_file=None, site_ai_llm_adapter=adapter, site_ai_llm_model="configured-model", site_ai_llm_effort=effort,
-    )
-    monkeypatch.setattr("aichiver.config.get_settings", lambda: settings)
+def test_bootstrap_persists_default_execution_policy(db, storage):
     bootstrap_database(db, storage=storage)
     db.expire_all()
-    assert ExecutionPolicyRepository().read(db) == default_execution_policy(
-        settings.site_ai_llm, settings.site_ai_turn_timeout_seconds,
-    )
-
-
-@pytest.mark.parametrize("adapter", ["codex", "claude"])
-@pytest.mark.parametrize("model,effort", [(" ", "high"), ("model", "invalid")])
-def test_invalid_bootstrap_policy_is_rejected_before_policy_insert(db, storage, monkeypatch, adapter, model, effort):
-    settings = Settings(
-        _env_file=None, site_ai_llm_adapter=adapter, site_ai_llm_model=model, site_ai_llm_effort=effort,
-    )
-    monkeypatch.setattr("aichiver.config.get_settings", lambda: settings)
-    with pytest.raises(ValueError):
-        bootstrap_database(db, storage=storage)
-    assert db.get(LlmExecutionPolicy, 1) is None
-    db.rollback()
-    assert _count(db, LlmExecutionPolicy) == 0
+    assert ExecutionPolicyRepository().read(db) == default_execution_policy()
 
 
 def test_bootstrap_restores_missing_rows_without_replacing_existing_ones(

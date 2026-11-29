@@ -86,11 +86,20 @@ def test_fixed_point_urgency_is_bounded_and_repeatable() -> None:
     assert observed == [PARAMETERS.urgency_max] * 10
 
 
-def test_failure_facts_are_structurally_excluded_from_urgency_inputs() -> None:
+def test_consecutive_failures_exponentially_reduce_recrawl_urgency() -> None:
+    healthy = fetch_urgency(_state(processing_completed_count=1, processing_consecutive_failures=0), PARAMETERS)
+    failing_once = fetch_urgency(_state(processing_completed_count=0, processing_consecutive_failures=1), PARAMETERS)
+    failing_thrice = fetch_urgency(_state(processing_completed_count=0, processing_consecutive_failures=3), PARAMETERS)
+    failing_many = fetch_urgency(_state(processing_completed_count=0, processing_consecutive_failures=20), PARAMETERS)
+    assert failing_once == 500
+    assert failing_thrice == 125
+    assert failing_thrice < healthy
+    assert failing_many == fetch_urgency(_state(processing_completed_count=0, processing_consecutive_failures=10), PARAMETERS)
     assert {field.name for field in fields(UrlUrgencyState)} == {
         "score",
         "processing_completed_count",
         "last_processing_attempted_at",
         "last_fetch_attempted_at",
         "sweep_started_at",
+        "processing_consecutive_failures",
     }

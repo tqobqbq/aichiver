@@ -2,7 +2,7 @@
 
 from aichiver.extract.primitives.lexical import grapheme_spans
 
-from aichiver.learning.topic.term_proposals import prepare_text, propose
+from aichiver.learning.topic.term_proposals import prepare_text, propose, sparse_lexical_tokens
 
 
 def test_unseen_quoted_japanese_title_is_kept_whole_with_provenance():
@@ -95,3 +95,31 @@ def test_long_tokens_are_rejected_without_being_truncated_into_candidates():
     word = "a" * 40
     assert propose(word, max_graphemes=32) == []
     assert propose("『" + word + "』", max_graphemes=32) == []
+
+
+def test_domain_words_share_boundaries_with_keyword_evidence():
+    tokens = sparse_lexical_tokens("unknown well-known known", confirmed_terms=("known",))
+    assert tokens.count("__dom__known") == 1
+    assert "__dom__𠀀" not in sparse_lexical_tokens("𠀀︀記事", confirmed_terms=("𠀀",))
+
+
+def test_mixed_script_sections_keep_icu_words_and_domain_offsets():
+    thai = "ภาษาไทยเป็นภาษาที่มีคำศัพท์หลายรูปแบบ"
+    text = prepare_text("日本語の記事 " + thai + " 別のニュース")
+    known = "ภาษาไทย"
+    tokens = sparse_lexical_tokens(text, confirmed_terms=(known,))
+    assert "__dom__" + known in tokens
+    assert set(sparse_lexical_tokens(prepare_text(thai))) <= set(tokens)
+    items = {p.term: p for p in propose(text, confirmed_terms=(known,))}
+    assert items[known].source == "domain_term"
+    assert "ไทย" not in items
+    assert all(text[p.start:p.end] == p.term for p in items.values())
+
+
+def test_unsegmented_run_can_propose_and_then_reuse_a_domain_word():
+    text = "한국어문장을형태소없이분리합니다"
+    term = "형태소"
+    items = {p.term: p for p in propose(text)}
+    assert items[term].source == "unsegmented_span"
+    assert text[items[term].start:items[term].end] == term
+    assert "__dom__" + term in sparse_lexical_tokens(text, confirmed_terms=(term,))

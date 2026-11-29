@@ -1,26 +1,30 @@
-from dataclasses import replace
+from shlex import split
 from types import SimpleNamespace
 
 import pytest
+from migagent import (
+    DEFAULT_REGISTRY,
+    AdapterResult,
+    AgentRequest,
+    CallOverride,
+    ErrorInfo,
+    UpstreamPolicy,
+    default_profile,
+    preview_call,
+)
 from pydantic import ValidationError
 
-from aichiver.api.authoring.llm_config import command_preview
-from aichiver.authoring.execution import SceneExecutor
+from aichiver.authoring.execution import SceneExecutor, aichiver_adapter_options
 from aichiver.authoring.execution_policy import (
     ExecutionPolicy,
     Scene,
     default_execution_policy,
-    default_profile,
 )
 from aichiver.authoring.llm import (
     AdapterContext,
-    LLMConfig,
+    AuthoringProcessCancelled,
     LLMError,
-    LLMRequest,
-    LLMResult,
-    TurnMetrics,
 )
-from aichiver.infra.process.tree import AuthoringProcessCancelled
 from tests.helpers.llm import ObjectOutput, fake_retry_clock
 
 
@@ -29,27 +33,62 @@ def backoff(monkeypatch):
     return fake_retry_clock(monkeypatch)
 
 
-def policy_with_fallback():
-    policy = default_execution_policy()
-    policy.profiles.append(
+def policy_with_fallback(*, upstream_enabled: bool = False):
+    policy = default_execution_policy(upstream=UpstreamPolicy(enabled=upstream_enabled))
+    policy.configuration.profiles.append(
         default_profile("claude").model_copy(
             update={"id": "second", "name": "备用", "model": "fallback-model"}
         )
     )
-    policy.scenes[Scene.INITIAL_GENERATION].profiles.append("second")
+    policy.configuration.scenes[Scene.INITIAL_GENERATION.value].profiles.append("second")
     return policy
 
 
-def request(tmp_path, **changes):
-    return replace(
-        LLMRequest(
-            tmp_path,
-            "original task",
-            ObjectOutput,
-            LLMConfig("codex", "old", "max"),
-            float("inf"),
-        ),
-        **changes,
+def request(tmp_path, scene=Scene.INITIAL_GENERATION, *, model=ObjectOutput, prompt="original task", **changes):
+    return AgentRequest(
+        cwd=tmp_path, scene=scene.value, scope_path=[scene.scope], prompt=prompt,
+        output_mode="json", output_schema=model.model_json_schema(), **changes,
+    )
+
+
+def make_factory(handler):
+    class FakeAdapter:
+        def run(
+            self,
+            req,
+            profile,
+            *,
+            run_dir,
+            session_id=None,
+            fork=False,
+            cancel_event,
+            environment=None,
+            on_event=None,
+        ):
+            del run_dir, fork, cancel_event, environment
+            return handler(req, profile, session_id, on_event)
+
+    return lambda _name: FakeAdapter()
+
+
+def ok(output=None, *, session_id=None, input_tokens=0, cached_input_tokens=0, usage_status="complete"):
+    return AdapterResult(
+        status="succeeded",
+        session_id=session_id,
+        structured_output={} if output is None else output,
+        usage={"input_tokens": input_tokens, "cached_input_tokens": cached_input_tokens},
+        usage_status=usage_status,
+        elapsed_seconds=0.1,
+    )
+
+
+def fail(category, message="failed", *, input_tokens=0, cached_input_tokens=0, usage_status="complete"):
+    return AdapterResult(
+        status="failed",
+        error=ErrorInfo(category=category, message=message),
+        usage={"input_tokens": input_tokens, "cached_input_tokens": cached_input_tokens},
+        usage_status=usage_status,
+        elapsed_seconds=0.1,
     )
 
 
@@ -59,39 +98,30 @@ def request(tmp_path, **changes):
 ])
 def test_explicit_conversation_intent_overrides_the_scene_default(tmp_path, explicit, scene_mode, expected):
     policy, calls = default_execution_policy(), []
-    policy.scenes[Scene.MANUAL_REPAIR].session_mode = scene_mode
+    policy.configuration.scenes[Scene.MANUAL_REPAIR.value].session_mode = scene_mode
 
-    def factory(adapter, context):
-        def run(turn):
-            calls.append(turn)
-            return LLMResult(ObjectOutput.model_validate({}), TurnMetrics(adapter, turn.config.model, "high", 0.1))
-        return SimpleNamespace(run=run)
+    def handler(req, profile, session_id, on_event):
+        calls.append((req, profile, session_id))
+        return ok()
 
-    config = policy.profiles[0].llm_config()
-    SceneExecutor(lambda: policy, adapter_factory=factory).run(
-        Scene.MANUAL_REPAIR,
-        request(tmp_path, config=config, continuation="previous-thread", session_mode=explicit),
-        AdapterContext(environment={}), previous_config=config,
+    prof = policy.configuration.profiles[0]
+    SceneExecutor(lambda: policy, adapter_factory=make_factory(handler)).run(
+        ObjectOutput,
+        request(tmp_path, Scene.MANUAL_REPAIR, session_id="previous-thread", session_mode=explicit, previous_profile=prof),
+        AdapterContext(environment={}),
     )
-
-    assert calls[0].continuation == expected
+    assert calls[0][2] == expected
 
 
 def test_unavailable_provider_context_is_reported_when_continuing(tmp_path):
     events = []
     policy = default_execution_policy()
-
-    def factory(adapter, context):
-        return SimpleNamespace(run=lambda turn: LLMResult(
-            ObjectOutput.model_validate({}), TurnMetrics(adapter, turn.config.model, "high", 0.1),
-        ))
-
-    SceneExecutor(lambda: policy, adapter_factory=factory).run(
-        Scene.MANUAL_REPAIR, request(tmp_path, session_mode="resume"),
+    SceneExecutor(lambda: policy, adapter_factory=make_factory(lambda *_: ok())).run(
+        ObjectOutput,
+        request(tmp_path, Scene.MANUAL_REPAIR, session_mode="resume"),
         AdapterContext(environment={}, on_event=events.append),
     )
-
-    reset = next(event for event in events if event["event"] == "conversation_context_reset")
+    reset = next(event for event in events if event["event"] == "session_reset")
     assert reset["reason"] == "session_unavailable"
 
 
@@ -101,140 +131,108 @@ def test_unavailable_provider_context_is_reported_when_continuing(tmp_path):
         "authentication",
         "invalid_encrypted_content",
         "invalid_json",
-        "invalid_output",
-        "execution",
+        "output_invalid",
+        "process_error",
         "unrecognized",
-        None,
     ],
 )
 def test_nonretryable_failure_advances_immediately(category, tmp_path, backoff):
     policy, calls = policy_with_fallback(), []
     workspace_file = tmp_path / "completed.py"
 
-    def factory(adapter, context):
-        def run(turn):
-            calls.append(turn)
-            if len(calls) == 1:
-                workspace_file.write_text("completed work")
-                context.on_session("partial-thread")
-                raise LLMError(
-                    "failed",
-                    metrics=TurnMetrics(
-                        adapter,
-                        turn.config.model,
-                        turn.config.effort,
-                        0.1,
-                        input_tokens=7,
-                        failure_category=category,
-                    ),
-                )
-            assert workspace_file.read_text() == "completed work"
-            assert turn.continuation is None
-            assert "original task" in turn.prompt
-            return LLMResult(
-                {"action": "submit"},
-                TurnMetrics(
-                    adapter, turn.config.model, turn.config.effort, 0.1, input_tokens=5
-                ),
-            )
+    def handler(req, profile, session_id, on_event):
+        calls.append((req, profile, session_id))
+        if len(calls) == 1:
+            workspace_file.write_text("completed work")
+            on_event({"event": "provider_session", "session_id": "partial-thread"})
+            return fail(category, input_tokens=7)
+        assert workspace_file.read_text() == "completed work"
+        assert session_id is None
+        assert "original task" in req.prompt
+        return ok({"action": "submit"}, input_tokens=5)
 
-        return SimpleNamespace(run=run)
-
-    executor = SceneExecutor(lambda: policy, adapter_factory=factory)
-    context = AdapterContext({}, authoring_cgroup_root=tmp_path)
-    result = executor.run(Scene.INITIAL_GENERATION, request(tmp_path), context)
-    assert [turn.config.adapter for turn in calls] == ["codex", "claude"]
+    executor = SceneExecutor(lambda: policy, adapter_factory=make_factory(handler))
+    result = executor.run(
+        ObjectOutput,
+        request(tmp_path),
+        AdapterContext({}, authoring_cgroup_root=tmp_path),
+    )
+    assert [profile.adapter for _, profile, _ in calls] == ["codex", "claude"]
     assert result.metrics.input_tokens == 12
     assert result.metrics.attempt_count == 2
     assert backoff[1] == []
 
 
-@pytest.mark.parametrize(("category", "timed_out"), [
-    ("rate_limit", False),
-    ("provider_unavailable", False),
-    ("usage_limit", False),
-    ("model_unavailable", False),
-    (None, True),
+@pytest.mark.parametrize("category", [
+    "rate_limit",
+    "provider_unavailable",
+    "usage_limit",
+    "model_unavailable",
+    "timeout",
 ])
 @pytest.mark.parametrize("candidate_count", [1, 3])
 def test_retryable_failure_exhausts_each_candidate_before_advancing(
-    tmp_path, backoff, category, timed_out, candidate_count,
+    tmp_path, backoff, category, candidate_count,
 ):
-    policy, calls, events = default_execution_policy(), [], []
+    policy, calls, events = default_execution_policy(upstream=UpstreamPolicy(enabled=False)), [], []
+    candidates = [policy.configuration.profiles[0]]
     for number in range(1, candidate_count):
-        policy.profiles.append(default_profile().model_copy(update={
-            "id": f"candidate-{number}", "model": f"model-{number}",
-        }))
-    policy.scenes[Scene.INITIAL_GENERATION].profiles = [profile.id for profile in policy.profiles]
+        candidate = default_profile().model_copy(update={"id": f"candidate-{number}", "model": f"model-{number}"})
+        policy.configuration.profiles.append(candidate)
+        candidates.append(candidate)
+    policy.configuration.scenes[Scene.INITIAL_GENERATION.value].profiles = [
+        profile.id for profile in candidates
+    ]
 
-    def factory(adapter, context):
-        def run(turn):
-            calls.append(turn)
-            raise LLMError(
-                f"failed {turn.config.model}",
-                metrics=TurnMetrics(
-                    adapter,
-                    turn.config.model,
-                    turn.config.effort,
-                    1,
-                    input_tokens=7,
-                    timed_out=timed_out,
-                    failure_category=category,
-                ),
-            )
-
-        return SimpleNamespace(run=run)
+    def handler(req, profile, session_id, on_event):
+        calls.append((req, profile, session_id))
+        return fail(category, f"failed {profile.model}", input_tokens=7)
 
     with pytest.raises(LLMError) as raised:
-        SceneExecutor(lambda: policy, adapter_factory=factory).run(
-            Scene.INITIAL_GENERATION, request(tmp_path), AdapterContext({}, on_event=events.append)
+        SceneExecutor(lambda: policy, adapter_factory=make_factory(handler)).run(
+            ObjectOutput, request(tmp_path), AdapterContext({}, on_event=events.append)
         )
-    assert [call.config.model for call in calls] == [
-        profile.model for profile in policy.profiles for _ in range(11)
+    assert [profile.model for _, profile, _ in calls] == [
+        profile.model for profile in candidates for _ in range(11)
     ]
     assert backoff[1] == [60 * 1.5 ** i for i in range(10)] * candidate_count
-    scheduled = [event for event in events if event["event"] == "llm_retry_scheduled"]
+    scheduled = [event for event in events if event["event"] == "retry_scheduled"]
     assert [(event["profile_id"], event["retry"]) for event in scheduled] == [
-        (profile.id, retry) for profile in policy.profiles for retry in range(1, 11)
+        (profile.id, retry) for profile in candidates for retry in range(1, 11)
     ]
     assert raised.value.metrics.attempt_count == 11 * candidate_count
     assert raised.value.metrics.input_tokens == 77 * candidate_count
-    assert str(raised.value) == f"failed {policy.profiles[-1].model}"
-    assert raised.value.recoverable
+    assert str(raised.value) == f"failed {candidates[-1].model}"
+    assert raised.value.retryable
 
 
-@pytest.mark.parametrize(("category", "timed_out"), [
-    ("rate_limit", False),
-    ("provider_unavailable", False),
-    ("usage_limit", False),
-    ("model_unavailable", False),
-    (None, True),
+@pytest.mark.parametrize("category", [
+    "rate_limit",
+    "provider_unavailable",
+    "usage_limit",
+    "model_unavailable",
+    "timeout",
 ])
-def test_retry_resumes_partial_work_and_combines_usage_once(tmp_path, backoff, category, timed_out):
+def test_retry_resumes_partial_work_and_combines_usage_once(tmp_path, backoff, category):
     policy, calls = policy_with_fallback(), []
-    policy.scenes[Scene.INITIAL_GENERATION].session_mode = "new"
+    policy.configuration.scenes[Scene.INITIAL_GENERATION.value].session_mode = "new"
 
-    def factory(adapter, context):
-        def run(turn):
-            calls.append(turn)
-            if len(calls) == 1:
-                context.on_session("partial")
-                (tmp_path / "work").write_text("keep")
-                raise LLMError("capacity", metrics=TurnMetrics(
-                    adapter, "m", "max", 1, input_tokens=7, cached_input_tokens=3,
-                    usage_status="partial", failure_category=category, timed_out=timed_out,
-                ))
-            assert turn.continuation == "partial"
-            assert (tmp_path / "work").read_text() == "keep"
-            return LLMResult({}, TurnMetrics(adapter, "m", "max", 1, input_tokens=5), "partial")
-        return SimpleNamespace(run=run)
+    def handler(req, profile, session_id, on_event):
+        calls.append((req, profile, session_id))
+        if len(calls) == 1:
+            on_event({"event": "provider_session", "session_id": "partial"})
+            (tmp_path / "work").write_text("keep")
+            return fail(category, "capacity", input_tokens=7, cached_input_tokens=3, usage_status="partial")
+        assert session_id == "partial"
+        assert (tmp_path / "work").read_text() == "keep"
+        return ok(session_id="partial", input_tokens=5)
 
-    result = SceneExecutor(lambda: policy, adapter_factory=factory).run(
-        Scene.INITIAL_GENERATION, request(tmp_path), AdapterContext({}),
+    result = SceneExecutor(lambda: policy, adapter_factory=make_factory(handler)).run(
+        ObjectOutput, request(tmp_path), AdapterContext({}),
     )
     assert result.metrics.input_tokens == 12 and result.metrics.cached_input_tokens == 3
     assert result.metrics.attempt_count == 2 and result.metrics.usage_status == "partial"
-    assert [turn.config.adapter for turn in calls] == ["codex", "codex"]
+    assert [profile.adapter for _, profile, _ in calls] == ["codex", "codex"]
     assert backoff[1] == [60]
 
 
@@ -244,60 +242,55 @@ def test_fallback_resumes_current_flow_regardless_of_entry_policy(
     tmp_path, category, explicit, scene_mode,
 ):
     policy, calls = default_execution_policy(), []
-    first = policy.profiles[0]
-    policy.profiles.append(first.model_copy(update={"id": "second", "model": "second-model", "effort": "low"}))
-    policy.scenes[Scene.INITIAL_GENERATION].profiles.append("second")
-    policy.scenes[Scene.INITIAL_GENERATION].session_mode = scene_mode
+    first = policy.configuration.profiles[0]
+    policy.configuration.profiles.append(first.model_copy(update={
+        "id": "second", "model": "second-model", "effort": "low", "upstream_key": "codex:second",
+    }))
+    policy.configuration.scenes[Scene.INITIAL_GENERATION.value].profiles.append("second")
+    policy.configuration.scenes[Scene.INITIAL_GENERATION.value].session_mode = scene_mode
 
-    def factory(adapter, context):
-        def run(turn):
-            calls.append(turn)
-            if turn.config.model == first.model:
-                context.on_session("current-flow")
-                raise LLMError("failed", metrics=TurnMetrics(
-                    adapter, turn.config.model, turn.config.effort, 0, failure_category=category,
-                ))
-            return LLMResult({}, TurnMetrics(adapter, turn.config.model, turn.config.effort, 0), "current-flow")
-        return SimpleNamespace(run=run)
+    def handler(req, profile, session_id, on_event):
+        calls.append((req, profile, session_id))
+        if profile.model == first.model:
+            on_event({"event": "provider_session", "session_id": "current-flow"})
+            return fail(category)
+        return ok(session_id="current-flow")
 
-    result = SceneExecutor(lambda: policy, adapter_factory=factory).run(
-        Scene.INITIAL_GENERATION,
-        request(tmp_path, continuation="previous-flow", session_mode=explicit),
-        AdapterContext({}), previous_config=first.llm_config(),
+    result = SceneExecutor(lambda: policy, adapter_factory=make_factory(handler)).run(
+        ObjectOutput,
+        request(tmp_path, Scene.INITIAL_GENERATION, session_id="previous-flow", session_mode=explicit),
+        AdapterContext({}),
     )
-    assert calls[0].continuation is None
-    assert all(turn.continuation == "current-flow" for turn in calls[1:])
-    assert calls[-1].config.model == "second-model"
+    assert calls[0][2] is None
+    assert all(session_id == "current-flow" for _, _, session_id in calls[1:])
+    assert calls[-1][1].model == "second-model"
     assert result.continuation == "current-flow"
 
 
 @pytest.mark.parametrize(("changes", "session"), [
     ({"command": "/other/codex"}, "partial"),
-    ({"extra_args": ["--ephemeral"]}, "partial"),
+    ({"extra_args": ["--profile", "other"]}, "partial"),
     ({"adapter": "claude", "command": "claude1"}, "partial"),
     ({}, None),
 ])
 def test_fallback_without_a_compatible_session_sends_full_context(tmp_path, changes, session):
     policy, calls = default_execution_policy(), []
-    policy.profiles.append(policy.profiles[0].model_copy(update={"id": "second", **changes}))
-    policy.scenes[Scene.INITIAL_GENERATION].profiles.append("second")
+    policy.configuration.profiles.append(policy.configuration.profiles[0].model_copy(update={"id": "second", **changes}))
+    policy.configuration.scenes[Scene.INITIAL_GENERATION.value].profiles.append("second")
 
-    def factory(adapter, context):
-        def run(turn):
-            calls.append(turn)
-            if len(calls) == 1:
-                (tmp_path / "work").write_text("keep")
-                context.on_session(session)
-                raise LLMError("invalid output", metrics=TurnMetrics(
-                    adapter, turn.config.model, turn.config.effort, 0, failure_category="invalid_output",
-                ))
-            assert turn.continuation is None and turn.prompt.startswith("original task")
-            assert (tmp_path / "work").read_text() == "keep"
-            return LLMResult({}, TurnMetrics(adapter, turn.config.model, turn.config.effort, 0))
-        return SimpleNamespace(run=run)
+    def handler(req, profile, session_id, on_event):
+        calls.append((req, profile, session_id))
+        if len(calls) == 1:
+            (tmp_path / "work").write_text("keep")
+            if session:
+                on_event({"event": "provider_session", "session_id": session})
+            return fail("output_invalid", "invalid output")
+        assert session_id is None and req.prompt.startswith("original task")
+        assert (tmp_path / "work").read_text() == "keep"
+        return ok()
 
-    SceneExecutor(lambda: policy, adapter_factory=factory).run(
-        Scene.INITIAL_GENERATION, request(tmp_path, resume_prompt="delta"), AdapterContext({}),
+    SceneExecutor(lambda: policy, adapter_factory=make_factory(handler)).run(
+        ObjectOutput, request(tmp_path, Scene.INITIAL_GENERATION, system_prompt="SYS"), AdapterContext({}),
     )
     assert len(calls) == 2
 
@@ -305,45 +298,37 @@ def test_fallback_without_a_compatible_session_sends_full_context(tmp_path, chan
 def test_last_unclassified_failure_ends_without_losing_previous_usage(tmp_path, backoff):
     policy, calls = policy_with_fallback(), []
 
-    def factory(adapter, context):
-        def run(turn):
-            calls.append(turn)
-            if len(calls) == 1:
-                raise LLMError("invalid output", metrics=TurnMetrics(
-                    adapter, turn.config.model, turn.config.effort, 0, input_tokens=7,
-                    failure_category="invalid_output",
-                ))
-            raise LLMError("unclassified failure")
-        return SimpleNamespace(run=run)
+    def handler(req, profile, session_id, on_event):
+        calls.append((req, profile, session_id))
+        if len(calls) == 1:
+            return fail("output_invalid", "invalid output", input_tokens=7)
+        return fail("process_error", "unclassified failure", usage_status="unavailable")
 
     with pytest.raises(LLMError, match="unclassified failure") as caught:
-        SceneExecutor(lambda: policy, adapter_factory=factory).run(
-            Scene.INITIAL_GENERATION, request(tmp_path), AdapterContext({}),
+        SceneExecutor(lambda: policy, adapter_factory=make_factory(handler)).run(
+            ObjectOutput, request(tmp_path), AdapterContext({}),
         )
     assert len(calls) == 2 and backoff[1] == []
     assert caught.value.metrics.input_tokens == 7 and caught.value.metrics.attempt_count == 2
-    assert caught.value.metrics.failure_category is None and not caught.value.metrics.timed_out
+    assert caught.value.metrics.failure_category == "process_error" and not caught.value.metrics.timed_out
     assert caught.value.metrics.usage_status == "partial"
 
 
 def test_persisted_scene_retry_settings_control_migagent_fallback(tmp_path, backoff):
     policy = policy_with_fallback()
-    policy.scenes[Scene.INITIAL_GENERATION].retry.max_retries = 1
-    policy.scenes[Scene.INITIAL_GENERATION].retry.initial_delay = 7
+    policy.configuration.scenes[Scene.INITIAL_GENERATION.value].retry.max_retries = 1
+    policy.configuration.scenes[Scene.INITIAL_GENERATION.value].retry.initial_delay = 7
     saved = ExecutionPolicy.model_validate_json(policy.model_dump_json())
     calls = []
 
-    def factory(name, context):
-        def run(turn):
-            calls.append(name)
-            metrics = TurnMetrics(name, turn.config.model, turn.config.effort, 0.0)
-            if name == "codex":
-                raise LLMError("capacity", metrics=replace(metrics, failure_category="provider_unavailable"))
-            return LLMResult(ObjectOutput(), metrics)
-        return SimpleNamespace(run=run)
+    def handler(req, profile, session_id, on_event):
+        calls.append(profile.adapter)
+        if profile.adapter == "codex":
+            return fail("provider_unavailable", "capacity")
+        return ok()
 
-    result = SceneExecutor(lambda: saved, adapter_factory=factory).run(
-        Scene.INITIAL_GENERATION, request(tmp_path), AdapterContext({}),
+    result = SceneExecutor(lambda: saved, adapter_factory=make_factory(handler)).run(
+        ObjectOutput, request(tmp_path), AdapterContext({}),
     )
     assert calls == ["codex", "codex", "claude"]
     assert backoff[1] == [7]
@@ -352,17 +337,17 @@ def test_persisted_scene_retry_settings_control_migagent_fallback(tmp_path, back
 
 def test_deadline_during_backoff_keeps_recoverable_error_and_usage(tmp_path, backoff):
     calls = []
-    def factory(adapter, context):
-        def run(turn):
-            calls.append(turn)
-            raise LLMError("capacity", metrics=TurnMetrics(
-                adapter, "m", "max", 0, input_tokens=7, failure_category="provider_unavailable",
-            ))
-        return SimpleNamespace(run=run)
+
+    def handler(req, profile, session_id, on_event):
+        calls.append(profile)
+        return fail("provider_unavailable", "capacity", input_tokens=7)
 
     with pytest.raises(LLMError, match="deadline") as raised:
-        SceneExecutor(default_execution_policy, adapter_factory=factory).run(
-            Scene.INITIAL_GENERATION, request(tmp_path, deadline=backoff[0][0] + 75), AdapterContext({}),
+        SceneExecutor(
+            lambda: default_execution_policy(upstream=UpstreamPolicy(enabled=False)),
+            adapter_factory=make_factory(handler),
+        ).run(
+            ObjectOutput, request(tmp_path, Scene.INITIAL_GENERATION, timeout_seconds=75), AdapterContext({}),
         )
     assert backoff[1] == [60, 15] and len(calls) == 2
     assert raised.value.metrics.input_tokens == 14 and raised.value.timed_out
@@ -373,21 +358,22 @@ def test_cancellation_interrupts_backoff_without_another_call(tmp_path, monkeypa
     from threading import Event
 
     waiting, context, calls = Event(), AdapterContext({}), []
+
     def wait(cancel_event, seconds):
         waiting.set()
         assert cancel_event.wait(3)
+
     fake_retry_clock(monkeypatch, wait)
-    def factory(adapter, context):
-        def run(turn):
-            calls.append(turn)
-            raise LLMError("capacity", metrics=TurnMetrics(
-                adapter, "m", "max", 0, input_tokens=7, failure_category="provider_unavailable",
-            ))
-        return SimpleNamespace(run=run)
+
+    def handler(req, profile, session_id, on_event):
+        calls.append(profile)
+        return fail("provider_unavailable", "capacity", input_tokens=7)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
-        call = pool.submit(SceneExecutor(default_execution_policy, adapter_factory=factory).run,
-                           Scene.INITIAL_GENERATION, request(tmp_path), context)
+        call = pool.submit(
+            SceneExecutor(default_execution_policy, adapter_factory=make_factory(handler)).run,
+            ObjectOutput, request(tmp_path), context,
+        )
         try:
             assert waiting.wait(3)
         finally:
@@ -401,28 +387,20 @@ def test_cancelling_a_fallback_keeps_usage_from_all_attempts(tmp_path):
     policy = policy_with_fallback()
     calls = []
 
-    def factory(adapter, context):
-        def run(turn):
-            calls.append(turn)
-            metrics = TurnMetrics(
-                adapter,
-                turn.config.model,
-                turn.config.effort,
-                0.1,
-                input_tokens=7 if len(calls) == 1 else 4,
-                failure_category="authentication",
-            )
-            if len(calls) == 1:
-                raise LLMError("authentication failed", metrics=metrics)
-            cancelled = AuthoringProcessCancelled("operator cancelled")
-            cancelled.metrics = metrics
-            raise cancelled
-
-        return SimpleNamespace(run=run)
+    def handler(req, profile, session_id, on_event):
+        calls.append(profile)
+        if len(calls) == 1:
+            return fail("authentication", "authentication failed", input_tokens=7)
+        return AdapterResult(
+            status="cancelled",
+            error=ErrorInfo(category="cancelled", message="operator cancelled"),
+            usage={"input_tokens": 4},
+            model_invoked=True,
+        )
 
     with pytest.raises(AuthoringProcessCancelled) as raised:
-        SceneExecutor(lambda: policy, adapter_factory=factory).run(
-            Scene.INITIAL_GENERATION, request(tmp_path), AdapterContext({})
+        SceneExecutor(lambda: policy, adapter_factory=make_factory(handler)).run(
+            ObjectOutput, request(tmp_path), AdapterContext({})
         )
     assert raised.value.metrics.input_tokens == 11
     assert raised.value.metrics.attempt_count == 2
@@ -431,61 +409,45 @@ def test_cancelling_a_fallback_keeps_usage_from_all_attempts(tmp_path):
 def test_next_fallback_and_next_call_read_the_latest_saved_profiles(tmp_path):
     policy, calls = policy_with_fallback(), []
 
-    def factory(adapter, context):
-        def run(turn):
-            calls.append(turn)
-            if len(calls) == 1:
-                policy.profiles[1] = policy.profiles[1].model_copy(
-                    update={"model": "edited-during-call"}
-                )
-                raise LLMError(
-                    "invalid output",
-                    metrics=TurnMetrics(
-                        adapter,
-                        turn.config.model,
-                        turn.config.effort,
-                        0.1,
-                        failure_category="invalid_output",
-                    ),
-                )
-            return LLMResult(
-                {}, TurnMetrics(adapter, turn.config.model, turn.config.effort, 0.1)
+    def handler(req, profile, session_id, on_event):
+        calls.append(profile)
+        if len(calls) == 1:
+            policy.configuration.profiles[-1] = policy.configuration.profiles[-1].model_copy(
+                update={"model": "edited-during-call"}
             )
+            return fail("output_invalid", "invalid output")
+        return ok()
 
-        return SimpleNamespace(run=run)
-
-    executor = SceneExecutor(lambda: policy, adapter_factory=factory)
-    executor.run(Scene.INITIAL_GENERATION, request(tmp_path), AdapterContext({}))
-    assert calls[1].config.model == "edited-during-call"
-    policy.scenes[Scene.INITIAL_GENERATION].profiles = ["second"]
-    policy.profiles[1] = policy.profiles[1].model_copy(
+    executor = SceneExecutor(lambda: policy, adapter_factory=make_factory(handler))
+    executor.run(ObjectOutput, request(tmp_path), AdapterContext({}))
+    assert calls[1].model == "edited-during-call"
+    policy.configuration.scenes[Scene.INITIAL_GENERATION.value].profiles = ["second"]
+    policy.configuration.profiles[-1] = policy.configuration.profiles[-1].model_copy(
         update={"effort": "low", "command": "/opt/claude-wrapper"}
     )
-    executor.run(Scene.INITIAL_GENERATION, request(tmp_path), AdapterContext({}))
-    assert calls[2].config.executable == "/opt/claude-wrapper"
-    assert calls[2].config.effort == "low"
+    executor.run(ObjectOutput, request(tmp_path), AdapterContext({}))
+    assert calls[2].executable == "/opt/claude-wrapper"
+    assert calls[2].effort == "low"
 
 
 def test_retry_keeps_current_candidate_and_reads_its_latest_configuration(tmp_path, backoff):
     policy, calls = policy_with_fallback(), []
 
-    def factory(adapter, context):
-        def run(turn):
-            calls.append(turn)
-            if len(calls) == 1:
-                policy.profiles[0] = policy.profiles[0].model_copy(update={"model": "edited-during-call"})
-                policy.scenes[Scene.INITIAL_GENERATION].profiles.reverse()
-                raise LLMError("rate limited", metrics=TurnMetrics(
-                    adapter, turn.config.model, turn.config.effort, 0, failure_category="rate_limit",
-                ))
-            return LLMResult({}, TurnMetrics(adapter, turn.config.model, turn.config.effort, 0))
-        return SimpleNamespace(run=run)
+    def handler(req, profile, session_id, on_event):
+        calls.append(profile)
+        if len(calls) == 1:
+            policy.configuration.profiles[0] = policy.configuration.profiles[0].model_copy(
+                update={"model": "edited-during-call"}
+            )
+            policy.configuration.scenes[Scene.INITIAL_GENERATION.value].profiles.reverse()
+            return fail("rate_limit", "rate limited")
+        return ok()
 
-    SceneExecutor(lambda: policy, adapter_factory=factory).run(
-        Scene.INITIAL_GENERATION, request(tmp_path), AdapterContext({}),
+    SceneExecutor(lambda: policy, adapter_factory=make_factory(handler)).run(
+        ObjectOutput, request(tmp_path), AdapterContext({}),
     )
-    assert [turn.config.adapter for turn in calls] == ["codex", "codex"]
-    assert calls[1].config.model == "edited-during-call"
+    assert [profile.adapter for profile in calls] == ["codex", "codex"]
+    assert calls[1].model == "edited-during-call"
     assert backoff[1] == [60]
 
 
@@ -502,50 +464,66 @@ def test_session_policy_only_resumes_a_compatible_cli(
     mode, adapter, command, expected, tmp_path
 ):
     policy = default_execution_policy()
-    policy.profiles[0] = default_profile(adapter).model_copy(
+    policy.configuration.profiles[0] = default_profile(adapter).model_copy(
         update={"command": command, "model": "different-model"}
     )
-    policy.scenes[Scene.INITIAL_GENERATION].session_mode = mode
+    policy.configuration.scenes[Scene.INITIAL_GENERATION.value].session_mode = mode
     calls = []
 
-    def factory(name, context):
-        def run(turn):
-            calls.append(turn)
-            return LLMResult(
-                {}, TurnMetrics(name, turn.config.model, turn.config.effort, 0.1)
-            )
+    def handler(req, profile, session_id, on_event):
+        calls.append(session_id)
+        return ok()
 
-        return SimpleNamespace(run=run)
-
-    SceneExecutor(lambda: policy, adapter_factory=factory).run(
-        Scene.INITIAL_GENERATION,
-        request(tmp_path, continuation="previous"),
+    SceneExecutor(lambda: policy, adapter_factory=make_factory(handler)).run(
+        ObjectOutput,
+        request(tmp_path, Scene.INITIAL_GENERATION, session_id="previous", previous_profile=default_profile("codex", model="old", effort="high")),
         AdapterContext({}),
-        previous_config=LLMConfig("codex", "old", "high"),
     )
-    assert calls[0].continuation == expected
+    assert calls[0] == expected
 
 
 @pytest.mark.parametrize(
     "edit",
-    ["missing_scene", "missing_profile", "duplicate_profile", "protocol_override"],
+    [
+        "missing_scene",
+        "missing_profile",
+        "duplicate_profile",
+        "protocol_override",
+        "claude_safe_mode",
+        "claude_settings",
+        "invalid_effort",
+        "long_profile_id",
+    ],
 )
 def test_policy_rejects_invalid_references_and_protocol_overrides(edit):
     payload = default_execution_policy().model_dump(mode="json")
+    cfg = payload["configuration"]
     if edit == "missing_scene":
-        del payload["scenes"]["review"]
+        del cfg["scenes"]["review"]
     elif edit == "missing_profile":
-        payload["scenes"]["discovery"]["profiles"] = ["deleted"]
+        cfg["scenes"]["discovery"]["profiles"] = ["deleted"]
     elif edit == "duplicate_profile":
-        payload["scenes"]["discovery"]["profiles"] = ["default", "default"]
+        cfg["scenes"]["discovery"]["profiles"] = ["default", "default"]
+    elif edit == "claude_safe_mode":
+        claude = default_profile("claude").model_dump(mode="json")
+        claude["id"], claude["extra_args"] = "cl", ["--safe-mode"]
+        cfg["profiles"].append(claude)
+    elif edit == "claude_settings":
+        claude = default_profile("claude").model_dump(mode="json")
+        claude["id"], claude["extra_args"] = "cl", ["--settings", "{}"]
+        cfg["profiles"].append(claude)
+    elif edit == "invalid_effort":
+        cfg["profiles"][0]["effort"] = "bogus"
+    elif edit == "long_profile_id":
+        cfg["profiles"][0]["id"] = "x" * 121
     else:
-        payload["profiles"][0]["extra_args"] = ["--output-format=text"]
+        cfg["profiles"][0]["extra_args"] = ["--output-format=text"]
     with pytest.raises(ValidationError):
         ExecutionPolicy.model_validate(payload)
 
 
 @pytest.mark.parametrize("adapter", ["codex", "claude"])
-def test_preview_uses_actual_command_builders_and_keeps_arguments_literal(adapter):
+def test_preview_uses_actual_command_builders_and_keeps_arguments_literal(adapter, tmp_path):
     profile = default_profile(adapter).model_copy(
         update={
             "command": "/opt/my cli",
@@ -553,62 +531,332 @@ def test_preview_uses_actual_command_builders_and_keeps_arguments_literal(adapte
             "extra_args": ["--option", "value with spaces"],
         }
     )
-    from shlex import split
-
-    preview = command_preview(profile)
-    fresh, resumed = split(preview["new"]), split(preview["resume"])
+    options = aichiver_adapter_options()
+    fresh_cmd = preview_call(
+        AgentRequest(prompt="hi", cwd=tmp_path, session_mode="new"),
+        profile, "new", tmp_path / "preview", adapter_options=options,
+    )["shell_command"]
+    resumed_cmd = preview_call(
+        AgentRequest(prompt="hi", cwd=tmp_path, session_mode="resume", session_id="{session_id}"),
+        profile, "resume", tmp_path / "preview", adapter_options=options,
+    )["shell_command"]
+    fresh, resumed = split(fresh_cmd), split(resumed_cmd)
     assert fresh[0] == resumed[0] == "/opt/my cli"
     assert fresh[fresh.index("--model") + 1] == "$(literal)"
     assert "value with spaces" in fresh
     assert "{session_id}" not in fresh and "{session_id}" in resumed
 
 
-@pytest.mark.parametrize(("session_mode", "expected"), [("resume", "delta"), ("new", "original task")])
-def test_only_a_continued_provider_session_receives_the_delta_prompt(session_mode, expected, tmp_path):
+@pytest.mark.parametrize(("session_mode", "expect_system"), [("resume", None), ("new", "SYS")])
+def test_only_a_continued_provider_session_omits_matching_system_prompt(session_mode, expect_system, tmp_path):
+    from migagent import system_prompt_digest
+
     policy = default_execution_policy()
-    policy.scenes[Scene.VALIDATION_REPAIR].session_mode = session_mode
+    policy.configuration.scenes[Scene.VALIDATION_REPAIR.value].session_mode = session_mode
     calls = []
 
-    def factory(adapter, context):
-        def run(turn):
-            calls.append(turn)
-            return LLMResult({"action": "submit"}, TurnMetrics(adapter, "m", "max", 0.0), "thread")
-        return SimpleNamespace(run=run)
+    def handler(req, profile, session_id, on_event):
+        calls.append((req, session_id))
+        return ok({"action": "submit"}, session_id="thread")
 
-    turn = request(tmp_path, config=LLMConfig("codex", "default", "max"), continuation="thread",
-                   resume_prompt="delta")
-    SceneExecutor(lambda: policy, adapter_factory=factory).run(
-        Scene.VALIDATION_REPAIR, turn, AdapterContext(environment={}),
-        previous_config=LLMConfig("codex", "default", "max"),
+    turn = request(
+        tmp_path,
+        session_id="thread",
+        scene=Scene.VALIDATION_REPAIR,
+        system_prompt="SYS",
+        previous_system_prompt_hash=system_prompt_digest("SYS"),
+        previous_profile=default_profile("codex", model="default", effort="max"),
     )
-    assert calls[0].prompt.startswith(expected)
-    assert calls[0].continuation == ("thread" if session_mode == "resume" else None)
+    SceneExecutor(lambda: policy, adapter_factory=make_factory(handler)).run(
+        ObjectOutput, turn, AdapterContext(environment={}),
+    )
+    assert calls[0][0].system_prompt == expect_system
+    assert calls[0][0].prompt == "original task"
+    assert calls[0][1] == ("thread" if session_mode == "resume" else None)
 
 
 def test_attempt_callback_observes_the_actual_delta_and_fallback_request(tmp_path):
+    from migagent import system_prompt_digest
+
     policy = policy_with_fallback()
-    policy.scenes[Scene.INITIAL_GENERATION].session_mode = "resume"
+    policy.configuration.scenes[Scene.INITIAL_GENERATION.value].session_mode = "resume"
     sent, recorded = [], []
 
-    def factory(adapter, context):
-        def run(turn):
-            # The request must be recorded before the adapter runs, even if it fails.
-            assert recorded[-1] is turn
-            sent.append(turn)
-            if adapter == "codex":
-                raise LLMError("invalid output", metrics=TurnMetrics(
-                    adapter, turn.config.model, turn.config.effort, 0.0, failure_category="invalid_output",
-                ))
-            return LLMResult({}, TurnMetrics(adapter, turn.config.model, turn.config.effort, 0.0))
-        return SimpleNamespace(run=run)
+    def handler(req, profile, session_id, on_event):
+        assert recorded[-1].turn_request.prompt == req.prompt
+        assert recorded[-1].turn_request.system_prompt == req.system_prompt
+        assert recorded[-1].session_id == session_id
+        sent.append((req.system_prompt, req.prompt, session_id))
+        if profile.adapter == "codex":
+            return fail("output_invalid", "invalid output")
+        return ok()
 
-    SceneExecutor(lambda: policy, adapter_factory=factory).run(
-        Scene.INITIAL_GENERATION,
-        request(tmp_path, continuation="previous-thread", resume_prompt="repair delta"),
-        AdapterContext({}), previous_config=LLMConfig("codex", "old", "max"),
+    SceneExecutor(lambda: policy, adapter_factory=make_factory(handler)).run(
+        ObjectOutput,
+        request(
+            tmp_path,
+            Scene.INITIAL_GENERATION,
+            session_id="previous-thread",
+            system_prompt="SYS",
+            previous_system_prompt_hash=system_prompt_digest("SYS"),
+            previous_profile=default_profile("codex", model="old", effort="max"),
+        ),
+        AdapterContext({}),
         on_attempt=recorded.append,
     )
-    assert recorded == sent and len(sent) == 2
-    assert sent[0].prompt == "repair delta" and sent[0].continuation == "previous-thread"
-    assert sent[1].prompt.startswith("original task") and sent[1].continuation is None
-    assert "Earlier provider conversation history is unavailable" in sent[1].prompt
+    assert len(recorded) == len(sent) == 2
+    assert sent[0] == (None, "original task", "previous-thread")
+    assert sent[1][0] == "SYS" and sent[1][1].startswith("original task") and sent[1][2] is None
+    assert "Earlier provider conversation history is unavailable" in sent[1][1]
+
+
+def test_migagent_hooks_upstream_default_shared_pool_and_call_overrides(tmp_path, backoff):
+    from aichiver.authoring.generation import prompts as authoring_prompts
+    from aichiver.authoring.generation import target_catalog
+    from aichiver.crawl.learning import llm_labels
+
+    assert {
+        "discovery",
+        "review",
+        "initial_generation",
+        "validation_repair",
+        "review_revision",
+        "activation_repair",
+        "manual_repair",
+        "runtime_diagnosis",
+        "package_zero",
+        "manual_labels",
+        "auto_labels",
+    } <= set(DEFAULT_REGISTRY)
+
+    policy = policy_with_fallback(upstream_enabled=True)
+    cfg = policy.configuration
+    assert cfg.upstream.enabled is True
+    assert cfg.concurrency.total is None
+    assert cfg.concurrency.scopes == {"authoring": 5, "labeling": 5}
+
+    http_prof = default_profile("openai_responses").model_copy(update={"id": "http-label"})
+    policy_http = default_execution_policy()
+    policy_http.configuration.profiles.append(http_prof)
+    policy_http.configuration.scenes[Scene.AUTO_LABELS.value].profiles = ["http-label"]
+    ExecutionPolicy.model_validate(policy_http.model_dump(mode="json"))
+    bad_http = policy_http.model_copy(deep=True)
+    bad_http.configuration.scenes[Scene.INITIAL_GENERATION.value].profiles = ["http-label"]
+    with pytest.raises(ValidationError, match="HTTP profile"):
+        ExecutionPolicy.model_validate(bad_http.model_dump(mode="json"))
+
+    calls = []
+
+    def fallback_handler(req, profile, session_id, on_event):
+        calls.append(profile.adapter)
+        if profile.adapter == "codex":
+            return fail("rate_limit", "429")
+        return ok()
+
+    executor = SceneExecutor(
+        lambda: policy,
+        adapter_factory=make_factory(fallback_handler),
+        capacity_root=tmp_path / "cap",
+    )
+    executor.run(ObjectOutput, request(tmp_path), AdapterContext({}))
+    assert calls == ["codex", "claude"]
+    snapshot = {item["upstream_key"]: item for item in executor.capacity.snapshot_upstreams(policy.configuration)}
+    assert snapshot["codex:codex"]["state"] == "cooling"
+    executor.run(ObjectOutput, request(tmp_path), AdapterContext({}))
+    assert calls == ["codex", "claude", "claude"]
+    executor.capacity.reset_upstream("codex:codex")
+    assert {item["upstream_key"]: item for item in executor.capacity.snapshot_upstreams(policy.configuration)}["codex:codex"]["state"] == "healthy"
+
+    policy_with_override = default_execution_policy()
+    policy_with_override.configuration.calls["aichiver.authoring"] = CallOverride(
+        editable={
+            "role": "Custom operator role.",
+            "validation_repair": "Custom validation repair rule.",
+        }
+    )
+    policy_with_override.configuration.calls["discovery"] = CallOverride(
+        system_editable={"instructions": "Custom discovery instructions."}
+    )
+    policy_with_override.configuration.calls["review"] = CallOverride(
+        system_editable={"instructions": "Custom review instructions."}
+    )
+    policy_with_override.configuration.calls["aichiver.page_label"] = CallOverride(
+        editable={"instructions": "Shared label instructions."}
+    )
+    live_cfg = policy_with_override.configuration
+    rendered_authoring = authoring_prompts.authoring_request(
+        cwd=tmp_path,
+        design_principles="P",
+        task_context={"apex_domain": "a.test", "apex_domain_id": 1, "target_package_id": 2, "operation": "create"},
+        policy=live_cfg,
+    )
+    assert rendered_authoring.metadata["migagent_call"]["name"] == "initial_generation"
+    assert (rendered_authoring.system_prompt or "").startswith("Custom operator role.")
+    rendered_validation = authoring_prompts.authoring_request(
+        cwd=tmp_path,
+        design_principles="P",
+        task_context={"apex_domain": "a.test", "apex_domain_id": 1, "target_package_id": 2, "operation": "create"},
+        validation_summary={"error": "boom"},
+        policy=live_cfg,
+    )
+    assert rendered_validation.metadata["migagent_call"]["name"] == "validation_repair"
+    assert (rendered_validation.system_prompt or "").startswith("Custom operator role.")
+    assert rendered_validation.prompt.startswith("Custom validation repair rule.")
+    rendered_p0 = authoring_prompts.authoring_request(
+        cwd=tmp_path,
+        design_principles="P",
+        task_context={"apex_domain": "a.test", "apex_domain_id": 1, "target_package_id": 0, "operation": "repair"},
+        validation_summary={"error": "boom"},
+        policy=live_cfg,
+    )
+    assert rendered_p0.metadata["migagent_call"]["name"] == "package_zero"
+    assert rendered_p0.prompt.startswith("Custom validation repair rule.")
+    rendered_discovery = target_catalog.discovery_request(
+        SimpleNamespace(review_instruction=None, resolution=None), "a.test", cwd=tmp_path,
+        subject_term="t", design_principles="P", package_ids=[], policy=live_cfg,
+    )
+    assert (rendered_discovery.system_prompt or "").startswith("Custom discovery instructions.")
+    rendered_review = authoring_prompts.review_request(
+        cwd=tmp_path, design_principles="P", facts={"ok": True}, package_zero=False, policy=live_cfg
+    )
+    assert (rendered_review.system_prompt or "").startswith("Custom review instructions.")
+    assert llm_labels.MANUAL_LABELS_CALL.render(live_cfg, values={"payload": "{}"})["system_prompt"] == "Shared label instructions."
+    assert llm_labels.MANUAL_LABELS_CALL.render(live_cfg, values={"payload": "{}"})["prompt"] == "{}"
+    assert llm_labels.AUTO_LABELS_CALL.render(live_cfg, values={"payload": "{}"})["system_prompt"] == "Shared label instructions."
+    assert llm_labels.AUTO_LABELS_CALL.render(live_cfg, values={"payload": "{}"})["prompt"] == "{}"
+
+    hook_events: list[str] = []
+
+    class RecordingHook:
+        name = "test_hook"
+
+        def prepare(self, req):
+            hook_events.append(f"prepare:{req.scene}")
+            return req.model_copy(update={"prompt": req.prompt + "\n[hook]"})
+
+        def finish(self, req, res):
+            hook_events.append(f"finish:{res.status}")
+
+    seen: list[str] = []
+    SceneExecutor(
+        default_execution_policy,
+        adapter_factory=make_factory(lambda req, *_: seen.append(req.prompt) or ok()),
+        hooks=[RecordingHook()],
+    ).run(ObjectOutput, request(tmp_path), AdapterContext({}))
+    assert seen[0].endswith("\n[hook]")
+    assert hook_events == ["prepare:initial_generation", "finish:succeeded"]
+
+
+def test_tripped_upstream_zero_attempt_failure_remains_retryable(tmp_path):
+    policy = default_execution_policy(
+        upstream=UpstreamPolicy(
+            enabled=True,
+            max_consecutive_failures=1,
+            initial_delay=10,
+            max_delay=10,
+        )
+    )
+    calls = []
+
+    def handler(req, profile, session_id, on_event):
+        calls.append(profile.id)
+        return fail("rate_limit", "429")
+
+    executor = SceneExecutor(
+        lambda: policy,
+        adapter_factory=make_factory(handler),
+        capacity_root=tmp_path / "cap",
+    )
+    with pytest.raises(LLMError) as first:
+        executor.run(ObjectOutput, request(tmp_path), AdapterContext({}))
+    assert len(calls) == 1
+    assert first.value.retryable is True
+
+    with pytest.raises(LLMError, match="max consecutive failures") as second:
+        executor.run(ObjectOutput, request(tmp_path), AdapterContext({}))
+    assert len(calls) == 1
+    assert second.value.metrics is None
+    assert second.value.retryable is True
+
+
+def test_scene_executor_supports_skip_default_output_and_propagates_human_pause(tmp_path):
+    from migagent import RunAwaitingHuman
+
+    from aichiver.authoring.generation.terminal import DiscoveryEnvelope, ReviewEnvelope
+
+    # 1. Skip on discovery returns validated DiscoveryEnvelope with zero adapter calls.
+    policy = default_execution_policy()
+    policy.configuration.scenes[Scene.DISCOVERY.value].profiles = ["skip"]
+    invoked = []
+    executor = SceneExecutor(lambda: policy, adapter_factory=make_factory(lambda *a: invoked.append(a) or ok()))
+    res = executor.run(
+        DiscoveryEnvelope,
+        request(tmp_path, Scene.DISCOVERY, model=DiscoveryEnvelope, prompt="select target"),
+        AdapterContext({}),
+    )
+    assert invoked == []
+    assert res.value.action == "create"
+    assert res.metrics.adapter == "skip"
+    assert res.metrics.model_invoked is False
+
+    # 2. Human on review propagates RunAwaitingHuman cleanly (not wrapped in LLMError).
+    assert policy.review_is_human() is True
+    with pytest.raises(RunAwaitingHuman) as paused:
+        executor.run(
+            ReviewEnvelope,
+            request(tmp_path, Scene.REVIEW, model=ReviewEnvelope, prompt="review candidate"),
+            AdapterContext({}),
+        )
+    assert paused.value.scene == "review"
+    assert paused.value.revision == 1
+
+
+def test_bind_run_root_syncs_storage_mode_and_stdio_log_policy(tmp_path):
+    executor = SceneExecutor(default_execution_policy)
+    assert executor.runner.storage_mode == "full"
+    assert executor.runner.adapter_options.persist_stdio_logs is None
+
+    store = executor.bind_run_root(tmp_path / "runs")
+    assert executor.runner.run_store is store
+    assert executor.runner.run_root == (tmp_path / "runs").resolve()
+    assert executor.runner.storage_mode == "native_ref"
+    assert executor.runner.adapter_options.persist_stdio_logs is False
+
+    full_store = executor.bind_run_root(tmp_path / "runs", storage_mode="full")
+    assert executor.runner.run_store is full_store
+    assert executor.runner.storage_mode == "full"
+    assert executor.runner.adapter_options.persist_stdio_logs is None
+
+
+def test_forked_executor_closes_and_drains_without_closing_parent_runner(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    started, release = Event(), Event()
+
+    def handler(req, profile, session_id, on_event):
+        del req, profile, session_id, on_event
+        started.set()
+        assert release.wait(3)
+        return ok()
+
+    parent = SceneExecutor(default_execution_policy, adapter_factory=make_factory(handler))
+    child = parent.fork()
+    assert child.runner is not parent.runner
+    assert child.runner.run_store is parent.runner.run_store
+    assert child.capacity is parent.capacity
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        in_flight = pool.submit(child.run, ObjectOutput, request(tmp_path), AdapterContext({}))
+        try:
+            assert started.wait(3)
+            closing = pool.submit(child.close, 5.0, cancel_running=True)
+            assert not closing.done()
+        finally:
+            release.set()
+        assert in_flight.result(timeout=3).value.model_dump() == {}
+        assert closing.result(timeout=3) is True
+
+    with pytest.raises(RuntimeError, match="closed"):
+        child.run(ObjectOutput, request(tmp_path), AdapterContext({}))
+    assert parent.run(ObjectOutput, request(tmp_path), AdapterContext({})).value.model_dump() == {}

@@ -18,7 +18,7 @@ def notes_api(tmp_path):
     shared.write_text("Original notes\n", encoding="utf-8")
     owner = AuthoringService(
         session_scope=lambda: pytest.fail("notes review must not use the database"),
-        exports=None, selection_root=tmp_path / "selection", run_root=tmp_path / "runs",
+        exports=None, run_root=tmp_path / "runs",
         authoring_cgroup_root=tmp_path / "cgroup", direct_capabilities=None, executor=None,
         authoring_subject=None, preflight={"status": "not_ready"},
     )

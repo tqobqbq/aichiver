@@ -31,12 +31,10 @@ def test_global_job_totals_are_not_the_limited_detail_sample():
         "jobs": [{"state": "queued"}], "job_counts": {"queued": 700, "generating": 10},
         "execution_counts": {"queued": 705, "running": 5},
         "executions": [{"phase": "authoring", "state": "running", "count": 5}],
-        "scheduler": {"registered_tail": 900, "completed_cursor": 190},
     }})
     assert result["jobs"] == {"queued": 700, "generating": 10}
     assert result["execution_counts"] == {"queued": 705, "running": 5}
     assert result["executions"] == [{"phase": "authoring", "state": "running", "count": 5}]
-    assert result["scheduler"] == {"registered_tail": 900, "completed_cursor": 190}
 
 
 def test_stopped_service_reports_retained_work_without_false_runtime_alarms(tmp_path):
@@ -109,3 +107,66 @@ def test_diagnostics_keep_partial_records_for_next_sample_without_duplicate_even
     assert diagnostic_sample(tmp_path, state, now, source=source)["records"] == 0
     with gzip.open(next((tmp_path / "runtime-diagnostics").glob("*.gz")), "rt") as stream:
         assert [json.loads(line)["category"] for line in stream] == ["timeout", "cancelled"]
+
+
+def test_v8_learning_and_lane_metrics_extracted_and_reported(tmp_path):
+    sample = {
+        "at": "2026-11-26T03:00:00+00:00",
+        "collector_seconds": 0.1,
+        "api": {
+            "readiness": {
+                "data": {
+                    "execution_readiness": {"status": "ready", "reasons": []},
+                    "runtime": {
+                        "console_only": False,
+                        "package_runtime": {"active_count": 2},
+                        "coordinator": {
+                            "frontier": {
+                                "scan_cursor": 10,
+                                "new_lane": {"queue_size": 7, "in_flight_count": 2, "exhausted": False},
+                                "recrawl_lane": {"queue_size": 3, "in_flight_count": 1},
+                            }
+                        },
+                        "learning": {
+                            "state": "ready",
+                            "model": {
+                                "labels": 42,
+                                "reference_pages": 2000,
+                                "reference_mode": "bootstrap",
+                                "sparse_active": True,
+                                "meta_model": "linear",
+                            },
+                            "sampling": {
+                                "state": "ready",
+                                "current_rate": 0.01,
+                                "warm_selected": 42,
+                                "warm_labels": 80,
+                                "pending_labels": 4,
+                                "active_labels": 2,
+                                "counts": {"label_failures": 1, "dropped_full": 3},
+                            },
+                            "frontier_decisions": {"trusted": 10, "pruned": 50},
+                            "keyword_matcher": {
+                                "tier_a_count": 2,
+                                "tier_b_count": 5,
+                                "learned_negative_count": 1,
+                                "decision_count": 0,
+                            },
+                        },
+                    },
+                }
+            }
+        },
+        "host": {"service": {"ActiveState": "active"}, "disk_free_bytes": 20 * 1024**3},
+        "database": {"job_counts": {}, "execution_counts": {}, "labels": [], "captures_120s": capture_summary([], truncated=False)},
+    }
+    sample["metrics"] = metrics(sample)
+    assert sample["metrics"]["queue_size"] == 10
+    assert sample["metrics"]["page_model"]["reference_mode"] == "bootstrap"
+    assert sample["metrics"]["keyword_matcher"]["tier_a_count"] == 2
+    write_latest_report(tmp_path, sample)
+    report = (tmp_path / "LATEST.md").read_text()
+    assert "| 执行 / 学习 / 标注 | ready / ready / ready |" in report
+    assert "bootstrap / 42 / 2000 / True / linear" in report
+    assert "7|2 / 3|1" in report
+    assert any("满载丢弃 3 页" in item for item in sample["observations"])

@@ -28,6 +28,7 @@ def test_every_generated_key_is_an_explicit_by_default_identity() -> None:
         "full_domains.id",
         "get_urls.id",
         "authoring_workflows.id",
+        "llm_jobs.id",
         "llm_conversations.id",
         "llm_conversation_messages.id",
         "post_urls.id",

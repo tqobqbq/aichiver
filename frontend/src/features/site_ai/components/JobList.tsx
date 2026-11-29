@@ -5,7 +5,7 @@ import { RecordIdentity, RecordTable } from '@/shared/components/RecordTable';
 import type { RecordList } from '@/shared/lib/recordList';
 import { statusTone } from '@/shared/lib/status';
 import { SpaLink } from '@/shared/lib/navigation';
-import { conversationHref } from '@/features/conversations/format';
+import { conversationHref } from '@/features/llm/Page';
 
 export const JobList = ({ list, selectedJobId, onSelect, toolbar, searchBy }: {
   list: RecordList<SiteAiJob>;

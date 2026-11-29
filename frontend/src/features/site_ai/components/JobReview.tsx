@@ -1,7 +1,6 @@
-import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { siteAiApi, siteAiKeys } from '../api';
-import type { SiteAiApexBinding, SiteAiJob, SiteAiReviewAction } from '../types';
+import type { SiteAiApexBinding, SiteAiJob } from '../types';
 import { nextContentOffset } from '../pages';
 import { CandidateChanges, useCandidateChanges } from './CandidateChanges';
 import { CandidatePreview } from './CandidatePreview';
@@ -9,13 +8,7 @@ import { JsonBlock, PageSection, QueryState, StatusBadge } from '@/shared/compon
 import { formatBytes } from '@/shared/lib/format';
 import { useToast } from '@/shared/lib/toast';
 import { SpaLink } from '@/shared/lib/navigation';
-import { conversationHref } from '@/features/conversations/format';
-
-const RECEIPT_TITLES: Record<SiteAiReviewAction, string> = {
-  modify: 'Modification queued',
-  reject: 'Candidate rejected',
-  accept: 'Acceptance queued',
-};
+import { conversationHref } from '@/features/llm/Page';
 
 const bindingSource = ({ from_package_id: from }: SiteAiApexBinding) =>
   from === 0 ? '当前使用 package 0' : `从 package ${from} 迁移，需人工审核`;
@@ -36,7 +29,6 @@ const ApexBindings = ({ bindings }: { bindings: SiteAiApexBinding[] }) => (
 export const JobReview = ({ job }: { job: SiteAiJob }) => {
   const queryClient = useQueryClient();
   const { pushError, pushToast } = useToast();
-  const [reviewInstruction, setReviewInstruction] = useState('');
   const candidateCommitOid = job.candidate_commit_oid;
   const diagnostics = useQuery({
     queryKey: [...siteAiKeys.job(job.job_id), 'diagnostics', job],
@@ -48,21 +40,6 @@ export const JobReview = ({ job }: { job: SiteAiJob }) => {
   const changes = useCandidateChanges(job);
   const { diffContent, readError } = changes;
   const refresh = () => queryClient.invalidateQueries({ queryKey: siteAiKeys.jobs });
-  const reviewJob = useMutation({
-    mutationFn: ({ action }: { action: SiteAiReviewAction }) => siteAiApi.reviewJob(
-      job.job_id,
-      action,
-      candidateCommitOid!,
-      job.claim_epoch,
-      action === 'modify' ? reviewInstruction.trim() : undefined,
-    ),
-    onSuccess: (receipt, variables) => {
-      setReviewInstruction('');
-      pushToast({ kind: 'success', title: `${RECEIPT_TITLES[variables.action]} for workflow #${receipt.job_id}` });
-      void refresh();
-    },
-    onError: (error) => pushError('Review action failed', error),
-  });
   const cancelJob = useMutation({
     mutationFn: () => siteAiApi.cancelJob(job.job_id),
     onSuccess: (receipt) => {
@@ -82,12 +59,14 @@ export const JobReview = ({ job }: { job: SiteAiJob }) => {
   const allowed = new Set(job.allowed_actions);
   const paused = job.execution_paused || diagnostics.data?.execution_paused;
   const evidence = diagnostics.data?.review_evidence;
+  const needsHumanDecision = (job.state === 'awaiting_review' && job.review_owner === 'human') || job.state === 'awaiting_human';
+  const convUrl = conversationHref(job.conversation_id);
 
   return (
-    <PageSection title={`Workflow #${job.job_id}`} actions={<><a href={`#review-decision-${job.job_id}`}>审核决定</a><SpaLink href={conversationHref(job.conversation_id)}>查看完整对话</SpaLink><StatusBadge status={job.state} /></>}>
+    <PageSection title={`Workflow #${job.job_id}`} actions={<><SpaLink href={convUrl}>查看完整对话</SpaLink><StatusBadge status={job.state} /></>}>
       <div className="review-summary">
         <strong>{evidence?.submission?.task_context?.apex_domain ?? `Package ${job.target_package_id ?? '待选择'}`}</strong>
-        <p>{job.state === 'awaiting_review' ? '候选已生成，等待审核发布' : job.execution_paused && ['generating', 'validating'].includes(job.state) ? '任务已中断；数据库保留上次执行阶段' : job.state}</p>
+        <p>{job.state === 'awaiting_review' ? '候选已生成，等待审核发布' : job.state === 'awaiting_human' ? '等待人工提交调用点决策' : job.execution_paused && ['generating', 'validating'].includes(job.state) ? '任务已中断；数据库保留上次执行阶段' : job.state}</p>
         <small>候选版本 <code>{candidateCommitOid?.slice(0, 12) ?? '尚未提交'}</code> · {job.apex_bindings.length} 个附加主域绑定</small>
       </div>
       {job.review_owner === 'automatic' ? <p role="status">Automatic review in progress.</p> : null}
@@ -123,20 +102,19 @@ export const JobReview = ({ job }: { job: SiteAiJob }) => {
       </dl>
       {candidateCommitOid ? <CandidateChanges changes={changes} /> : null}
       <fieldset id={`review-decision-${job.job_id}`} className="site-ai-review-actions review-decision" disabled={Boolean(paused)}>
-        <legend>审核决定</legend>
-        {paused && <p className="notice">执行已暂停，审核动作暂不可用。浏览代码与证据不受影响。</p>}
-        {allowed.has('modify') ? <label className="field grow"><span>Modification instruction</span><textarea rows={4} placeholder="描述需要修改的行为、验收条件及发现的证据。" value={reviewInstruction} onChange={(event) => setReviewInstruction(event.target.value)} /></label> : null}
-        {allowed.has('modify') ? <button type="button" disabled={reviewJob.isPending || !reviewInstruction.trim()} onClick={() => reviewJob.mutate({ action: 'modify' })}>Request changes</button> : null}
-        {allowed.has('reject') ? <button className="secondary" type="button" disabled={reviewJob.isPending} onClick={() => window.confirm('Reject this candidate?') && reviewJob.mutate({ action: 'reject' })}>Reject</button> : null}
-        {allowed.has('accept') ? <button type="button" disabled={reviewJob.isPending || Boolean(readError)} onClick={() => window.confirm('Accept this candidate and begin publication?') && reviewJob.mutate({ action: 'accept' })}>Accept</button> : null}
+        <legend>流程控制与审核入口</legend>
+        {paused && <p className="notice">执行已暂停，审核与控制动作暂不可用。浏览代码与证据不受影响。</p>}
+        {needsHumanDecision && !paused ? (
+          <SpaLink href={convUrl} className="button primary">前往对话提交决定</SpaLink>
+        ) : null}
         {allowed.has('cancel') ? <button className="secondary" type="button" disabled={cancelJob.isPending} onClick={() => cancelJob.mutate()}>Cancel</button> : null}
         {allowed.has('resume') ? <button type="button" lang="zh-CN" disabled={resumeJob.isPending} onClick={() => resumeJob.mutate()}>{job.operation === 'select' ? '重新排队' : '继续恢复'}</button> : null}
       </fieldset>
-      {allowed.has('accept') && readError ? <p role="status">Resolve candidate read errors before accepting.</p> : null}
-      {allowed.has('accept') && !readError && (!diffContent.value || nextContentOffset(diffContent.value) !== undefined) ? (
+      {readError ? <p role="status">Candidate source read failed; retry before deciding.</p> : null}
+      {needsHumanDecision && !readError && candidateCommitOid && (!diffContent.value || nextContentOffset(diffContent.value) !== undefined) ? (
         <p role="status">{diffContent.value
-          ? `${formatBytes(diffContent.value.total_bytes - diffContent.value.content_bytes)} of this diff has not been loaded. You can accept the candidate now or load the remaining changes.`
-          : 'The diff has not been loaded. You can accept the candidate or wait to review the changes.'}</p>
+          ? `${formatBytes(diffContent.value.total_bytes - diffContent.value.content_bytes)} of this diff has not been loaded.`
+          : 'The diff has not been loaded yet.'}</p>
       ) : null}
     </PageSection>
   );

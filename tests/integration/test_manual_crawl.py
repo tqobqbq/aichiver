@@ -8,12 +8,12 @@ from time import sleep
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
+from migagent import default_profile
 import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from aichiver.app import build_app_resources, create_serve_application
-from aichiver.authoring.llm import LLMConfig
 from aichiver.authoring.execution_policy import default_execution_policy
 from aichiver.config import Settings, get_settings
 from aichiver.db.bootstrap import bootstrap_database
@@ -33,7 +33,7 @@ from aichiver.url_identity import path_digest
 class _UnusedAuthoring:
     """Only LLM construction is replaced; all scheduling and Cells stay real."""
 
-    llm_config = LLMConfig("codex", "unused-test-model", "low")
+    llm_config = default_profile("codex", model="unused-test-model", effort="low")
 
     def __init__(self, audit_root: Path) -> None:
         self.audit_root = audit_root

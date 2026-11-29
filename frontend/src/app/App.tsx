@@ -1,26 +1,24 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useIsFetching, useQueryClient } from '@tanstack/react-query';
-import { Archive, BarChart3, Bot, Braces, CheckSquare, Gauge, MessageSquare, Moon, RefreshCw, Sun, Settings2 } from 'lucide-react';
+import { Archive, BarChart3, Bot, Braces, CheckSquare, Gauge, MessageSquare, Moon, RefreshCw, Sun } from 'lucide-react';
 import { ArchivePage } from '@/features/archive/Page';
 import { CrawlPage } from '@/features/crawl/Page';
+import { LLMPage } from '@/features/llm/Page';
 import { OperatorDashboard } from '@/features/overview/OperatorDashboard';
 import { ReviewPage } from '@/features/review/Page';
 import { SiteAiWorkspace } from '@/features/site_ai/Workspace';
-import { LLMConfigurationPage } from '@/features/llm_config/Page';
 import '@/shared/api/refresh';
 import { navigate, SpaLink, usePathname } from '@/shared/lib/navigation';
 import { useTheme } from '@/shared/lib/theme';
 
 const AUTO_REFRESH_MS = 30_000;
-const ConversationsPage = lazy(() => import('@/features/conversations/Page').then(module => ({ default: module.ConversationsPage })));
 const ROUTES = [
   { path: '/overview', label: 'Overview', icon: Gauge, page: <OperatorDashboard /> },
   { path: '/archive', label: 'Archive', icon: Archive, page: <ArchivePage /> },
   { path: '/crawl', label: 'Crawl', icon: Bot, page: <CrawlPage /> },
   { path: '/site-ai', label: 'Site AI', icon: Braces, page: <SiteAiWorkspace /> },
-  { path: '/conversations', label: 'LLM 对话', icon: MessageSquare, page: <ConversationsPage /> },
   { path: '/review', label: 'Review', icon: CheckSquare, page: <ReviewPage /> },
-  { path: '/llm-config', label: 'LLM 配置', icon: Settings2, page: <LLMConfigurationPage /> },
+  { path: '/llm', label: 'LLM', icon: MessageSquare, page: <LLMPage /> },
 ] as const;
 
 type AppRoute = (typeof ROUTES)[number];
@@ -76,14 +74,14 @@ const AppShell = ({ route, children }: { route: AppRoute; children: ReactNode })
         <nav aria-label="Primary navigation">
           {ROUTES.map(({ path, label, icon: Icon }) => (
             <SpaLink key={path} href={path} aria-current={route.path === path ? 'page' : undefined}>
-              <Icon size={18} aria-hidden="true" /><span lang={path === '/llm-config' || path === '/conversations' ? 'zh-CN' : undefined}>{label}</span>
+              <Icon size={18} aria-hidden="true" /><span>{label}</span>
             </SpaLink>
           ))}
         </nav>
       </aside>
       <div className="app-main">
         <header className="app-header">
-          <div><p className="eyebrow">Operator Console</p><h1 tabIndex={-1} lang={route.path === '/llm-config' || route.path === '/conversations' ? 'zh-CN' : undefined}>{route.label}</h1></div>
+          <div><p className="eyebrow">Operator Console</p><h1 tabIndex={-1}>{route.label}</h1></div>
           <div className="header-tools">
             <span className="timestamp" title="Last successful live refresh; counts show when the backend measured them">{isFetching ? 'Refreshing' : fetchedAt?.path === window.location.pathname ? `Live ${fetchedAt.time.toLocaleTimeString()}` : 'Live not refreshed'}</span>
             <label className="toggle compact" title="Re-read live facts every 30 seconds"><input type="checkbox" checked={autoRefresh} onChange={(event) => setAutoRefresh(event.target.checked)} /><span>Auto refresh</span></label>
@@ -103,8 +101,8 @@ export const App = () => {
   const pathname = usePathname();
   const route = routeForPath(pathname);
   useEffect(() => {
-    if (pathname !== route.path && route.path !== '/conversations') navigate(route.path, { replace: true });
+    if (pathname !== route.path && route.path !== '/llm') navigate(route.path, { replace: true });
     document.title = `${route.label} · Aichiver`;
   }, [pathname, route.path, route.label]);
-  return <AppShell route={route}><Suspense fallback={<div className="state">Loading</div>}>{route.page}</Suspense></AppShell>;
+  return <AppShell route={route}>{route.page}</AppShell>;
 };

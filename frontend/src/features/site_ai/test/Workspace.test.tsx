@@ -333,23 +333,21 @@ describe('fresh Site-AI workspace', () => {
     for (const name of ['Accept', 'Reject', 'Request changes']) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument();
   });
 
-  it('opens human actions after automatic review reaches the revision limit', async () => {
+  it('opens human decision link after automatic review reaches the revision limit', async () => {
     mockApi({ jobs: [job({ state: 'awaiting_review', review_owner: 'human', manual_review_required: true, review_rounds: 2, candidate_commit_oid: 'a'.repeat(40), allowed_actions: ['accept', 'reject', 'modify', 'cancel'] })] });
     renderWorkspace();
     expect(await screen.findByText('自动审核已达到返修上限，已转人工审核。')).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Accept' })).toBeEnabled();
+    const link = screen.getByRole('link', { name: '前往对话提交决定' });
+    expect(link).toHaveAttribute('href', '/llm/conversations/3');
     expect(screen.queryByText('Automatic review in progress.')).not.toBeInTheDocument();
   });
 
-  it('clears modification instructions when the selected job changes', async () => {
-    const review = job({ state: 'awaiting_review', review_owner: 'human', candidate_commit_oid: 'a'.repeat(40), allowed_actions: ['modify'] });
-    mockApi({ jobs: [review, { ...review, job_id: 8 }] });
+  it('points awaiting_human jobs to the unified conversation decision page', async () => {
+    const waiting = job({ job_id: 8, conversation_id: 9, operation: 'select', target_package_id: null, state: 'awaiting_human', review_owner: null, candidate_commit_oid: null, allowed_actions: ['cancel'] });
+    mockApi({ jobs: [waiting] });
     renderWorkspace();
-    const user = userEvent.setup();
-    await user.type(await screen.findByLabelText('Modification instruction'), 'Only for job 7');
-    await user.click(screen.getByRole('button', { name: /#8 · repair/ }));
-    expect(screen.getByLabelText('Modification instruction')).toHaveValue('');
-    expect(screen.getByRole('button', { name: 'Request changes' })).toBeDisabled();
+    expect(await screen.findByText('等待人工提交调用点决策')).toBeVisible();
+    expect(screen.getByRole('link', { name: '前往对话提交决定' })).toHaveAttribute('href', '/llm/conversations/9');
   });
 
   it('falls back to a live job and removes deleted job diagnostics', async () => {
@@ -444,7 +442,7 @@ it('opens the human review inbox and disables execution while retaining revision
   expect(await screen.findByText('Retains archived revisions.')).toBeVisible();
   expect(screen.getByText('宿主验证通过')).toBeVisible();
   expect(screen.getByText(/提交后的再次调用/)).toBeVisible();
-  expect(screen.getByRole('button', { name: 'Accept' })).toBeDisabled();
-  expect(screen.getByRole('button', { name: 'Request changes' })).toBeDisabled();
-  expect(screen.getByRole('link', { name: '查看完整对话' })).toBeEnabled();
+  expect(screen.getByText(/执行已暂停，审核与控制动作暂不可用/)).toBeVisible();
+  expect(screen.queryByRole('link', { name: '前往对话提交决定' })).not.toBeInTheDocument();
+  expect(screen.getByRole('link', { name: '查看完整对话' })).toHaveAttribute('href', '/llm/conversations/3');
 });

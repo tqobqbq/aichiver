@@ -112,8 +112,10 @@ export interface TermCandidate {
   positive_rate: number | null;
   positive_hosts?: number;
   negative_hits?: number;
+  negative_exposure?: number;
+  negative_rate?: number | null;
   negative_hosts?: number;
-  /** Reference pages containing the term; counted once the term has enough positive hits, and no further than the gate needs. */
+  /** Matching reference hosts, counted only as far as the gate needs. */
   reference_hits: number | null;
   reference_pages: number;
   lift: number | null;

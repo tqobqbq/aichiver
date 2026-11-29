@@ -10,10 +10,20 @@ from typing import TYPE_CHECKING
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
-from aichiver.authoring.conversations import ConversationAudit
-from aichiver.authoring.state import OP_SELECT, STATE_AWAITING_REVIEW, TERMINAL_JOB_STATES, UNFINISHED_JOB_STATES
+from aichiver.authoring.state import (
+    OP_SELECT,
+    STATE_AWAITING_REVIEW,
+    TERMINAL_JOB_STATES,
+    UNFINISHED_JOB_STATES,
+)
 from aichiver.db.apex_identity import apex_hostnames
-from aichiver.db.models import ApexDomain, LlmConversation, LlmConversationMessage, AuthoringWorkflow, SiteAiPackage
+from aichiver.db.models import (
+    ApexDomain,
+    AuthoringWorkflow,
+    LlmConversation,
+    LlmConversationMessage,
+    SiteAiPackage,
+)
 from aichiver.packages.console.queries import RowPage
 
 if TYPE_CHECKING:
@@ -49,13 +59,8 @@ def conversation_messages(
     db: Session, conversation_id: int, *, before_id: int | None = None, limit: int = 50,
 ) -> RowPage[dict[str, object]]:
     require_conversation(db, conversation_id)
-    query = select(LlmConversationMessage).where(LlmConversationMessage.conversation_id == conversation_id)
-    if before_id is not None:
-        query = query.where(LlmConversationMessage.id < before_id)
-    rows = list(db.scalars(query.order_by(LlmConversationMessage.id.desc()).limit(limit + 1)))
-    more = len(rows) > limit
-    rows = rows[:limit]
-    return RowPage(rows=[_message(row) for row in reversed(rows)], has_more=more, next_id=rows[-1].id if more else None)
+    rows, cursor = LlmConversationMessage.page(db, conversation_id, before_id=before_id, limit=limit)
+    return RowPage(rows=[_message(row) for row in rows], has_more=cursor is not None, next_id=cursor)
 
 
 def _summary(
@@ -109,7 +114,7 @@ def list_conversations(
     rows = db.execute(query.order_by(AuthoringWorkflow.id.desc()).limit(limit + 1)).all()
     more = len(rows) > limit
     rows = rows[:limit]
-    audit = ConversationAudit(service.audit_root)
+    audit = service.conversation_audit
     sessions = defaultdict(list)
     for session in audit.sessions((job.id for _, job, _, _ in rows), details=False):
         sessions[session["job_id"]].append(session)
@@ -134,7 +139,7 @@ def conversation_detail(db: Session, service: SiteAiConsoleService, conversation
     if not jobs:
         raise LookupError("conversation has no execution")
     latest = jobs[-1]
-    audit = ConversationAudit(service.audit_root)
+    audit = service.conversation_audit
     sessions = audit.sessions(job.id for job in jobs)
     payloads = _job_payloads(db, service, jobs)
     can_send, reason = True, None

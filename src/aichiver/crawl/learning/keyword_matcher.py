@@ -86,7 +86,8 @@ class TopicKeywordMatcherRuntime:
             return
         with self._lock:
             prepared = prepare_text(text, self._term_evidence.parameters.observation_chars)
-            self._term_evidence.observe_background(prepared, apex_key=apex_key)
+            if self._term_evidence.observe_background(prepared, apex_key=apex_key):
+                self._publish()
 
     def observe_term_label(self, text: str, label: str, *, apex_key: int | None = None) -> None:
         """First persisted categorical label for a capture (both positive AND irrelevant!)."""

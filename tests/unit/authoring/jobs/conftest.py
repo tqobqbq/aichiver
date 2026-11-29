@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from threading import Lock
 import pytest
+from tests.helpers.llm import workflow_executor
 from sqlalchemy import JSON, create_engine, text
 from sqlalchemy.orm import sessionmaker
 from aichiver.db.models import (
@@ -11,7 +12,7 @@ from aichiver.db.models import (
     ApexDomain,
     ApexBlacklistEntry,
     CrawlPlan,
-    AuthoringWorkflow, LlmJob, LlmSchedulerState,
+    AuthoringWorkflow, LlmJob,
     LlmConversation,
     LlmConversationMessage,
     SiteAiPackage,
@@ -86,6 +87,10 @@ class Runtime:
 
 
 class Generator:
+    @staticmethod
+    def design_principles():
+        return "test design principles"
+
     def __init__(self, session_factory, runtime):
         self.session_factory = session_factory
         self.runtime = runtime
@@ -101,14 +106,19 @@ class Generator:
     def generation_conversation(self, job, *, cancel_event=None):
         yield
 
-    def select_target(self, job, *, deadline_monotonic=None, cancel_event=None):
+    def select_target(self, job, *, deadline_monotonic=None, cancel_event=None, run_id=None):
+        del run_id
         self.discovery.append((job.job_id, deadline_monotonic))
         return self.target
 
     def cancel(self, job_id):
         pass
 
-    def record_validation(self, commit_oid, outcome):
+    def active_run_id(self):
+        return None
+
+    def record_validation(self, commit_oid, outcome, *, run_id=None):
+        del run_id
         self.validations.append((commit_oid, outcome))
 
     def record_submission(self, commit_oid, submission):
@@ -141,7 +151,7 @@ def workflow(tmp_path, monkeypatch):
         SiteAiPackage,
         ApexDomain,
     ApexBlacklistEntry,
-        AuthoringWorkflow, LlmJob, LlmSchedulerState,
+        AuthoringWorkflow, LlmJob,
         LlmConversation,
         LlmConversationMessage,
         CrawlPlan,
@@ -166,7 +176,6 @@ def workflow(tmp_path, monkeypatch):
     repository.delete_refs(ref for ref, _ in repository.job_claim_refs(0))
     repository.retain_revision(1, initial)
     with sessions() as db:
-        db.add(LlmSchedulerState(id=1))
         db.add_all(
             [
                 SiteAiPackage(id=0),
@@ -187,6 +196,7 @@ def workflow(tmp_path, monkeypatch):
         db.commit()
     runtime = Runtime(sessions)
     generator = Generator(sessions, runtime)
+    generator.executor = workflow_executor(tmp_path / "runs")
     generator.audit_root = tmp_path / "audit"
     service = WorkflowService(
         session_scope=sessions,

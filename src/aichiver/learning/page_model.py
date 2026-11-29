@@ -12,8 +12,7 @@ Architecture:
      smoothly with the linear dual-view logit so tail percentiles stay strictly monotonic.
   4. Online self-bootstrapping reservoir (default) or optional bootstrap reference sample:
      tracks standardization moments and aligned reference logits for ``percentile``.
-  5. Safe IPW prior-shift calibration on unbiased arms (``random``/``audit``), clamped to
-     ``[-5.0, 0.0]`` so active-arm positive oversampling cannot inflate predicted probabilities.
+  5. Intercept calibration from predictions made before independently sampled labels arrived.
 """
 
 from __future__ import annotations
@@ -28,12 +27,13 @@ import random
 
 import numpy as np
 from scipy import sparse as sp
-from scipy.optimize import minimize
+from scipy.optimize import brentq, minimize, minimize_scalar
 import xxhash
 
 from aichiver.infra.durable_fs import atomic_replace_bytes
+from aichiver.keyword_matcher import KeywordMatcherSnapshot
 from aichiver.learning.reference import ReferenceSample
-from aichiver.learning.topic.features import SCALAR_FEATURE_COUNT
+from aichiver.learning.topic.features import SCALAR_FEATURE_COUNT, features_from_readable_text
 from aichiver.learning.topic.term_proposals import sparse_lexical_tokens
 
 ENCODER_TEXT_CHARS = 24_000
@@ -41,11 +41,10 @@ ENCODER_WINDOW_LIMIT = 8_000
 SPARSE_DIM = 32_768
 SPARSE_MAX_CHARS = 4_096
 MAX_LABEL_BUFFER = 4_000
-CHECKPOINT_VERSION = 3
+CHECKPOINT_VERSION = 4
 CENSUS_BLOCK_LABELS = 200
 CENSUS_STATUS_BLOCKS = 25
-_CENSUS_FIELDS = ("labels", "positives", "expected", "flagged", "flagged_positives", "log_loss")
-_UNBIASED_ARMS = ("random", "audit")
+_CENSUS_FIELDS = ("labels", "positives", "expected", "flagged", "flagged_positives", "weighted_loss", "weight")
 _RESERVOIR_MILESTONES = frozenset((16, 64, 256, 512, 1024))
 
 
@@ -85,27 +84,45 @@ class PageEncoder:
         return self.embed([text])[0]
 
 
+def _sparse_windowed_text(text: str, max_chars: int) -> str:
+    """Keep full text up to max_chars; spread 4 uniform windows over longer pages (up to 24k)."""
+    if len(text) <= max_chars:
+        return text
+    bounded = text[:ENCODER_TEXT_CHARS]
+    n = len(bounded)
+    w = max(1, max_chars // 4)
+    if n <= 4 * w:
+        return bounded[:max_chars]
+    starts = (0, (n - w) // 3, 2 * (n - w) // 3, n - w)
+    return "\n".join(bounded[s : s + w] for s in starts)
+
+
 def fast_sparse_hash(
     text: str,
     *,
     confirmed_terms: tuple[str, ...] = (),
     max_chars: int = SPARSE_MAX_CHARS,
 ) -> dict[int, float]:
-    """L2-normalized signed xxhash sparse vector over char 3-grams + adaptive lexical tokens."""
-    bounded = text[:max_chars]
+    """L2-normalized signed xxhash over 4-window stride-1 char 3-grams + adaptive tokens (log1p TF)."""
+    bounded = _sparse_windowed_text(text, max_chars)
     if not bounded:
         return {}
     counts: dict[int, float] = {}
     mask = SPARSE_DIM - 1
     n = len(bounded)
-    for i in range(0, n - 2, 2):
-        h = xxhash.xxh32_intdigest(bounded[i : i + 3])
-        idx = h & mask
-        counts[idx] = counts.get(idx, 0.0) + (1.0 if (h & 0x80000000) else -1.0)
-    for tok in sparse_lexical_tokens(bounded, confirmed_terms=confirmed_terms, max_chars=max_chars):
-        h = xxhash.xxh32_intdigest(f"t:{tok}")
-        idx = h & mask
-        counts[idx] = counts.get(idx, 0.0) + (2.0 if (h & 0x80000000) else -2.0)
+    if n >= 3:
+        for gram, tf in Counter(bounded[i : i + 3] for i in range(n - 2)).items():
+            h = xxhash.xxh32_intdigest(gram)
+            idx = h & mask
+            w = math.log1p(tf)
+            counts[idx] = counts.get(idx, 0.0) + (w if (h & 0x80000000) else -w)
+    toks = sparse_lexical_tokens(bounded, confirmed_terms=confirmed_terms, max_chars=len(bounded))
+    if toks:
+        for tok, tf in Counter(toks).items():
+            h = xxhash.xxh32_intdigest(f"t:{tok}")
+            idx = h & mask
+            w = 2.0 * math.log1p(tf)
+            counts[idx] = counts.get(idx, 0.0) + (w if (h & 0x80000000) else -w)
     norm_sq = sum(v * v for v in counts.values())
     if norm_sq <= 0.0:
         return {}
@@ -141,21 +158,21 @@ class LabelCensus:
         self.arms = arms
         self.blocks = np.zeros((1, len(arms), len(_CENSUS_FIELDS)))
 
-    def record(self, arm: str, p: float, target: float) -> None:
+    def record(self, arm: str, p: float, target: float, propensity: float = 1.0) -> None:
         if self.blocks[-1, :, 0].sum() >= CENSUS_BLOCK_LABELS:
             self.blocks = np.concatenate([self.blocks, np.zeros_like(self.blocks[:1])])
         flagged = p >= 0.5
         loss = -math.log(max(p if target else 1.0 - p, 1e-12))
-        self.blocks[-1, self.arms.index(arm)] += (1.0, target, p, flagged, flagged * target, loss)
+        weight = 1.0 / propensity if arm == "random" else 1.0
+        self.blocks[-1, self.arms.index(arm)] += (1, target, p, flagged, flagged * target, weight * loss, weight)
 
     def status(self) -> list[dict[str, object]]:
         first = max(0, len(self.blocks) - CENSUS_STATUS_BLOCKS)
         return [self._block(first + offset, block) for offset, block in enumerate(self.blocks[first:])]
 
     def _block(self, index: int, block: np.ndarray) -> dict[str, object]:
-        labels, positives, _, flagged, flagged_positives, _ = block.sum(axis=0)
-        unbiased_idx = [self.arms.index(arm) for arm in _UNBIASED_ARMS if arm in self.arms]
-        unbiased = block[unbiased_idx].sum(axis=0) if unbiased_idx else np.zeros(len(_CENSUS_FIELDS))
+        labels, positives, _, flagged, flagged_positives, _, _ = block.sum(axis=0)
+        unbiased = block[self.arms.index("random")] if "random" in self.arms else np.zeros(len(_CENSUS_FIELDS))
         return {
             "first_label": index * CENSUS_BLOCK_LABELS + 1,
             "labels": int(labels),
@@ -166,7 +183,7 @@ class LabelCensus:
             "missed_positives": int(positives - flagged_positives),
             "false_alarms": int(flagged - flagged_positives),
             "unbiased_labels": int(unbiased[0]),
-            "unbiased_log_loss": round(float(unbiased[5] / unbiased[0]), 4) if unbiased[0] else None,
+            "unbiased_log_loss": round(float(unbiased[5] / unbiased[6]), 4) if unbiased[6] else None,
             "verify_labels": int(flagged),
             "verify_precision": round(float(flagged_positives / flagged), 4) if flagged else None,
         }
@@ -180,6 +197,7 @@ class _LabeledRow:
     target: float
     arm_idx: int
     propensity: float
+    prelabel_logit: float
     apex_key: int | None
 
 
@@ -193,6 +211,7 @@ class PageModel:
         arms: tuple[str, ...],
         *,
         reference: ReferenceSample | None = None,
+        reference_vocabulary: KeywordMatcherSnapshot | None = None,
         seed: int = 1,
     ) -> None:
         self.dimension = int(dimension)
@@ -221,9 +240,12 @@ class PageModel:
 
         # Reference standardization & background population (bootstrap OR online reservoir)
         self._res_embs: list[np.ndarray] = []
+        self._res_scalars: list[np.ndarray] = []
         self._res_sparse: list[dict[int, float]] = []
         self._res_seen = 0
         self._bootstrap_texts: tuple[str, ...] = ()
+        self._bootstrap_terms = () if reference_vocabulary is None else reference_vocabulary.confirmed_dictionary
+        self._reference_size = 0
         if reference is not None:
             raw = np.asarray(reference.embeddings, np.float64)
             if raw.ndim != 2 or raw.shape[1] != self.dimension or len(raw) < 2:
@@ -233,6 +255,10 @@ class PageModel:
             self.scale = np.maximum(raw.std(axis=0), 1e-4)
             self._reference = (raw - self.center) / self.scale
             self._bootstrap_texts = tuple(reference.texts)
+            self._reference_size = len(raw)
+            self._bootstrap_scalars = np.stack([
+                features_from_readable_text(text, reference_vocabulary).scalar_features() for text in reference.texts
+            ])
         else:
             self._reference_mode = "online_reservoir"
             self.center = np.zeros(self.dimension, dtype=np.float64)
@@ -246,11 +272,13 @@ class PageModel:
         self._sp_ref_scale: float = 1.0
         self._sp_blend: float = 0.0
         self._ref_Xsp_csr: sp.csr_matrix | None = None
+        self._sp_idf: np.ndarray | None = None
 
         # LightGBM meta-fusion booster (activates once labels >= lgbm_min_labels)
         self._lgb_booster = None
 
         # Calibration & convergence telemetry
+        self._calib_scale: float = 1.0
         self._calib_shift: float = 0.0
         self._last_delta_w: float = 1.0
         self._buffer: list[_LabeledRow] = []
@@ -268,6 +296,7 @@ class PageModel:
         self,
         embedding: np.ndarray,
         sparse_vec: dict[int, float] | None = None,
+        *, scalars: np.ndarray | None = None,
     ) -> None:
         """Feed a committed fetched page into the online self-bootstrapping reservoir."""
         if self._reference_mode != "online_reservoir":
@@ -278,10 +307,12 @@ class PageModel:
         self._res_seen += 1
         cap = self.parameters.reservoir_size
         sp_vec = {} if sparse_vec is None else sparse_vec
+        sc = np.zeros(SCALAR_FEATURE_COUNT, np.float32) if scalars is None else np.asarray(scalars, np.float32)
         should_refresh = False
         if len(self._res_embs) < cap:
             self._res_embs.append(emb)
             self._res_sparse.append(sp_vec)
+            self._res_scalars.append(sc)
             n = len(self._res_embs)
             should_refresh = (n in _RESERVOIR_MILESTONES) or (n == cap)
         else:
@@ -289,6 +320,9 @@ class PageModel:
             if slot < cap:
                 self._res_embs[slot] = emb
                 self._res_sparse[slot] = sp_vec
+                self._res_scalars[slot] = sc
+                self._ref_Xsp_csr = None
+                self._sp_idf = None
             should_refresh = (self._res_seen % cap == 0)
         if should_refresh:
             self._refresh_reservoir()
@@ -299,10 +333,11 @@ class PageModel:
         raw = np.asarray(self._res_embs, dtype=np.float64)
         self.center = raw.mean(axis=0)
         self.scale = np.maximum(raw.std(axis=0), 1e-4)
-        self._reference = (raw - self.center) / self.scale
+        self._reference_size = len(raw)
         self._ref_Xsp_csr = None
+        self._sp_idf = None
         self._reference_logits = None
-        if len(self._buffer) >= 15:
+        if self._buffer:
             self._exact_refit()
 
     def _features(self, embedding: np.ndarray, scalars: np.ndarray) -> np.ndarray:
@@ -318,26 +353,43 @@ class PageModel:
         if self._reference_mode == "online_reservoir":
             if not self._res_sparse:
                 return None
-            self._ref_Xsp_csr = _dicts_to_csr(self._res_sparse, SPARSE_DIM)
-            return self._ref_Xsp_csr
-        if self._bootstrap_texts:
-            self._ref_Xsp_csr = _dicts_to_csr([fast_sparse_hash(t) for t in self._bootstrap_texts], SPARSE_DIM)
-            return self._ref_Xsp_csr
-        return None
+            raw_csr = _dicts_to_csr(self._res_sparse[:self._reference_size], SPARSE_DIM)
+        elif self._bootstrap_texts:
+            raw_csr = _dicts_to_csr([
+                fast_sparse_hash(t, confirmed_terms=self._bootstrap_terms) for t in self._bootstrap_texts
+            ], SPARSE_DIM)
+        else:
+            return None
+        n_ref = raw_csr.shape[0]
+        if n_ref >= 16 and raw_csr.nnz > 0:
+            df = np.bincount(raw_csr.indices, minlength=SPARSE_DIM)
+            idf = np.log((n_ref + 1.0) / (df + 1.0)) + 1.0
+            self._sp_idf = idf / float(np.mean(idf))
+            self._ref_Xsp_csr = _apply_idf_csr(raw_csr, self._sp_idf)
+        else:
+            self._sp_idf = None
+            self._ref_Xsp_csr = raw_csr
+        return self._ref_Xsp_csr
 
     def _ensure_reference_logits(self) -> np.ndarray:
         if self._reference_logits is not None:
             return self._reference_logits
-        n_ref = len(self._reference)
+        n_ref = self._reference_size
         if n_ref == 0:
             self._reference_logits = np.empty(0, dtype=np.float64)
             return self._reference_logits
-        z_ref_dense = self.mean[0] + self._reference @ self.mean[1 : 1 + self.dimension]
+        if self._reference_mode == "bootstrap":
+            reference, scalars = self._reference, self._bootstrap_scalars
+        else:
+            reference = (np.asarray(self._res_embs[:n_ref]) - self.center) / self.scale
+            scalars = np.asarray(self._res_scalars[:n_ref])
+        z_ref_dense = self.mean[0] + reference @ self.mean[1 : 1 + self.dimension] + scalars @ self.mean[1 + self.dimension :]
         if self._sp_w is not None:
             ref_csr = self._ensure_ref_sparse_csr()
             if ref_csr is not None and ref_csr.shape[0] == n_ref:
                 z_sp_raw = np.asarray(ref_csr @ self._sp_w, dtype=np.float64) + self._sp_b
                 z_ref_sp_adj = (z_sp_raw - self._sp_ref_mean) / self._sp_ref_scale
+                z_ref_sp_adj[ref_csr.getnnz(axis=1) == 0] = 0.0
             else:
                 z_ref_sp_adj = np.zeros(n_ref, dtype=np.float64)
         else:
@@ -347,9 +399,9 @@ class PageModel:
             meta_ref = np.column_stack([
                 z_ref_dense,
                 z_ref_sp_adj,
-                np.zeros((n_ref, SCALAR_FEATURE_COUNT), dtype=np.float64),
+                scalars,
             ])
-            p_meta = np.clip(self._lgb_booster.predict(meta_ref), 1e-6, 1.0 - 1e-6)
+            p_meta = np.clip(self._lgb_booster.predict(meta_ref, num_threads=1), 1e-6, 1.0 - 1e-6)
             z_meta = np.log(p_meta / (1.0 - p_meta))
             z_ref = 0.5 * z_ref_linear + 0.5 * z_meta
         else:
@@ -372,9 +424,12 @@ class PageModel:
         fisher_info = (h * s2) / (1.0 + h * s2)
 
         if self._sp_w is not None and sparse_vec:
-            z_sp_raw = _sparse_dot(self._sp_w, sparse_vec) + self._sp_b
+            if self._sp_idf is None and self._reference_size >= 16:
+                self._ensure_ref_sparse_csr()
+            z_sp_raw = _sparse_dot(self._sp_w, sparse_vec, self._sp_idf) + self._sp_b
             z_sp_adj = (z_sp_raw - self._sp_ref_mean) / self._sp_ref_scale
-            disagreement = abs(p_dense - _sigmoid(z_sp_raw))
+            p_sparse = _sigmoid(float(self.mean[0]) + 1.5 * z_sp_adj)
+            disagreement = abs(p_dense - p_sparse)
         else:
             z_sp_adj = 0.0
             z_emb_only = float(x[: 1 + self.dimension] @ self.mean[: 1 + self.dimension])
@@ -386,13 +441,13 @@ class PageModel:
             meta_row[0, 0] = z_dense
             meta_row[0, 1] = z_sp_adj
             meta_row[0, 2:] = scalars
-            p_meta = float(np.clip(self._lgb_booster.predict(meta_row)[0], 1e-6, 1.0 - 1e-6))
+            p_meta = float(np.clip(self._lgb_booster.predict(meta_row, num_threads=1)[0], 1e-6, 1.0 - 1e-6))
             z_meta = math.log(p_meta / (1.0 - p_meta))
             z_fused = 0.5 * z_linear + 0.5 * z_meta
         else:
             z_fused = z_linear
 
-        p_cal = _sigmoid(z_fused + self._calib_shift)
+        p_cal = _sigmoid(self._calib_scale * z_fused + self._calib_shift)
         return x, z_fused, p_cal, fisher_info, disagreement
 
     def score(
@@ -429,8 +484,8 @@ class PageModel:
         apex_key: int | None = None,
     ) -> None:
         sp_vec = fast_sparse_hash(text, confirmed_terms=confirmed_terms) if sparse_vec is None else sparse_vec
-        x, _, p_cal, _, _ = self._score_internal(embedding, scalars, sp_vec)
-        self.census.record(arm, p_cal, target)
+        x, prelabel_logit, p_cal, _, _ = self._score_internal(embedding, scalars, sp_vec)
+        self.census.record(arm, p_cal, target, propensity)
 
         # Immediate 1-step Laplace update on dense posterior
         sx = self.variance @ x
@@ -449,7 +504,8 @@ class PageModel:
             sparse=sp_vec,
             target=float(target),
             arm_idx=self.arms.index(arm),
-            propensity=max(float(propensity), 1e-4),
+            propensity=float(propensity),
+            prelabel_logit=prelabel_logit,
             apex_key=apex_key,
         )
         if len(self._buffer) < MAX_LABEL_BUFFER:
@@ -465,8 +521,6 @@ class PageModel:
     def _exact_refit(self) -> None:
         """Host-deweighted Exact-MAP dense + sparse lexical LR + LightGBM meta + IPW calibration."""
         n = len(self._buffer)
-        if n < 10:
-            return
         embs = np.asarray([r.emb for r in self._buffer], dtype=np.float64)
         scalars = np.asarray([r.scalars for r in self._buffer], dtype=np.float64)
         y = np.asarray([r.target for r in self._buffer], dtype=np.float64)
@@ -484,12 +538,12 @@ class PageModel:
 
         n_pos = int(y.sum())
         n_neg = n - n_pos
-        X_sp = _dicts_to_csr([r.sparse for r in self._buffer], SPARSE_DIM)
+        ref_csr = self._ensure_ref_sparse_csr()
+        X_sp = _apply_idf_csr(_dicts_to_csr([r.sparse for r in self._buffer], SPARSE_DIM), self._sp_idf)
         if n_pos >= 6 and n_neg >= 20 and X_sp.nnz > 0:
             sp_w, sp_b = _fit_sparse_lr(X_sp, y, sw, reg=1.0 / 3.0)
             self._sp_w = sp_w
             self._sp_b = sp_b
-            ref_csr = self._ensure_ref_sparse_csr()
             if ref_csr is not None and ref_csr.shape[0] >= 16:
                 ref_logits = np.asarray(ref_csr @ sp_w, dtype=np.float64) + sp_b
             else:
@@ -497,13 +551,16 @@ class PageModel:
             self._sp_ref_mean = float(np.mean(ref_logits))
             self._sp_ref_scale = max(float(np.std(ref_logits)), 0.5)
             self._sp_blend = min(0.8, 0.3 + 0.5 * min(1.0, n_pos / 30.0))
+        else:
+            self._sp_w = None
+            self._sp_blend = 0.0
 
         if n >= self.parameters.lgbm_min_labels and n_pos >= 10 and n_neg >= 20:
             self._fit_lgbm_meta(X, X_sp, scalars, y, sw)
         else:
             self._lgb_booster = None
 
-        self._fit_calibration(X, X_sp, scalars, y)
+        self._fit_calibration()
         self._reference_logits = None
 
     def _fit_lgbm_meta(
@@ -524,16 +581,18 @@ class PageModel:
             val = folds == fold
             tr = ~val
             if not np.any(val) or y[tr].sum() < 3 or (tr.sum() - y[tr].sum()) < 3:
-                z_dense_oof[val] = X[val] @ self.mean
-                if self._sp_w is not None:
-                    z_sp_oof[val] = (np.asarray(X_sp[val] @ self._sp_w, dtype=np.float64) + self._sp_b - self._sp_ref_mean) / self._sp_ref_scale
-                continue
-            w_f, _ = _fit_dense_map(X[tr], y[tr], sw[tr], self._prior_mean, self._prior_prec, w_init=self.mean)
+                self._lgb_booster = None
+                return
+            w_f, _ = _fit_dense_map(X[tr], y[tr], sw[tr], self._prior_mean, self._prior_prec, w_init=self._prior_mean)
             z_dense_oof[val] = X[val] @ w_f
             if self._sp_w is not None and X_sp[tr].nnz > 0:
                 sp_wf, sp_bf = _fit_sparse_lr(X_sp[tr], y[tr], sw[tr], reg=1.0 / 3.0)
                 raw_sp = np.asarray(X_sp[val] @ sp_wf, dtype=np.float64) + sp_bf
-                z_sp_oof[val] = (raw_sp - self._sp_ref_mean) / self._sp_ref_scale
+                ref = self._ensure_ref_sparse_csr()
+                population = ref if ref is not None and ref.shape[0] >= 16 else X_sp[tr & (y < 0.5)]
+                reference_logits = population @ sp_wf + sp_bf
+                z_sp_oof[val] = (raw_sp - reference_logits.mean()) / max(reference_logits.std(), 0.5)
+                z_sp_oof[val & (X_sp.getnnz(axis=1) == 0)] = 0.0
 
         meta = np.column_stack([z_dense_oof, z_sp_oof, scalars])
         dataset = lgb.Dataset(meta, label=y, weight=sw, free_raw_data=True)
@@ -555,44 +614,51 @@ class PageModel:
         }
         self._lgb_booster = lgb.train(params, dataset, num_boost_round=60)
 
-    def _fit_calibration(
-        self,
-        X: np.ndarray,
-        X_sp: sp.csr_matrix,
-        scalars: np.ndarray,
-        y: np.ndarray,
-    ) -> None:
-        unbiased_set = {self.arms.index(a) for a in _UNBIASED_ARMS if a in self.arms}
-        unbiased_count = sum(1 for row in self._buffer if row.arm_idx in unbiased_set)
-        if unbiased_count < 15:
+    def _fit_calibration(self) -> None:
+        rows = [r for r in self._buffer if self.arms[r.arm_idx] == "random"]
+        weights = np.array([1.0 / r.propensity for r in rows])
+        effective_n = weights.sum() ** 2 / (weights @ weights) if rows else 0.0
+        if effective_n < 15:
+            self._calib_scale = 1.0
+            self._calib_shift = 0.0
             return
-        cw = np.array([
-            min(150.0, 1.0 / max(row.propensity, 0.002)) if row.arm_idx in unbiased_set else 1.0
-            for row in self._buffer
-        ], dtype=np.float64)
+        weights *= effective_n / weights.sum()
+        logits = np.array([r.prelabel_logit for r in rows], dtype=np.float64)
+        targets = np.array([r.target for r in rows], dtype=np.float64)
 
-        z_dense = X @ self.mean
-        if self._sp_w is not None:
-            z_sp_adj = (np.asarray(X_sp @ self._sp_w, dtype=np.float64) + self._sp_b - self._sp_ref_mean) / self._sp_ref_scale
-        else:
-            z_sp_adj = np.zeros(len(y), dtype=np.float64)
-        z_linear = z_dense + self._sp_blend * z_sp_adj
-        if self._lgb_booster is not None:
-            meta_all = np.column_stack([z_dense, z_sp_adj, scalars])
-            p_meta = np.clip(self._lgb_booster.predict(meta_all), 1e-6, 1.0 - 1e-6)
-            z_all = 0.5 * z_linear + 0.5 * np.log(p_meta / (1.0 - p_meta))
-        else:
-            z_all = z_linear
+        def solve_shift(scale: float) -> float:
+            scaled = scale * logits
 
-        def cal_obj(da: np.ndarray) -> tuple[float, np.ndarray]:
-            d0 = float(da[0])
-            zc = np.clip(z_all + d0, -30.0, 30.0)
-            loss = float(np.dot(cw, np.logaddexp(0.0, zc) - y * zc) + 0.5 * 0.5 * d0 * d0)
-            grad = float(np.dot(cw, _sigmoid_array(zc) - y) + 0.5 * d0)
-            return loss, np.array([grad], dtype=np.float64)
+            def gradient(shift: float) -> float:
+                return float(weights @ (_sigmoid_array(scaled + shift) - targets) + shift)
 
-        res = minimize(cal_obj, np.array([self._calib_shift], dtype=np.float64), jac=True, method="L-BFGS-B")
-        self._calib_shift = float(np.clip(res.x[0], -5.0, 0.0))
+            return float(brentq(gradient, -effective_n, effective_n))
+
+        shift = solve_shift(1.0)
+        scale = 1.0
+        # Fit regularized temperature scale on informative random + audit prelabel logits
+        # to curb high-confidence overconfidence while keeping RANDOM base-rate exact.
+        cal_rows = [
+            r for r in self._buffer
+            if self.arms[r.arm_idx] in ("random", "audit") and abs(r.prelabel_logit) > 0.5
+        ]
+        if len(cal_rows) >= 6:
+            cal_y = np.array([r.target for r in cal_rows], dtype=np.float64)
+            if 0.0 < cal_y.sum() < len(cal_y):
+                cal_z = np.array([r.prelabel_logit for r in cal_rows], dtype=np.float64)
+                cal_w = np.ones(len(cal_rows), dtype=np.float64)
+
+                def temp_obj(a: float) -> float:
+                    z = np.clip(a * cal_z + shift, -30.0, 30.0)
+                    return float(np.sum(cal_w * (np.logaddexp(0.0, z) - cal_y * z)) + 2.0 * (a - 1.0) ** 2)
+
+                res = minimize_scalar(temp_obj, bounds=(0.40, 1.25), method="bounded")
+                if res.success and math.isfinite(float(res.x)):
+                    scale = float(res.x)
+                    shift = solve_shift(scale)
+
+        self._calib_scale = scale
+        self._calib_shift = shift
 
     def save(self, path: Path) -> None:
         buf_embs = (
@@ -610,8 +676,8 @@ class PageModel:
         buf_sp = _dicts_to_csr([r.sparse for r in self._buffer], SPARSE_DIM)
 
         res_embs = (
-            np.asarray(self._res_embs, dtype=np.float16)
-            if self._res_embs else np.zeros((0, self.dimension), dtype=np.float16)
+            np.asarray(self._res_embs, dtype=np.float32)
+            if self._res_embs else np.zeros((0, self.dimension), dtype=np.float32)
         )
         res_sp = _dicts_to_csr(self._res_sparse, SPARSE_DIM)
 
@@ -632,6 +698,7 @@ class PageModel:
             center=self.center,
             scale=self.scale,
             census=self.census.blocks,
+            calib_scale=self._calib_scale,
             calib_shift=self._calib_shift,
             last_delta_w=self._last_delta_w,
             has_sparse=int(self._sp_w is not None),
@@ -643,15 +710,19 @@ class PageModel:
             lgb_model=np.frombuffer(lgb_bytes, dtype=np.uint8),
             res_embs=res_embs,
             res_seen=self._res_seen,
-            res_active_count=len(self._reference),
+            res_rng=np.array(self._rng.getstate()[1], dtype=np.uint32),
+            res_active_count=self._reference_size,
+            res_scalars=np.asarray(self._res_scalars, dtype=np.float32),
+            res_logits=np.array([]) if self._reference_logits is None else self._reference_logits,
             res_sp_indptr=res_sp.indptr,
             res_sp_indices=res_sp.indices,
-            res_sp_data=res_sp.data.astype(np.float32),
+            res_sp_data=res_sp.data,
             buf_embs=buf_embs,
             buf_scalars=buf_scalars,
             buf_targets=buf_targets,
             buf_arms=buf_arms,
             buf_props=buf_props,
+            buf_logits=np.array([r.prelabel_logit for r in self._buffer]),
             buf_apex=buf_apex,
             buf_sp_indptr=buf_sp.indptr,
             buf_sp_indices=buf_sp.indices,
@@ -669,9 +740,10 @@ class PageModel:
         arms: tuple[str, ...],
         *,
         reference: ReferenceSample | None = None,
+        reference_vocabulary: KeywordMatcherSnapshot | None = None,
         seed: int = 1,
     ) -> PageModel:
-        model = cls(dimension, parameters, arms, reference=reference, seed=seed)
+        model = cls(dimension, parameters, arms, reference=reference, reference_vocabulary=reference_vocabulary, seed=seed)
         if not path.exists():
             return model
         with np.load(path) as saved:
@@ -694,6 +766,7 @@ class PageModel:
             model.center = saved["center"].copy()
             model.scale = saved["scale"].copy()
             model.census.blocks = saved["census"].copy()
+            model._calib_scale = float(saved["calib_scale"]) if "calib_scale" in saved else 1.0
             model._calib_shift = float(saved["calib_shift"])
             model._last_delta_w = float(saved["last_delta_w"])
 
@@ -712,20 +785,22 @@ class PageModel:
             if model._reference_mode == "online_reservoir":
                 res_embs = saved["res_embs"]
                 model._res_seen = int(saved["res_seen"])
-                res_active = int(saved["res_active_count"]) if "res_active_count" in saved else len(res_embs)
+                model._rng.setstate((3, tuple(map(int, saved["res_rng"])), None))
+                model._reference_size = int(saved["res_active_count"])
                 model._res_embs = [row.astype(np.float32) for row in res_embs]
+                model._res_scalars = list(saved["res_scalars"])
                 model._res_sparse = _csr_arrays_to_dicts(
                     saved["res_sp_indptr"], saved["res_sp_indices"], saved["res_sp_data"],
                 )
-                if res_active >= 2 and len(model._res_embs) >= res_active:
-                    raw = np.asarray(model._res_embs[:res_active], dtype=np.float64)
-                    model._reference = (raw - model.center) / model.scale
+                if len(saved["res_logits"]):
+                    model._reference_logits = saved["res_logits"]
 
             buf_embs = saved["buf_embs"]
             buf_scalars = saved["buf_scalars"]
             buf_targets = saved["buf_targets"]
             buf_arms = saved["buf_arms"]
             buf_props = saved["buf_props"]
+            buf_logits = saved["buf_logits"]
             buf_apex = saved["buf_apex"]
             buf_sparse = _csr_arrays_to_dicts(
                 saved["buf_sp_indptr"], saved["buf_sp_indices"], saved["buf_sp_data"],
@@ -738,6 +813,7 @@ class PageModel:
                     target=float(buf_targets[i]),
                     arm_idx=int(buf_arms[i]),
                     propensity=float(buf_props[i]),
+                    prelabel_logit=float(buf_logits[i]),
                     apex_key=None if int(buf_apex[i]) < 0 else int(buf_apex[i]),
                 )
                 for i in range(len(buf_targets))
@@ -747,10 +823,11 @@ class PageModel:
     def status(self) -> dict[str, object]:
         return {
             "labels": self.labels,
-            "reference_pages": len(self._reference),
+            "reference_pages": self._reference_size,
             "reference_mode": self._reference_mode,
             "intercept": float(self.mean[0]),
             "keyword_weight": float(self.mean[1 + self.dimension]),
+            "calib_scale": round(self._calib_scale, 4),
             "calib_shift": round(self._calib_shift, 4),
             "delta_w": round(self._last_delta_w, 4),
             "sparse_active": self._sp_w is not None,
@@ -850,8 +927,18 @@ def _fit_sparse_lr(
     return full_w, float(res.x[0])
 
 
-def _sparse_dot(w: np.ndarray, vec: dict[int, float]) -> float:
-    return float(sum(w[idx] * val for idx, val in vec.items()))
+def _apply_idf_csr(X: sp.csr_matrix, idf: np.ndarray | None) -> sp.csr_matrix:
+    if idf is None or X.nnz == 0:
+        return X
+    out = X.copy()
+    out.data = out.data * idf[out.indices]
+    return out
+
+
+def _sparse_dot(w: np.ndarray, vec: dict[int, float], idf: np.ndarray | None = None) -> float:
+    if idf is None:
+        return float(sum(w[idx] * val for idx, val in vec.items()))
+    return float(sum(w[idx] * val * idf[idx] for idx, val in vec.items()))
 
 
 def _dicts_to_csr(vecs: list[dict[int, float]], dim: int) -> sp.csr_matrix:

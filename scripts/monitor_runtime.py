@@ -141,9 +141,6 @@ def database_sample(now: datetime) -> dict:
         for row in result["executions"]:
             execution_counts[row["state"]] += row["count"]
         result["execution_counts"] = dict(execution_counts)
-        result["scheduler"] = connection.execute(
-            "SELECT registered_tail,completed_cursor FROM llm_scheduler_state WHERE id=1"
-        ).fetchone()
         result["packages"] = connection.execute("""
             SELECT count(*) AS total,
                    count(*) FILTER(WHERE current_commit_oid IS NOT NULL) AS released,
@@ -283,6 +280,11 @@ def metrics(sample: dict) -> dict:
     runtime = ready.get("runtime", {})
     learning = runtime.get("learning", {})
     frontier = runtime.get("coordinator", {}).get("frontier") or {}
+    new_lane = frontier.get("new_lane") or {}
+    recrawl_lane = frontier.get("recrawl_lane") or {}
+    queue_size = frontier.get("queue_size")
+    if queue_size is None and ("queue_size" in new_lane or "queue_size" in recrawl_lane):
+        queue_size = (new_lane.get("queue_size") or 0) + (recrawl_lane.get("queue_size") or 0)
     database = sample.get("database", {})
     labels = database.get("labels")
     labeled = sum(row["count"] for row in labels if row["label"] is not None) if labels is not None else None
@@ -293,13 +295,18 @@ def metrics(sample: dict) -> dict:
         "execution_reasons": ready.get("execution_readiness", {}).get("reasons"),
         "frontier_estimate": api.get("frontier", {}).get("data", {}).get("counts", {}).get("frontier", {}).get("estimated_total"),
         "active_calls": runtime.get("package_runtime", {}).get("active_count"),
-        "scan_cursor": frontier.get("scan_cursor"), "queue_size": frontier.get("queue_size"),
+        "scan_cursor": frontier.get("scan_cursor"), "queue_size": queue_size,
+        "new_lane": new_lane or None, "recrawl_lane": recrawl_lane or None,
+        "learning_state": learning.get("state"),
+        "learning_error": learning.get("error"),
+        "page_model": learning.get("model"),
+        "frontier_decisions": learning.get("frontier_decisions"),
+        "keyword_matcher": learning.get("keyword_matcher"),
         "sampling": learning.get("sampling"),
         "feature_budget": [{k: family.get(k) for k in ("family", "feature_count", "max_features", "feature_bytes", "max_feature_bytes", "sample_count")} for family in learning.get("families", [])],
         "jobs": database.get("job_counts", {}),
         "executions": database.get("executions", []),
         "execution_counts": database.get("execution_counts", {}),
-        "scheduler": database.get("scheduler"),
         "packages": database.get("packages", {}),
         "term_review": {key: api.get("terms", {}).get("data", {}).get(key)
                         for key in ("candidate_total", "pending_total", "evidence")},
@@ -330,6 +337,12 @@ def write_latest_report(root: Path, sample: dict) -> None:
         observations.append(f"平台执行状态未就绪：{data.get('execution_reasons')}。")
     if executing and sampling.get("state") != "ready":
         observations.append("在线标注/学习状态未就绪；查看 latest.json 中的具体失败计数。")
+    if executing and data.get("learning_state") not in {None, "ready"}:
+        observations.append(f"页面学习状态异常：{data.get('learning_state')}（{data.get('learning_error')}）。")
+    if (sampling.get("counts") or {}).get("dropped_full", 0) > 0:
+        observations.append(f"标注抽样队列曾满载丢弃 {sampling['counts']['dropped_full']} 页；检查标注吞吐或并发配置。")
+    if sampling.get("last_error"):
+        observations.append(f"标注抽样存在最近错误：{sampling['last_error']}。")
     if executing and data.get("execution_counts", {}).get("queued", 0) > data.get("execution_counts", {}).get("running", 0):
         observations.append("等待中的 LLM 执行多于运行中的执行；需结合后续样本判断积压趋势。")
     if (data.get("labeled_pages") or 0) >= 30 and (data.get("irrelevant_fraction") or 0) >= 0.9:
@@ -374,17 +387,33 @@ def write_latest_report(root: Path, sample: dict) -> None:
         mode = "正常执行"
     else:
         mode = "未知：未取得运行状态"
+    page_model = data.get("page_model") or {}
+    km = data.get("keyword_matcher") or {}
+    new_lane = data.get("new_lane") or {}
+    recrawl_lane = data.get("recrawl_lane") or {}
+    sampling_counts = sampling.get("counts") or {}
     values = [
         ("服务", host.get("service", {}).get("ActiveState")),
         ("运行模式", mode),
-        ("执行 / 标注", f"{data.get('execution')} / {sampling.get('state')}"),
+        ("执行 / 学习 / 标注", f"{data.get('execution')} / {data.get('learning_state')} / {sampling.get('state')}"),
         ("Frontier URL 估计总数（含已处理）", data.get("frontier_estimate")),
         ("URL 估计总数变化 / 分钟", data.get("frontier_estimate_per_minute")),
+        ("Frontier 车道（新 / 复抓 队列|在途）",
+         f"{new_lane.get('queue_size')}|{new_lane.get('in_flight_count')} / {recrawl_lane.get('queue_size')}|{recrawl_lane.get('in_flight_count')}"),
         ("当前脚本调用", data.get("active_calls")),
+        ("页面模型（模式/标签/参照/稀疏/融合）",
+         f"{page_model.get('reference_mode')} / {page_model.get('labels')} / {page_model.get('reference_pages')} / {page_model.get('sparse_active')} / {page_model.get('meta_model')}"
+         if page_model else None),
+        ("标注抽样（当前率 / 队列|在标 / warm / 满载丢弃）",
+         f"{sampling.get('current_rate')} / {sampling.get('pending_labels')}|{sampling.get('active_labels')} / {sampling.get('warm_selected')}/{sampling.get('warm_labels')} / {sampling_counts.get('dropped_full', 0)}"
+         if sampling else None),
+        ("链接准入分布", json.dumps(data.get("frontier_decisions") or {}, ensure_ascii=False)),
+        ("词表学习（TierA / TierB / 负词 / 人工决定）",
+         f"{km.get('tier_a_count')} / {km.get('tier_b_count')} / {km.get('learned_negative_count')} / {km.get('decision_count')}"
+         if km else None),
         ("包级工作流状态", json.dumps(data.get("jobs") if "database" in sample else None, ensure_ascii=False)),
         ("LLM 执行状态（持久化）", json.dumps(data.get("execution_counts") if "database" in sample else None, ensure_ascii=False)),
         ("LLM 执行阶段", json.dumps(data.get("executions") if "database" in sample else None, ensure_ascii=False)),
-        ("调度注册尾部 / 完成游标", json.dumps(data.get("scheduler"), ensure_ascii=False)),
         ("已发布 / 暂停 package", f"{data.get('packages', {}).get('released')} / {data.get('packages', {}).get('runtime_paused')}"),
         ("标注页面 / 无关比例", f"{data.get('labeled_pages')} / {data.get('irrelevant_fraction')}"),
         ("最近 120 秒 Capture 数", capture.get("count")),
@@ -463,8 +492,9 @@ def main() -> None:
         if cpu is not None and previous.get("pid") == pid and previous.get("cpu_usec") is not None:
             sample["metrics"]["cpu_cores_used"] = (cpu - previous["cpu_usec"]) / 1e6 / interval
     sampling = sample["metrics"].get("sampling") or {}
+    sampling_counts = sampling.get("counts") or {}
     counters = {
-        **{name: sampling.get(name, 0) for name in ("label_failures", "learning_failures", "scheduling_failures")},
+        **{name: sampling_counts.get(name, sampling.get(name, 0)) for name in ("label_failures", "learning_failures", "scheduling_failures")},
         "service_restarts": int(sample.get("host", {}).get("service", {}).get("NRestarts", 0)),
         "oom_kills": sample.get("host", {}).get("memory_events", {}).get("oom_kill", 0),
     }

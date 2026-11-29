@@ -57,18 +57,14 @@ const renderWith = (ui: ReactNode) => {
 afterEach(() => vi.restoreAllMocks());
 
 describe('review refresh policy', () => {
-  it('allows partially loaded diffs and sends the exact candidate and review epoch', async () => {
+  it('shows partial diff notice and links to the unified conversation decision page', async () => {
     const mock = mockCandidate();
     mock.diff.mockResolvedValue({ ...diffPage, content: 'part', content_bytes: 4, total_bytes: 20 });
     mock.files.mockResolvedValue({ candidate_commit_oid: CANDIDATE_OID, items: [], total: 0, offset: 0 });
-    const accept = vi.spyOn(siteAiApi, 'reviewJob').mockResolvedValue({ job_id: 7, state: 'publishing' });
-    vi.spyOn(window, 'confirm').mockReturnValue(true);
     renderWith(<JobReview job={reviewableJob()} />);
     expect(await screen.findByText(/16 B of this diff has not been loaded/)).toBeVisible();
-    const button = screen.getByRole('button', { name: 'Accept' });
-    expect(button).toBeEnabled();
-    await userEvent.setup().click(button);
-    await waitFor(() => expect(accept).toHaveBeenCalledWith(7, 'accept', CANDIDATE_OID, 3, undefined));
+    const link = screen.getByRole('link', { name: '前往对话提交决定' });
+    expect(link).toHaveAttribute('href', '/llm/conversations/3');
   });
 
   it('re-reads diagnostics without re-reading content pinned to the candidate commit', async () => {
@@ -88,27 +84,26 @@ describe('review refresh policy', () => {
     renderWith(<JobReview job={reviewableJob()} />);
     const summary = await screen.findByText('Runtime error');
     expect(summary.closest('details')).not.toHaveAttribute('open');
-    expect(screen.getByRole('button', { name: 'Accept' })).toBeEnabled();
+    expect(screen.getByRole('link', { name: '前往对话提交决定' })).toHaveAttribute('href', '/llm/conversations/3');
     await userEvent.setup().click(summary);
     expect(screen.getByText(/"error_type": "ReadTimeout"/)).toBeVisible();
     expect(screen.getByText('initial_generation')).toBeVisible();
   });
 
-  it.each(['diff', 'files', 'file'] as const)('blocks Accept when the delayed first %s request fails', async (kind) => {
+  it.each(['diff', 'files', 'file'] as const)('surfaces candidate source error when the delayed first %s request fails', async (kind) => {
     const mock = mockCandidate();
     let reject!: (reason: Error) => void;
     mock[kind].mockReturnValue(new Promise<never>((_resolve, fail) => { reject = fail; }));
     renderWith(<JobReview job={reviewableJob()} />);
     await waitFor(() => expect(mock[kind]).toHaveBeenCalledTimes(1));
-    expect(screen.getByRole('button', { name: 'Accept' })).toBeEnabled();
     await act(async () => reject(new Error(`${kind} unavailable`)));
     expect(await screen.findByText(`${kind} unavailable`)).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Accept' })).toBeDisabled();
+    expect(screen.getByText('Candidate source read failed; retry before deciding.')).toBeVisible();
   });
 
   it.each([
     ['diff', 'Load next diff range'], ['files', 'Load more files'], ['file', 'Load next file range'],
-  ] as const)('blocks Accept on %s append errors and retries only the failed range', async (kind, label) => {
+  ] as const)('surfaces %s append errors and retries only the failed range', async (kind, label) => {
     const mock = mockCandidate();
     mock.diff.mockResolvedValueOnce({ ...diffPage, total_bytes: 9 });
     mock.files.mockResolvedValueOnce({ candidate_commit_oid: CANDIDATE_OID, ...fileList, total: 2 });
@@ -123,9 +118,9 @@ describe('review refresh policy', () => {
     const error = (await screen.findByText('next range failed')).closest<HTMLElement>('[role=alert]')!;
     expect(error).toHaveTextContent('next range failed');
     expect(screen.getByText(FILE_CONTENT)).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Accept' })).toBeDisabled();
+    expect(screen.getByText('Candidate source read failed; retry before deciding.')).toBeVisible();
     await userEvent.setup().click(within(error).getByRole('button', { name: 'Retry' }));
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Accept' })).toBeEnabled());
+    await waitFor(() => expect(screen.queryByText('Candidate source read failed; retry before deciding.')).not.toBeInTheDocument());
     expect(mock[kind]).toHaveBeenCalledTimes(3);
     expect(mock[kind].mock.calls[1]).toEqual(mock[kind].mock.calls[2]);
     expect(mock[kind].mock.calls[0]).not.toEqual(mock[kind].mock.calls[2]);

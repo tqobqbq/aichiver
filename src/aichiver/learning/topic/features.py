@@ -92,16 +92,6 @@ def extract_vocabulary_page_features(
     document: str, vocabulary: KeywordMatcherSnapshot | None, *, tree: HTMLParser | None = None,
 ) -> PageFeatureExtraction:
     """Share the normalized two-tier vocabulary between prediction and training."""
-    primary = approved = negative = ()
-    weight_map: dict[str, float] = {}
-    context_map: dict[str, float] = {}
-    if vocabulary is not None:
-        primary = vocabulary.primary_terms
-        approved = (*primary, *vocabulary.approved_terms)
-        negative = vocabulary.negative_terms
-        weight_map = dict(vocabulary.term_weights)
-        context_map = dict(vocabulary.context_terms)
-
     bounded_document = document[:PAGE_MAX_DOCUMENT_CHARS]
     document_truncated = len(document) > len(bounded_document)
     raw_readable, raw_label_text, signal = page_text_views(bounded_document, None if document_truncated else tree)
@@ -112,6 +102,30 @@ def extract_vocabulary_page_features(
     readable = normalize_text(raw_readable)
     readable_text = readable[:PAGE_MAX_READABLE_CHARS].strip()
     readable_truncated = len(readable) > len(readable_text)
+    return features_from_readable_text(
+        readable_text, vocabulary, dom=_dom_evidence(signal),
+        truncated=document_truncated or readable_truncated,
+        label_text=raw_label_text.strip() if label_skip_reason is None else "",
+        label_skip_reason=label_skip_reason,
+    )
+
+
+def features_from_readable_text(
+    readable_text: str, vocabulary: KeywordMatcherSnapshot | None, *,
+    dom: PageDomEvidence = PageDomEvidence(False, 0, 0, 0.2, ()),
+    truncated: bool = False, label_text: str = "",
+    label_skip_reason: Literal["html_character_limit", "label_text_character_limit"] | None = None,
+) -> PageFeatureExtraction:
+    """Score normalized readable text. Text-only archives have neutral DOM noise."""
+    primary = approved = negative = ()
+    weight_map: dict[str, float] = {}
+    context_map: dict[str, float] = {}
+    if vocabulary is not None:
+        primary = vocabulary.primary_terms
+        approved = (*primary, *vocabulary.approved_terms)
+        negative = vocabulary.negative_terms
+        weight_map = dict(vocabulary.term_weights)
+        context_map = dict(vocabulary.context_terms)
     all_words = _lexical_words_normalized(readable_text)
     term_counts = _term_occurrence_counts_normalized(
         readable_text, (*approved, *negative, *context_map), words=all_words,
@@ -132,12 +146,12 @@ def extract_vocabulary_page_features(
     return PageFeatureExtraction(
         readable_text=readable_text,
         keyword_matches=keyword_matches,
-        dom=_dom_evidence(signal),
+        dom=dom,
         readable_char_count=len(readable_text),
         token_count=len(all_words),
-        truncated=document_truncated or readable_truncated or keyword_truncated,
+        truncated=truncated or keyword_truncated,
         keyword_score=kw_score,
-        label_text=raw_label_text.strip() if label_skip_reason is None else "",
+        label_text=label_text,
         label_skip_reason=label_skip_reason,
         primary_distinct=len(primary_hits),
         primary_occurrences=sum(primary_hits),
@@ -187,4 +201,5 @@ __all__ = [
     "PageKeywordKind",
     "PageKeywordMatch",
     "extract_vocabulary_page_features",
+    "features_from_readable_text",
 ]

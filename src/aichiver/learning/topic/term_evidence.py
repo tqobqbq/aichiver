@@ -25,16 +25,24 @@ from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 import math
 import random
+import unicodedata
 
 import regex
 
-from aichiver.extract.primitives.lexical import _term_boundaries
+from aichiver.extract.primitives.lexical import compound_term_boundaries
 from aichiver.extract.primitives.unicode_scripts import has_no_space_content
 
-_LATIN_COMPOUND = regex.compile(r"[\p{Latin}\p{M}\p{N}]+(?:[-‐'’][\p{Latin}\p{M}\p{N}]+)+")
 _JP_PARTICLE_EDGE = regex.compile(r"^[のはがをにでともへやからまでよりって]+|[のはがをにでともへやからまでよりってだですます]+$")
 _BOILERPLATE = regex.compile(r"^\d{4}\s*[-–/]\s*\d{4}\b|\bcopyright\b|©|投稿日|all rights reserved", regex.I)
 _URL_JUNK = regex.compile(r"^(https?|www|com|net|org|jp|html?|php|index)$", regex.I)
+_HTML_JUNK = regex.compile(
+    r"^(?:a|img|div|span|p|li|ul|ol|td|tr|table|form|input|meta|link|script|style|iframe|font)\s+"
+    r"(?:href|src|class|id|style|name|content|rel|type|target|alt|title|width|height|color|size|align|border|valign|bgcolor)$"
+    r"|^(?:href|src|xmlns|charset|nbsp|utf-?8|doctype|target\s+_?blank|rel\s+nofollow)$",
+    regex.I,
+)
+_COMPOUND_JOIN = frozenset("-‐'’")
+_LATIN_ATOM_RE = regex.compile(r"[\p{Latin}\p{M}\p{N}]")
 
 _MAX_HOST_SET = 128
 _MAX_NEIGHBORS = 16
@@ -48,6 +56,7 @@ class EvidenceParameters:
     observation_chars: int = 8_192
     proposals_per_positive: int = 512
     min_positive_hosts: int = 2
+    min_later_positive_hits: int = 2
     tier_a_min_positive_hosts: int = 3
     min_lift: int = 18
     tier_a_min_lift: int = 60
@@ -66,7 +75,8 @@ class EvidenceParameters:
             getattr(self, name) <= 0
             for name in (
                 "candidate_limit", "candidate_bytes", "observation_chars",
-                "proposals_per_positive", "min_positive_hosts", "tier_a_min_positive_hosts",
+                "proposals_per_positive", "min_positive_hosts", "min_later_positive_hits",
+                "tier_a_min_positive_hosts",
                 "min_lift", "tier_a_min_lift", "bg_reservoir_size", "min_bg_hosts", "neg_min_hosts",
             )
         ):
@@ -78,6 +88,7 @@ class TermEvidence:
     source: str
     priority: float
     birth: int  # positive observations up to and including the proposing one
+    neg_birth: int = 0  # negative observations already past when the term was proposed
     hits: int = 0  # later positive observations containing the term
     neg_hits: int = 0  # irrelevant labeled observations containing the term
     pos_hosts: set[int] = field(default_factory=set)
@@ -96,9 +107,7 @@ def term_spans(text: str, terms: Iterable[str], *, first_only: bool = False):
     for term in terms:
         start = text.find(term)
         if start >= 0 and boundaries is None:
-            boundaries = _term_boundaries(text)
-            for match in _LATIN_COMPOUND.finditer(text):
-                boundaries[match.start() + 1:match.end()] = b"\0" * (match.end() - match.start() - 1)
+            boundaries = compound_term_boundaries(text)
         while start >= 0:
             if boundaries[start] and boundaries[start + len(term)]:
                 yield term, start, start + len(term)
@@ -110,6 +119,52 @@ def term_spans(text: str, terms: Iterable[str], *, first_only: bool = False):
 def matched_terms(text: str, terms: Iterable[str]) -> set[str]:
     """One exact hit per observation, respecting full graphemes/Latin atoms."""
     return {term for term, _, _ in term_spans(text, terms, first_only=True)}
+
+
+def _is_spaced_alnum(ch: str) -> bool:
+    return ch.isalnum() and (ord(ch) < 128 or not has_no_space_content(ch))
+
+
+def _is_latin_atom(ch: str) -> bool:
+    return ch.isalnum() if ord(ch) < 128 else bool(_LATIN_ATOM_RE.fullmatch(ch))
+
+
+def _is_term_boundary(text: str, pos: int) -> bool:
+    if pos <= 0 or pos >= len(text):
+        return True
+    right = text[pos]
+    if ord(right) >= 128 and unicodedata.category(right).startswith("M"):
+        return False
+    left = text[pos - 1]
+    if ord(left) >= 128 and unicodedata.category(left).startswith("M"):
+        base = pos - 1
+        while base > 0 and unicodedata.category(text[base]).startswith("M"):
+            base -= 1
+        left = text[base]
+    if _is_spaced_alnum(left) and _is_spaced_alnum(right):
+        return False
+    if left in _COMPOUND_JOIN and pos >= 2 and _is_latin_atom(text[pos - 2]) and _is_latin_atom(right):
+        return False
+    if right in _COMPOUND_JOIN and pos + 1 < len(text) and _is_latin_atom(left) and _is_latin_atom(text[pos + 1]):
+        return False
+    return True
+
+
+def _contains_term(text: str, term: str, *, needs_boundary: bool) -> bool:
+    """Fast local boundary match for background scans (avoids full-page ICU grapheme passes)."""
+    pos = text.find(term)
+    if pos < 0 or not needs_boundary:
+        return pos >= 0
+    tlen = len(term)
+    while pos >= 0:
+        if _is_term_boundary(text, pos) and _is_term_boundary(text, pos + tlen):
+            return True
+        pos = text.find(term, pos + 1)
+    return False
+
+
+def _is_junk_term(term: str) -> bool:
+    return bool(_URL_JUNK.match(term) or _HTML_JUNK.match(term) or _BOILERPLATE.search(term))
 
 
 def wilson(hits: int, total: int) -> tuple[float, float]:
@@ -216,6 +271,9 @@ class TermCandidateEvidence:
         ]
         self._bg_seen = len(self._bg_pages)
         self._bg_version = 1 if self._bg_pages else 0
+        self._bg_snapshot = tuple(self._bg_pages)
+        self._bg_host_count = len({h for h, _ in self._bg_snapshot})
+        self._bg_dirty = False
 
         self.exposure = 0  # positive labeled observations
         self.neg_exposure = 0  # irrelevant labeled observations
@@ -234,20 +292,28 @@ class TermCandidateEvidence:
         self._cached_eval: dict[str, dict[str, object]] = {}
         self._cached_neg_key: tuple[int, int] | None = None
         self._cached_neg: tuple[str, ...] = ()
+        self._neg_bg_cache: dict[str, tuple[int, bool]] = {}
+        self._neg_bg_cache_version: int = -1
 
     @property
     def reference(self) -> tuple[str, ...]:
         """Current background texts in the online/bootstrapped reservoir."""
-        return tuple(text for _, text in self._bg_pages)
+        return tuple(text for _, text in self._bg_snapshot)
 
     @property
     def background_host_count(self) -> int:
-        return len({host for host, _ in self._bg_pages})
+        return self._bg_host_count
 
-    def observe_background(self, text: str, *, apex_key: int | None = None) -> None:
-        """Reservoir-sample a crawled page into the unlabeled background contrast pool."""
+    def observe_background(self, text: str, *, apex_key: int | None = None) -> bool:
+        """Sample a non-positive background page; return whether a new contrast snapshot is ready."""
         if not text.strip():
-            return
+            return False
+        if apex_key is not None and int(apex_key) in self._pos_hosts:
+            return False
+        if self.primary and any(
+            _contains_term(text, p, needs_boundary=not has_no_space_content(p)) for p in self.primary
+        ):
+            return False
         self._bg_seen += 1
         host_id = self._resolve_bg_host(apex_key)
         cap = self.parameters.bg_reservoir_size
@@ -261,15 +327,19 @@ class TermCandidateEvidence:
                 self._bg_pages[slot] = (host_id, text)
                 changed = True
         n_bg = len(self._bg_pages)
-        if changed and (
-            n_bg in (16, 20, 32, 40, 64, 128, 256, 512, 1024, cap)
-            or n_bg == self.parameters.min_bg_hosts
-            or (n_bg == cap and self._bg_seen % 500 == 0)
-            or (self._bg_version == 0 and n_bg >= self.parameters.min_bg_hosts)
-        ):
+        self._bg_dirty |= changed
+        warmup = self._bg_seen == n_bg and n_bg in (
+            16, 20, 32, 40, 64, 128, 256, 512, 1024, self.parameters.min_bg_hosts, cap,
+        )
+        if self._bg_dirty and (warmup or (n_bg == cap and self._bg_seen % 500 == 0)):
+            self._bg_snapshot = tuple(self._bg_pages)
+            self._bg_host_count = len({h for h, _ in self._bg_snapshot})
+            self._bg_dirty = False
             self._bg_version += 1
             self._cached_eval_key = None
             self._cached_neg_key = None
+            return True
+        return False
 
     def observe(
         self,
@@ -319,21 +389,29 @@ class TermCandidateEvidence:
                     term = prop.term
                     if (
                         term not in neg_matches or term in excluded_set or term in self.fixed
-                        or len(term) < 2 or _URL_JUNK.match(term) or _BOILERPLATE.search(term)
+                        or len(term) < 2 or _is_junk_term(term)
                     ):
                         continue
                     hosts = self._neg_candidates.get(term)
                     if hosts is None:
                         if len(self._neg_candidates) >= 2_048:
-                            continue
+                            victim = next((k for k, v in self._neg_candidates.items() if not v), None)
+                            if victim is None:
+                                victim = min(self._neg_candidates, key=lambda k: len(self._neg_candidates[k]))
+                                if len(self._neg_candidates[victim]) >= 2:
+                                    continue
+                            del self._neg_candidates[victim]
                         hosts = set()
                         self._neg_candidates[term] = hosts
+                    elif not hosts:
+                        # A positive observation has contradicted this negative candidate.
+                        continue
                     _add_bounded(hosts, host_id)
             self._cached_eval_key = None
             return
 
         # Positive observation
-        matches = matched_terms(text, self.terms.keys() | {p.term for p in proposals})
+        matches = matched_terms(text, self.terms.keys() | self._neg_candidates.keys() | {p.term for p in proposals})
         for term in matches:
             state = self.terms.get(term)
             if state is not None:
@@ -342,30 +420,41 @@ class TermCandidateEvidence:
                 _add_bounded(state.later_pos_hosts, host_id)
                 _record_neighbors(text, term, state.left_chars, state.right_chars)
             # Any term occurring in a positive page cannot be a pure negative disambiguator
-            self._neg_candidates.pop(term, None)
+            if term in self._neg_candidates:
+                self._neg_candidates[term].clear()
 
         self.exposure += 1
         _add_bounded(self._pos_hosts, host_id)
+        if apex_key is not None:
+            cleaned = [entry for entry in self._bg_pages if entry[0] != host_id]
+            if len(cleaned) != len(self._bg_pages):
+                self._bg_pages = cleaned
+                self._bg_snapshot = tuple(self._bg_pages)
+                self._bg_host_count = len({h for h, _ in self._bg_snapshot})
+                self._bg_dirty = False
+                self._bg_version += 1
 
         for prop in proposals:
             term = prop.term
             if (
                 term not in matches or term in excluded_set or term in self.terms or term in self.fixed
                 or len(term) < 2 or any(term in name for name in self.primary)
-                or _URL_JUNK.match(term) or _BOILERPLATE.search(term)
+                or _is_junk_term(term)
             ):
                 continue
-            state = TermEvidence(source=prop.source, priority=prop.priority, birth=self.exposure)
+            state = TermEvidence(source=prop.source, priority=prop.priority, birth=self.exposure, neg_birth=self.neg_exposure)
             _add_bounded(state.pos_hosts, host_id)
             _record_neighbors(text, term, state.left_chars, state.right_chars)
             self.terms[term] = state
         self._prune()
         self._cached_eval_key = None
+        self._cached_neg_key = None
 
     def discard(self, term: str) -> None:
         self.terms.pop(term, None)
         self._neg_candidates.pop(term, None)
         self._cached_eval_key = None
+        self._cached_neg_key = None
 
     def _bg_host_hits(
         self, term: str, state: TermEvidence, *, a_pos: int, a_pos_total: int, a_bg_total: int,
@@ -385,10 +474,8 @@ class TermCandidateEvidence:
         min_lift = self.parameters.min_lift
         min_lb = self.parameters.min_log_odds_bg
         exact = True
-        for host_id, page in self._bg_pages:
-            if host_id in hits or term not in page:
-                continue
-            if needs_boundary and not matched_terms(page, (term,)):
+        for host_id, page in self._bg_snapshot:
+            if host_id in hits or not _contains_term(page, term, needs_boundary=needs_boundary):
                 continue
             hits.add(host_id)
             nh = len(hits)
@@ -420,6 +507,7 @@ class TermCandidateEvidence:
 
         for term, state in self.terms.items():
             pos_exp = max(0, self.exposure - state.birth)
+            neg_exp = self.neg_exposure - state.neg_birth
             a_pos = len(state.pos_hosts)
             a_later = len(state.later_pos_hosts)
             a_neg = len(state.neg_hosts)
@@ -436,14 +524,24 @@ class TermCandidateEvidence:
             prec_neg_lb: float | None = None
             passes_dual = False
 
-            if bg_ready and a_pos >= params.min_positive_hosts and a_later >= 1:
+            if (
+                bg_ready
+                and a_pos >= params.min_positive_hosts
+                and a_later >= 1
+                and state.hits >= params.min_later_positive_hits
+            ):
                 bg_hits = self._bg_host_hits(
                     term, state, a_pos=a_pos, a_pos_total=a_pos_total, a_bg_total=a_bg_total,
                 )
                 lift = wilson(a_pos, a_pos_total)[0] / wilson(bg_hits, a_bg_total)[1]
                 lb_bg = log_odds_lower_bound(a_pos, a_pos_total, bg_hits, a_bg_total)
-                if a_neg_total >= 4:
-                    lb_neg = log_odds_lower_bound(a_pos, a_pos_total, a_neg, a_neg_total)
+                if a_neg_total >= params.neg_min_hosts:
+                    # Pre-discovery negatives were never checked for this term.
+                    # Pair the host contrast with comparable post-discovery page exposures.
+                    lb_neg = min(
+                        log_odds_lower_bound(a_pos, a_pos_total, a_neg, a_neg_total),
+                        log_odds_lower_bound(state.hits, pos_exp, state.neg_hits, neg_exp),
+                    )
                     prec_neg_lb = wilson(a_pos, a_pos + a_neg)[0]
                 else:
                     lb_neg = lb_bg
@@ -468,9 +566,11 @@ class TermCandidateEvidence:
                 "positive_rate": state.hits / pos_exp if pos_exp else None,
                 "positive_hosts": a_pos,
                 "negative_hits": state.neg_hits,
+                "negative_exposure": neg_exp,
+                "negative_rate": state.neg_hits / neg_exp if neg_exp else None,
                 "negative_hosts": a_neg,
                 "reference_hits": bg_hits,
-                "reference_pages": len(self._bg_pages),
+                "reference_pages": len(self._bg_snapshot),
                 "lift": lift,
                 "coherence": 0.0,
                 "boundary_entropy": round(be_score, 3),
@@ -517,7 +617,8 @@ class TermCandidateEvidence:
                 continue
 
             base_weight = min(2.5, max(0.25, 0.45 * min(meta["lb_bg"], meta["lb_neg"] + 1.5)))
-            weight = round(min(3.0, base_weight * (1.0 + 0.5 * coherence)), 3)
+            bg_penalty = 1.0 / (1.0 + 0.12 * (meta["a_bg"] or 0))
+            weight = round(min(3.0, base_weight * bg_penalty * (1.0 + 0.5 * coherence)), 3)
             clean[term] = {**meta, "coherence": coherence, "weight": weight}
 
         # Stage 3: Subsumption & Redundancy Pruning
@@ -529,8 +630,20 @@ class TermCandidateEvidence:
                     continue
                 sh = self.terms[short].pos_hosts
                 lh = self.terms[long].pos_hosts
-                # If `short` almost always appears on the same hosts as `long` and has <= hosts, drop fragment `short`
-                if sh and len(sh & lh) / len(sh) >= 0.90 and len(sh) <= len(lh):
+                overlap = len(sh & lh) / len(sh) if sh else 0.0
+                dominated = (
+                    len(sh) <= len(lh)
+                    and overlap >= 2.0 / 3.0
+                    and (clean[long]["lift"] or 0.0) >= (clean[short]["lift"] or 0.0)
+                    and clean[long]["prec_neg_lb"] >= clean[short]["prec_neg_lb"] - 0.02
+                )
+                bound_fragment = (
+                    overlap >= 0.75
+                    and clean[short]["min_be"] + 0.35 < clean[long]["min_be"]
+                    and clean[long]["prec_neg_lb"] >= clean[short]["prec_neg_lb"] - 0.05
+                )
+                # Drop substring fragment when `long` subsumes its hosts or proves `short` is a bound fragment
+                if sh and ((len(sh) <= len(lh) and overlap >= 0.90) or dominated or bound_fragment):
                     dropped.add(short)
                 # Else if `long` is a narrower extension with no precision gain, drop redundant `long`
                 elif clean[long]["prec_neg_lb"] <= clean[short]["prec_neg_lb"] + 0.05 and len(lh) < len(sh):
@@ -541,6 +654,8 @@ class TermCandidateEvidence:
                 continue
             is_tier_a = (
                 meta["a_pos"] >= params.tier_a_min_positive_hosts
+                and a_neg_total >= params.neg_min_hosts
+                and rows[term]["negative_exposure"] >= params.neg_min_hosts
                 and meta["prec_neg_lb"] >= params.tier_a_min_neg_precision_lb
                 and (meta["a_bg"] == 0 or meta["lift"] >= params.tier_a_min_lift)
             )
@@ -562,7 +677,8 @@ class TermCandidateEvidence:
             "proposal_source": None, "discovery_positive_hits": 0,
             "positive_hits": 0, "positive_exposure": 0, "positive_rate": None,
             "positive_hosts": 0, "negative_hits": 0, "negative_hosts": 0,
-            "reference_hits": None, "reference_pages": len(self._bg_pages),
+            "negative_exposure": 0, "negative_rate": None,
+            "reference_hits": None, "reference_pages": len(self._bg_snapshot),
             "lift": None, "coherence": 0.0, "boundary_entropy": 0.0, "weight": None,
         }
 
@@ -591,18 +707,41 @@ class TermCandidateEvidence:
         cache_key = (self.neg_exposure, self._bg_version)
         if self._cached_neg_key == cache_key:
             return self._cached_neg[:limit]
+        if self._neg_bg_cache_version != self._bg_version:
+            self._neg_bg_cache.clear()
+            self._neg_bg_cache_version = self._bg_version
         eligible = [
             (len(nhosts), term)
             for term, nhosts in self._neg_candidates.items()
-            if len(nhosts) >= params.neg_min_hosts and term not in self.terms
+            if len(nhosts) >= params.neg_min_hosts and term not in self.terms and not _is_junk_term(term)
         ]
         eligible.sort(key=lambda item: (-item[0], item[1]))
         scored: list[tuple[float, int, str]] = []
         for n_neg, term in eligible[:128]:
-            bg_hosts = len({h for h, tx in self._bg_pages if term in tx})
-            lb = log_odds_lower_bound(n_neg, a_neg_total, bg_hosts, a_bg_total)
-            if lb >= 1.2:
-                scored.append((lb, n_neg, term))
+            cached = self._neg_bg_cache.get(term)
+            if cached is not None:
+                cached_hosts, exact = cached
+                lb = log_odds_lower_bound(n_neg, a_neg_total, cached_hosts, a_bg_total)
+                if exact or lb < 1.2:
+                    if lb >= 1.2:
+                        scored.append((lb, n_neg, term))
+                    continue
+            needs_boundary = not has_no_space_content(term)
+            bg_hosts: set[int] = set()
+            exact = True
+            for host_id, tx in self._bg_snapshot:
+                if host_id in bg_hosts or not _contains_term(tx, term, needs_boundary=needs_boundary):
+                    continue
+                bg_hosts.add(host_id)
+                if log_odds_lower_bound(n_neg, a_neg_total, len(bg_hosts), a_bg_total) < 1.2:
+                    exact = False
+                    break
+            count = len(bg_hosts)
+            self._neg_bg_cache[term] = (count, exact)
+            if exact:
+                lb = log_odds_lower_bound(n_neg, a_neg_total, count, a_bg_total)
+                if lb >= 1.2:
+                    scored.append((lb, n_neg, term))
         scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
         self._cached_neg = tuple(term for _, _, term in scored[:64])
         self._cached_neg_key = cache_key
@@ -652,7 +791,7 @@ class TermCandidateEvidence:
                 "negative_observations": self.neg_exposure,
                 "positive_hosts": len(self._pos_hosts),
                 "negative_hosts": len(self._neg_hosts),
-                "reference_pages": len(self._bg_pages),
+                "reference_pages": len(self._bg_snapshot),
                 "reference_hosts": self.background_host_count,
                 "min_positive_hits": self.parameters.min_positive_hosts,
                 "min_lift": self.parameters.min_lift,
@@ -706,7 +845,7 @@ class TermCandidateEvidence:
             "neg_candidates": {k: sorted(v) for k, v in sorted(self._neg_candidates.items())},
             "terms": {
                 term: {
-                    "source": st.source, "priority": st.priority, "birth": st.birth,
+                    "source": st.source, "priority": st.priority, "birth": st.birth, "neg_birth": st.neg_birth,
                     "hits": st.hits, "neg_hits": st.neg_hits,
                     "pos_hosts": sorted(st.pos_hosts), "later_pos_hosts": sorted(st.later_pos_hosts),
                     "neg_hosts": sorted(st.neg_hosts),
@@ -748,12 +887,16 @@ class TermCandidateEvidence:
             if not term or len(term.encode("utf-8")) > 512 or "\n" in term:
                 raise ValueError("invalid term evidence window")
             birth, hits, neg_hits = int(raw["birth"]), int(raw["hits"]), int(raw["neg_hits"])
-            if min(birth, hits, neg_hits) < 0 or birth > result.exposure or hits > max(0, result.exposure - birth):
+            # Older checkpoints certify observed hits only; past misses cannot be reconstructed.
+            neg_birth = int(raw.get("neg_birth", result.neg_exposure - neg_hits))
+            if (min(birth, hits, neg_hits, neg_birth) < 0 or birth > result.exposure
+                    or hits > result.exposure - birth or neg_hits > result.neg_exposure - neg_birth):
                 raise ValueError("invalid term evidence window")
             result.terms[term] = TermEvidence(
                 source=str(raw["source"]),
                 priority=float(raw["priority"]),
                 birth=birth,
+                neg_birth=neg_birth,
                 hits=hits,
                 neg_hits=neg_hits,
                 pos_hosts={int(h) for h in raw["pos_hosts"]},

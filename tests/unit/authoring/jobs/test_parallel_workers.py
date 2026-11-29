@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import time
 
 import pytest
+from migagent import RunDeferred
 
 from aichiver.authoring.execution_policy import default_execution_policy
 from aichiver.authoring.generation.terminal import DiscoveryEnvelope
@@ -35,14 +36,16 @@ def jobs(env, count, *, first=1, selection=False):
 
 
 def policy_limit(env, limit):
-    policy = default_execution_policy()
-    current = [policy.model_copy(update={"concurrency": policy.concurrency.model_copy(update={"authoring": limit})})]
+    def make(value):
+        policy = default_execution_policy()
+        policy.configuration.concurrency.scopes["authoring"] = value
+        return policy
+
+    current = [make(limit)]
     env.service.execution_policy = lambda: current[0]
 
     def change(value):
-        current[0] = current[0].model_copy(update={
-            "concurrency": current[0].concurrency.model_copy(update={"authoring": value}),
-        })
+        current[0] = make(value)
 
     return change
 
@@ -65,6 +68,29 @@ def release_all(env, release):
     for event in release.values():
         event.set()
     env.wait_for_workers()
+
+
+def test_deferred_call_releases_worker_and_resumes_original_run(workflow, monkeypatch):
+    policy_limit(workflow, 1)
+    first, second = jobs(workflow, 2, selection=True)
+    deferred = RunDeferred(time.time() + 600, run_id="deferred-discovery")
+    calls = []
+
+    def select(job, *, run_id=None, **_):
+        calls.append((job.job_id, run_id))
+        if job.job_id == first.job_id and run_id is None:
+            raise deferred
+        return DiscoveryEnvelope(action="skip", package_id=None, apex_id=None, reason="no site")
+
+    monkeypatch.setattr(workflow.generator, "select_target", select)
+    workflow.reconcile()
+    assert workflow.service.get_workflow_run(first.job_id).pending_run_id == deferred.run_id
+    workflow.reconcile()
+    assert calls == [(first.job_id, None), (second.job_id, None)]
+    monkeypatch.setattr(time, "time", lambda: deferred.next_run_at + 1)
+    workflow.reconcile()
+    assert calls[-1] == (first.job_id, deferred.run_id)
+    assert workflow.job(first.job_id).state == "cancelled"
 
 
 def test_default_five_llm_slots_and_publication_progress_independently(workflow, monkeypatch):

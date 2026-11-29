@@ -24,6 +24,7 @@ _WHITESPACE_RE = regex.compile(r"\s+", regex.VERSION1)
 _HORIZONTAL_SPACE_RE = regex.compile(r"\h+", regex.VERSION1)
 _LINE_BREAK_RE = regex.compile(r"\R", regex.VERSION1)
 _WORD_RE = regex.compile(r"[^\W_]+", regex.VERSION1)
+_LATIN_COMPOUND = regex.compile(r"[\p{Latin}\p{M}\p{N}]+(?:[-‐'’][\p{Latin}\p{M}\p{N}]+)+")
 _MAX_CACHED_TEXT_CHARS = 255
 
 
@@ -263,6 +264,14 @@ def _term_boundaries(text: str) -> bytearray:
             boundaries[start] = 0
         boundaries[end] = 1
         previous_alpha = alphabetic
+    return boundaries
+
+
+def compound_term_boundaries(text: str) -> bytearray:
+    """Domain dictionary and mined phrases cannot cut a grapheme or Latin compound."""
+    boundaries = _term_boundaries(text)
+    for match in _LATIN_COMPOUND.finditer(text):
+        boundaries[match.start() + 1:match.end()] = bytes(match.end() - match.start() - 1)
     return boundaries
 
 

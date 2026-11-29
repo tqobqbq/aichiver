@@ -78,6 +78,7 @@ class LlmState(CodedStrEnum):
     DRAINING = ("draining", 9)
     CANCELLING = ("cancelling", 10)
     WAITING_DEPENDENCY = ("waiting_dependency", 11)
+    AWAITING_HUMAN = ("awaiting_human", 12)
 
 
 TERMINAL_LLM_STATES = frozenset({LlmState.SUCCEEDED, LlmState.FAILED, LlmState.CANCELLED, LlmState.REJECTED})

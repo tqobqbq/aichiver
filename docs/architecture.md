@@ -159,24 +159,19 @@ activation 绑定 exact commit，commit export 可由 Git 重建，Git refs 只�
 再清理 refs、缓存和 package resources。数据库删除已提交后，文件清理失败只留下待清理文件，不恢复 package，
 也不自动迁移或删除 package 自建业务表。
 
-Workflow 状态见[发布流程](rollout.md#current-与工作流事实)。`llm_execution_policy` 保存 CLI profiles 和各场景有序候选、session/review 策略，`/llm-config` 可实时编辑。
-`SceneExecutor` 在每次 provider 调用前读取最新策略，只对额度不足、限流、模型/服务不可用顺延。
-`AuthoringService` 通过统一 `LLMRequest` 提供工作目录、Prompt、
-输出 schema、deadline 和可选 continuation。Codex 与 Claude adapter 分别构造本机 `codex exec` 和 `claude --print`
-命令，复用同一个 CLI 执行器完成 cgroup 清理、取消、超时和事件解析；terminal 合同在 adapter 边界统一校验一次，
-JSON schema 从该合同生成。页面标注使用同一调用接口。
-适配器以独立回调报告 provider session ID，原始事件只用于审计。`session.json` 同时保存恢复状态、结构化结果与宿主计量，不再另外写 `result.json`；无需回放原始事件。各生成/修复场景分别选择新会话或续接前序；跨 CLI 环境时保留候选代码与任务上下文并开新会话。
-完整上下文与每次实际请求分别保存，见[请求审计](rollout.md#prompt-与请求审计)。
+Workflow 状态见[发布流程](rollout.md#current-与工作流事实)。`llm_execution_policy` 保存 CLI profiles 和各场景有序候选、session/review 策略，`/llm` 可实时编辑。
+`AuthoringService` 为每次生成、修复及审核提供工作目录、提示词、输出合同和执行上下文。migagent 根据数据库策略选择 provider 并处理会话、回退、取消、超时、结构化输出和计量。页面标注复用同一执行器。
+`FileRunStore` 按 run ID 保存 `checkpoint.json`、`events.jsonl`、每次尝试的请求与提示词，以及宿主产生的 `artifacts/`。
 `authoring_workflows` 保存包所有权、候选、审核与依赖；`llm_jobs` 每行只代表一次 Discovery、生成/修复或 LLM 审核。
 完成的执行 ID 不再重新排队，后续阶段及显式重试创建新 ID。人工审核、依赖等待及发布不占 LLM 队列。
 待执行候选使用内存优先级队列，默认容量 128、低水位 32；运行中的任务已出队。
-启动先从完成游标顺序分批扫描到本轮固定尾部，扫完才分配名额；低水位触发下一轮，空闲时不反复扫描。
+启动时按执行 ID 分批扫描待办，扫完后分配名额。低水位及新提交的工作唤醒后续扫描。
 入队时若满，只允许更高档任务替换最低档最早入队项；被淘汰者仍持久为 queued。
 新任务提交后仅在能压过现有较低档候选时走快速插入，否则留待 sweep；空队列由 sweep 填充。
 优先档为运行故障修复（Package 0 最先）、已有候选的返修与人工修复、Discovery、新生成；同档按本轮入队顺序取出，
 不保证跨轮执行 ID 全局有序。事务提交通知唤醒单实例 leader，依赖解除只按受影响主域和包重新判断。
-`llm_scheduler_state` 将注册尾部与完成前缀游标持久化；事务计数器保证较小 ID 不会晚于已扫描尾部提交。
-完成恰好位于游标下一位时，查询首个未终结 ID 并跨越连续终态；运行中、未入队或被淘汰任务都阻止游标跨越。
+每轮从当前可见的待办开始分页，较小 ID 晚提交或此前被淘汰的任务可由下一轮重新发现。
+`authoring_workflows` 同时持有本工作流的 migagent 恢复检查点，随所属业务行一同清理。
 重启仅将尚未完成的 running 恢复为 queued，并重建内存队列；已完成 CLI 的检查点直接重放结果。
 详见[调度与恢复](llm-job-scheduling.md)。
 Discovery 输出 action、package_id、apex_id 与理由，理由交给随后的 Authoring。生成 prompt 由 `prompts.py` 的固定段落、

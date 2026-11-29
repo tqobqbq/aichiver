@@ -9,45 +9,53 @@ from aichiver.authoring.generation.target_catalog import (
     CatalogPackage,
     TargetCatalog,
     TargetCatalogSnapshot,
-    target_prompt,
+    discovery_request,
 )
 from aichiver.authoring.generation.terminal import DiscoveryEnvelope
 
 
 def test_discovery_prompt_describes_its_decision_contract_and_tools_without_site_answers() -> None:
-    job = SimpleNamespace(review_instruction=None, resolution=None)
+    job = SimpleNamespace(apex_domain_id=42, review_instruction=None, resolution=None)
 
-    prompt = target_prompt(
+    req = discovery_request(
         job,  # type: ignore[arg-type]
         "example.test",
         subject_term="generic subject",
+        subject_aliases=("Alias A",),
+        design_principles="Injected principles.",
+        package_ids=[],
+        cwd=Path("."),
     )
+    sys_text = req.system_prompt or ""
+    prompt = req.prompt
 
     schema = DiscoveryEnvelope.model_json_schema()
     for action in schema["properties"]["action"]["enum"]:
-        assert f'"{action}"' in prompt
+        assert f'"{action}"' in sys_text
     for field in schema["properties"]:
-        assert field in prompt
+        assert field in sys_text
     for source in (
-        'AICHIVER_APPROVED_KNOWLEDGE_ROOT/script-design-principles.md',
         'AICHIVER_AUTHORING_QUICKSTART',
         'AICHIVER_SOURCE_PATHS_JSON',
     ):
-        assert source in prompt
-    assert prompt.count(CLEAN_ROOM) == 1
-    assert platform_schema_policy() in prompt
-    assert "strictly read-only" in prompt
-    assert "pixiv" not in prompt.lower()
-    assert "127.0.0.1" not in prompt
-    assert "generic subject" in prompt
+        assert source in sys_text
+    assert sys_text.count(CLEAN_ROOM) == 1
+    assert "Injected principles." in sys_text
+    assert platform_schema_policy() not in sys_text
+    assert "strictly read-only" in sys_text
+    assert "pixiv" not in (sys_text + prompt).lower()
+    assert "127.0.0.1" not in (sys_text + prompt)
+    assert '"subject_term":"generic subject"' in prompt
+    assert '"apex_domain_id":42' in prompt
+    assert '"subject_aliases":["Alias A"]' in prompt
 
 
 def test_discovery_subject_json_preserves_utf8_topic_text() -> None:
-    prompt = target_prompt(
+    prompt = discovery_request(
         SimpleNamespace(review_instruction=None, resolution="Related apex settled"),  # type: ignore[arg-type]
         "example.test",
-        subject_term="マリア様がみてる",
-    )
+        subject_term="マリア様がみてる", package_ids=[], cwd=Path("."),
+    ).prompt
 
     assert '"subject_term":"マリア様がみてる"' in prompt
     assert "\\u30de" not in prompt

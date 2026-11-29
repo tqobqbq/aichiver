@@ -98,22 +98,63 @@ def test_console_only_allows_llm_configuration_save_and_command_preview(monkeypa
 
     policy = default_execution_policy()
     calls = []
+    monkeypatch.setattr(ExecutionPolicyRepository, "read", lambda self, db, *, lock=False: policy)
     monkeypatch.setattr(ExecutionPolicyRepository, "save", lambda self, db, value: calls.append(value) or value)
     app = create_app(settings=Settings(_env_file=None, console_only=True, enforce_write_origin=False))
     app.dependency_overrides[db_session] = lambda: SimpleNamespace(commit=lambda: calls.append("commit"))
     with TestClient(app, base_url="https://frp.example") as client:
-        payload = policy.model_dump(mode="json")
-        payload["profiles"][0]["name"] = "可在停止时编辑"
-        response = client.put("/api/site-ai/llm-config", json=payload)
+        assert client.get("/api/site-ai/llm-config/panel.js").status_code == 200
+        assert client.get("/api/site-ai/llm-config/ui.js").status_code == 200
+        assert client.get("/api/site-ai/llm-config/ui.css").status_code == 200
+        loaded = client.get("/api/site-ai/llm-config/api/config")
+        assert loaded.status_code == 200
+        data = loaded.json()
+        assert data["features"]["records"] is False
+        assert data["providers"]
+        cfg = data["configuration"]
+        cfg["profiles"][0]["name"] = "可在停止时编辑"
+        response = client.put(
+            "/api/site-ai/llm-config/api/config",
+            json={"configuration": cfg, "scene_extras": data["scene_extras"]},
+        )
         assert response.status_code == 200
-        assert response.json()["policy"] == payload
-        assert calls[0].profiles[0].name == "可在停止时编辑"
+        assert response.json()["configuration"]["profiles"][0]["name"] == "可在停止时编辑"
+        assert calls[0].configuration.profiles[0].name == "可在停止时编辑"
         assert calls[1] == "commit"
-        profile = payload["profiles"][0]
-        command = {key: profile[key] for key in ("adapter", "command", "model", "effort", "extra_args")}
-        preview = client.post("/api/site-ai/llm-config/preview", json=command)
+        preview = client.post(
+            "/api/site-ai/llm-config/api/preview",
+            json={
+                "profile": cfg["profiles"][0],
+                "request": {"prompt": "hello", "cwd": ".", "output_mode": "text", "session_mode": "new"},
+            },
+        )
         assert preview.status_code == 200
-        assert set(preview.json()) == {"new", "resume"}
+        assert "shell_command" in preview.json()
+        calls_listing = client.get("/api/site-ai/llm-config/api/calls")
+        assert calls_listing.status_code == 200
+        call_map = {item["name"]: item for item in calls_listing.json()["calls"]}
+        assert {
+            "discovery",
+            "review",
+            "initial_generation",
+            "validation_repair",
+            "review_revision",
+            "activation_repair",
+            "manual_repair",
+            "runtime_diagnosis",
+            "package_zero",
+            "manual_labels",
+            "auto_labels",
+        } <= set(call_map)
+        assert call_map["manual_labels"]["system"]["parts"][0]["shared_with"] == [
+            {"name": "auto_labels", "label": "自动抽样页面标注"}
+        ]
+        p0_preview = client.post(
+            "/api/site-ai/llm-config/api/calls/package_zero/preview",
+            json={"cwd": ".", "use_placeholders": True},
+        )
+        assert p0_preview.status_code == 200
+        assert p0_preview.json()["effective_scene"] == "runtime_diagnosis"
         assert client.post("/api/operator/topic/run", json={}).status_code == 503
 
 

@@ -25,8 +25,7 @@ storage 只保存 package 明确提交的 bytes 或显式 archive capture。一�
 - `site_ai_packages`：稳定 package ID、未解决的 `runtime_paused` 故障状态、nullable
   `current_commit_oid`，以及可选 frontend registration name/static root；
 - `llm_jobs`：单次 LLM 执行的 ID、工作流 ID、阶段及状态；终态不可重新运行。
-- `llm_scheduler_state`：事务注册尾部和连续终态完成游标，取消/失败同样属于终态。
-- `authoring_workflows`：authoring job 的运行及终态、target、latest instruction、`candidate_commit_oid` 和 review epoch（`claim_epoch`）；Discovery 的跨域等待仅增加 nullable `wait_for_apex_id`，与 `waiting_dependency` 在同一事务提交；
+- `authoring_workflows` 保存业务状态、migagent 工作流检查点、target、latest instruction、`candidate_commit_oid` 和审核 epoch（`claim_epoch`）。Discovery 的跨域等待关联 `wait_for_apex_id`，与 `waiting_dependency` 在同一事务提交。
 - `site_ai_authoring_policy`：单行 success/failure weight、原生 `INTEGER[] thresholds` 和 GLOBAL_NOTES AUTO/MANUAL 设置；
 - `topic_page_labels`：直接以 `url_id` 为主键的当前有效人工或 LLM 标签，无独立 label ID、sequence 或 recent 索引；术语及其曝光时钟在流式 checkpoint 中；
 - `runtime_failure_events`：仅保存默认 Package 0 的未知执行失败及诊断关联，不重复保存恒定 package ID；

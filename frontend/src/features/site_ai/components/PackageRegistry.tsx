@@ -9,7 +9,7 @@ import { RecordIdentity, RecordTable } from '@/shared/components/RecordTable';
 import { statusTone } from '@/shared/lib/status';
 import { useToast } from '@/shared/lib/toast';
 import { SpaLink } from '@/shared/lib/navigation';
-import { conversationHref } from '@/features/conversations/format';
+import { conversationHref } from '@/features/llm/Page';
 
 
 export const PackageRegistry = () => {

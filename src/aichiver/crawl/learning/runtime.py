@@ -24,6 +24,7 @@ from aichiver.learning.page_model import (
     ModelParameters,
     PageEncoder,
     PageModel,
+    PageScore,
     fast_sparse_hash,
 )
 from aichiver.learning.policy import PolicyError, TopicLearningPolicy, load_topic_learning_policy
@@ -33,6 +34,14 @@ from aichiver.learning.topic.features import PageFeatureExtraction
 _LOG = logging.getLogger(__name__)
 CHECKPOINT_NAME = "page-model.npz"
 VERIFY_VALUE = 0.5
+
+
+def prediction_from_score(score: PageScore) -> LearningPrediction:
+    acquisition = 0.40 * score.fisher_info + 0.35 * score.disagreement + 0.25 * math.sqrt(score.p)
+    return LearningPrediction(
+        score.p, score.percentile, verify=score.p >= VERIFY_VALUE,
+        acquisition=acquisition, disagreement=score.disagreement,
+    )
 
 
 class CoordinatorLearningRuntime:
@@ -59,6 +68,7 @@ class CoordinatorLearningRuntime:
         self._lock = RLock()
         self._log_lock = Lock()
         self._unsaved_updates = 0
+        self._reference_dirty = False
         self._observer: Callable[[int, int, PageFeatureExtraction, LearningPrediction], None] | None = None
         self._sampler_status: Callable[[], dict[str, object]] | None = None
         self._frontier_counts: Counter[str] = Counter()
@@ -94,36 +104,31 @@ class CoordinatorLearningRuntime:
             score = self._model.score(emb, scalars, sparse_vec=sp_vec)
         finally:
             self._lock.release()
-        acquisition = (
-            0.40 * score.fisher_info
-            + 0.35 * score.disagreement
-            + 0.25 * math.sqrt(max(score.p, 0.0))
-        )
-        return LearningPrediction(
-            score.p,
-            score.percentile,
-            verify=score.p >= VERIFY_VALUE,
-            acquisition=acquisition,
-            disagreement=score.disagreement,
-        )
+        return prediction_from_score(score)
 
     def observe_unlabeled(
         self,
         extraction: PageFeatureExtraction,
         *,
         apex_key: int | None = None,
+        prediction: LearningPrediction | None = None,
     ) -> None:
         """Feed a committed fetched page into the online reference and keyword background pools."""
         if self._closed or not extraction.has_sufficient_label_evidence:
             return
-        if self._keyword_matcher is not None:
+        likely_topic_positive = (
+            extraction.primary_distinct > 0
+            or (prediction is not None and prediction.available and (prediction.value or 0.0) >= 0.10)
+        )
+        if self._keyword_matcher is not None and not likely_topic_positive:
             self._keyword_matcher.observe_background(extraction.readable_text, apex_key=apex_key)
         if self._model is None or self._model.reference_mode != "online_reservoir":
             return
-        emb, _, sp_vec = self._encode_inputs(extraction)
+        emb, scalars, sp_vec = self._encode_inputs(extraction)
         with self._lock:
             if not self._closed:
-                self._model.observe_unlabeled(emb, sp_vec)
+                self._model.observe_unlabeled(emb, sp_vec, scalars=scalars)
+                self._reference_dirty = True
 
     def record_page_label(
         self,
@@ -183,7 +188,7 @@ class CoordinatorLearningRuntime:
         if observer is not None:
             observer(url_id, capture_id, extraction, prediction)
         else:
-            self.observe_unlabeled(extraction)
+            self.observe_unlabeled(extraction, prediction=prediction)
 
     def record_frontier_decisions(self, entry: dict[str, object]) -> None:
         """Count one source page's admission decisions and append them to the comparison log."""
@@ -225,10 +230,7 @@ class CoordinatorLearningRuntime:
             if self._closed:
                 return
             self._closed = True
-            if self._unsaved_updates or (
-                self._model is not None and self._model.reference_mode == "online_reservoir"
-                and self._model._res_seen > 0 and not self._checkpoint_path.exists()
-            ):
+            if self._unsaved_updates or self._reference_dirty:
                 self._save()
             if self._keyword_matcher is not None:
                 self._keyword_matcher.flush()
@@ -242,6 +244,7 @@ class CoordinatorLearningRuntime:
             self._failure = failure
         else:
             self._unsaved_updates = 0
+            self._reference_dirty = False
 
     def _require_open(self) -> None:
         if self._closed:
@@ -270,6 +273,7 @@ def build_coordinator_learning_runtime(
             parameters,
             tuple(arm.name.lower() for arm in LabelArm),
             reference=reference,
+            reference_vocabulary=None if keyword_matcher is None else keyword_matcher.base_snapshot(),
         )
     except Exception as exc:
         _LOG.exception("topic learning is disabled")

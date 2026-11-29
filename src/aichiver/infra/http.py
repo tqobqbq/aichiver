@@ -313,6 +313,7 @@ class DirectHttpClient:
 
         hooks = client.event_hooks["request"]
         hooks.append(before_send)
+        started_ns = time.monotonic_ns()
         response = None
         chunks: list[bytes] = []
         resolved_type: ResponseType | None = None
@@ -413,14 +414,17 @@ class DirectHttpClient:
             return fetched
         except httpx.TransportError as failure:
             partial = None if response is None else received_response()
+            elapsed_ns = max(0, time.monotonic_ns() - started_ns) if partial is None else partial.elapsed_ns
             if partial is not None and state.on_response is not None:
                 state.on_response(partial)
-            if state.on_failure is not None:
-                state.on_failure(fetch, failure)
-            raise FetchError(
+            err = FetchError(
                 failure,
                 partial_response=partial,
-            ) from failure
+            )
+            err.elapsed_ns = elapsed_ns
+            if state.on_failure is not None:
+                state.on_failure(fetch, err)
+            raise err from failure
         finally:
             hooks.remove(before_send)
             if response is not None:

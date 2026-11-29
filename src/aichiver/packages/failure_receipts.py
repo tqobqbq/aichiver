@@ -28,6 +28,7 @@ class FailureReceipt:
     finished_at: datetime
     capture: CaptureRef | None = None
     count_apex_failure: bool = True
+    elapsed_ns: int = 0
 
 
 def persist_failure_receipts(
@@ -61,5 +62,6 @@ def persist_failure_receipts(
                 writer.store_failure(
                     receipt.request, error_kind=receipt.error_kind, error_message=receipt.error_message,
                     response=receipt.response, finished_at=receipt.finished_at,
+                    elapsed_ns=receipt.elapsed_ns,
                 )
         db.commit()

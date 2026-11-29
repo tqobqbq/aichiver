@@ -26,8 +26,9 @@ const statusBadgeLabel = (candidate: TermCandidate) => {
   return 'Enabled';
 };
 
-const TermCard = ({ candidate, busy, onDecision }: {
+const TermCard = ({ candidate, referenceHosts, busy, onDecision }: {
   candidate: TermCandidate;
+  referenceHosts: number;
   busy: boolean;
   onDecision: (candidate: TermCandidate, value: TermDecision) => void;
 }) => (
@@ -43,12 +44,14 @@ const TermCard = ({ candidate, busy, onDecision }: {
       <div><dt>Discovery hits</dt><dd>{candidate.discovery_positive_hits} (excluded from later counts)</dd></div>
       <div><dt>Evidence</dt><dd>{evidenceLabels[candidate.evidence_status]}</dd></div>
     </dl>
-    <section className="detail-section" aria-label="Later positive observations">
-      <h4>Later positive observations</h4>
+    <section className="detail-section" aria-label="Evidence after discovery">
+      <h4>Evidence after discovery</h4>
       <dl className="status-detail-grid">
         <div><dt>Positive hits / observations</dt><dd>{candidate.positive_hits} / {candidate.positive_exposure}</dd></div>
         <div><dt>Positive rate</dt><dd>{percentage(candidate.positive_rate)}</dd></div>
-        <div><dt>Reference hits / pages</dt><dd>{candidate.reference_hits === null ? 'Not counted yet' : `${candidate.reference_hits} / ${candidate.reference_pages}`}</dd></div>
+        <div><dt>Negative hits / observations</dt><dd>{candidate.negative_hits ?? 0} / {candidate.negative_exposure ?? 0}</dd></div>
+        <div><dt>Negative rate</dt><dd>{percentage(candidate.negative_rate ?? null)}</dd></div>
+        <div><dt>Reference hits / hosts</dt><dd>{candidate.reference_hits === null ? 'Not counted yet' : `${candidate.reference_hits} / ${referenceHosts}`}</dd></div>
         <div><dt>Lift</dt><dd>{candidate.lift === null ? 'No data' : `${candidate.lift.toFixed(1)}×`}</dd></div>
       </dl>
     </section>
@@ -84,7 +87,7 @@ export const TermCandidateReview = () => {
   const rows = data?.items ?? [];
   const manualCount = rows.filter(isManual).length;
   const renderCard = (candidate: TermCandidate) => (
-    <TermCard key={candidate.term} candidate={candidate} busy={decision.isPending}
+    <TermCard key={candidate.term} candidate={candidate} referenceHosts={data?.evidence.reference_hosts ?? candidate.reference_pages} busy={decision.isPending}
       onDecision={(candidate, value) => decision.mutate({ candidate, value })} />
   );
 
@@ -100,9 +103,9 @@ export const TermCandidateReview = () => {
             <p>Received {data.evidence.positive_observations} positive labeled observations; terms are compared with {data.evidence.reference_pages} reference pages.</p>
             <p className="muted">Counts reflect new labeled observations received here, not unique pages across the crawl. Model predictions do not validate terms.</p>
             <p className="muted">Re-labeling the same capture does not add observations or rewrite past totals.</p>
-            <p className="muted">Automatic candidates need at least {data.evidence.min_positive_hits} later positive hits and a lift of at least {data.evidence.min_lift}: the conservative positive hit rate divided by the conservative hit rate in the reference pages. Discovery is excluded.</p>
+            <p className="muted">Automatic candidates need evidence from at least {data.evidence.min_positive_hits} positive hosts, a later positive match, and a conservative positive-to-background host rate ratio of at least {data.evidence.min_lift}.</p>
             <p className="muted">Reference hits are counted only as far as the lift decision needs, so common words show a capped count.</p>
-            <p className="muted">Pinned terms and automatic candidates act as topic keywords: a link whose text or URL contains one is admitted, and matches count toward the page keyword score. Excluded terms never do.</p>
+            <p className="muted">Pinned and Tier A terms contribute to link admission and page scoring. Tier B terms contribute only to page scoring.</p>
             {data.evidence.positive_observations === 0 ? (
               <p className="term-evidence-empty" role="status">No new labeled evidence yet. Existing manual decisions remain available.</p>
             ) : null}

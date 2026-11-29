@@ -117,6 +117,8 @@ class CallObservations:
     failure_count_owned: bool = False
     package_returned: bool = False
     host_failure: bool = False
+    settled_score: int | None = None
+    settled_page_pct: int | None = None
     host_phases: dict[str, dict[str, float | None]] = field(default_factory=dict)
     # SDK requests served for the entry task, by host function name.
     sdk_calls: Counter[str] = field(default_factory=Counter)

@@ -85,6 +85,7 @@ def test_fresh_baseline_installs_exact_identity_sequences(
             "full_domains.id": uncached,
             "get_urls.id": ("i", "d", 0, 0, 1024),
             "authoring_workflows.id": uncached,
+            "llm_jobs.id": uncached,
             "llm_conversations.id": uncached,
             "llm_conversation_messages.id": uncached,
             "post_urls.id": ("i", "d", 0, 0, 1024),

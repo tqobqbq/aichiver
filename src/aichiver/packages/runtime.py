@@ -272,6 +272,25 @@ class PackageRuntime:
         if failures:
             raise BaseExceptionGroup("PackageRuntime close failed", failures)
 
+    def busy_packages(self) -> set[int]:
+        """Packages whose write queue/concurrency is currently saturated."""
+        busy: set[int] = set()
+        with self._condition:
+            for package_id, slot in self._packages.items():
+                if slot.blocked or slot.starting is not None:
+                    busy.add(package_id)
+                    continue
+                writers = slot.writers()
+                if any(run.kind != "parallel" for run in writers) or any(
+                    run.kind != "parallel" for run in slot.queue
+                ):
+                    busy.add(package_id)
+                    continue
+                limit = slot.cell.concurrency if slot.cell is not None and slot.cell.alive else (8 if package_id == 0 else 1)
+                if len(writers) + len(slot.queue) >= limit:
+                    busy.add(package_id)
+        return busy
+
     def status_snapshot(self) -> dict[str, object]:
         with self._condition:
             return {

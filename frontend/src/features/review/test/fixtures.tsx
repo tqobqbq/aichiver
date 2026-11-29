@@ -49,6 +49,7 @@ export const termCandidate = (values: Partial<TermCandidate> = {}): TermCandidat
   term: 'supported term', status: 'contrasting', evidence_status: 'contrasting',
   proposal_source: 'quoted_phrase', discovery_positive_hits: 1,
   positive_hits: 2, positive_exposure: 3, positive_rate: 2 / 3,
+  negative_hits: 1, negative_exposure: 20, negative_rate: 0.05,
   reference_hits: 1, reference_pages: 2000, lift: 123.45, ...values,
 });
 

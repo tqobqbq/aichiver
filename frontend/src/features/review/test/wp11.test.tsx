@@ -383,18 +383,19 @@ describe('term candidate review', () => {
     const user = userEvent.setup();
     await user.click(screen.getByRole('tab', { name: 'Term Candidates' }));
     const card = (await screen.findByRole('heading', { name: candidate.term })).closest('article')!;
-    expect(within(card).getByRole('heading', { name: 'Later positive observations' })).toBeVisible();
+    expect(within(card).getByRole('heading', { name: 'Evidence after discovery' })).toBeVisible();
     for (const [name, value] of [
       ['Proposal source', 'quoted phrase'], ['Discovery hits', '1 (excluded from later counts)'],
       ['Evidence', 'Far more frequent in later positives than in reference pages'], ['Positive hits / observations', '2 / 3'],
-      ['Positive rate', '66.7%'], ['Reference hits / pages', '1 / 2000'], ['Lift', '123.5×'],
+      ['Positive rate', '66.7%'], ['Negative rate', '5%'], ['Negative hits / observations', '1 / 20'],
+      ['Reference hits / hosts', '1 / 2000'], ['Lift', '123.5×'],
     ]) {
       expect(within(card).getByText(name).nextElementSibling).toHaveTextContent(value);
     }
     expect(screen.getByText('Received 4 positive labeled observations; terms are compared with 2000 reference pages.')).toBeVisible();
     expect(screen.getByText(/not unique pages across the crawl.*Model predictions do not validate terms/)).toBeVisible();
     expect(screen.getByText('Re-labeling the same capture does not add observations or rewrite past totals.')).toBeVisible();
-    expect(screen.getByText(/at least 2 later positive hits and a lift of at least 100/)).toBeVisible();
+    expect(screen.getByText(/at least 2 positive hosts.*ratio of at least 100/)).toBeVisible();
     expect(screen.getByText(/common words show a capped count/)).toBeVisible();
     for (const name of ['Support', 'Occurrences', 'Independent support', 'Soft support', 'Cohesion', 'Boundary entropy', 'Direct score', 'Score']) {
       expect(within(card).queryByText(name)).not.toBeInTheDocument();
@@ -433,7 +434,7 @@ describe('term candidate review', () => {
     const card = within(details).getByRole('heading', { name: pending.term }).closest('article')!;
     expect(within(card).getByText('Positive hits / observations').nextElementSibling).toHaveTextContent('0 / 0');
     expect(within(card).getByText('Positive rate').nextElementSibling).toHaveTextContent('No data');
-    expect(within(card).getByText('Reference hits / pages').nextElementSibling).toHaveTextContent('Not counted yet');
+    expect(within(card).getByText('Reference hits / hosts').nextElementSibling).toHaveTextContent('Not counted yet');
     expect(within(card).getByText('Lift').nextElementSibling).toHaveTextContent('No data');
     expect(within(card).getByText('Awaiting later evidence')).toBeVisible();
     await user.click(within(card).getByRole('button', { name: 'Pin' }));

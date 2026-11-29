@@ -85,10 +85,9 @@ Authoring 会话目录区分恢复输入和真正交给适配器的请求：
 - `request-NN-AA.json` 是该 turn 第 AA 次 provider 尝试的最终请求，包含 prompt 引用或不同于完整上下文的实际 prompt、schema、配置、workspace、
   continuation、场景、full/delta 标记及对应完整上下文文件名。fallback 切换 provider 时另存一份，
   其中包含实际追加的新会话说明。文件在适配器调用前写入，不证明 provider 已成功接收或完成执行。
-- `events.jsonl` 的 `llm_request_prepared` 给出请求文件名，provider 原始事件保留执行证据；宿主计量只保存在 `session.json`。
-- `session.json` 合并恢复检查点、结构化结果和 turn 计量，引用完整 prompt；不会把缺少前序规则的增量请求当作恢复上下文。
+- `events.jsonl` 记录运行事件，`checkpoint.json` 保存请求、尝试、会话及最终结果。调用点的实际提示词保存在 `attempt-*/prompt.txt`。
+- 已完成执行的结果可在进程重启后读回，宿主根据运行元数据找到所属工作流。
 
-同一执行 ID 对应固定会话目录；CLI 完成后、工作流状态应用前退出，重启直接使用已保存结果。
 候选工作区每个工作流只保留一个，阶段切换与中断恢复使用相同路径；验证事件引用独立报告文件。
 对比模型输入时读取 request 文件：有 `prompt_file` 则读取它，否则读取内嵌 `prompt`；检查完整任务或重启恢复时读取 checkpoint 与其引用的 prompt。
 

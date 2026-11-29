@@ -8,6 +8,7 @@ from threading import Barrier, Event
 from types import SimpleNamespace
 
 import pytest
+from migagent import AdapterResult, default_profile
 from sqlalchemy.exc import DataError
 
 from site_package_sdk import UrlScoreConflict
@@ -24,7 +25,8 @@ from aichiver.crawl.learning.providers import (
 from aichiver.crawl.learning.review import TopicReviewService
 from aichiver.crawl.learning.review import PageEvidence, PageEvidenceUnavailable
 from aichiver.crawl.learning.llm_labels import LLMPageLabelProvider
-from aichiver.authoring.llm import LLMResult, TurnMetrics
+from aichiver.authoring.execution import SceneExecutor
+from aichiver.authoring.execution_policy import default_execution_policy
 from aichiver.keyword_matcher import KeywordMatcherSnapshot
 from aichiver.db.enums import LabelArm, PageDiscoveryLabel, TopicPageLabel
 from aichiver.crawl.learning.label_sampler import LabelSampler
@@ -96,19 +98,25 @@ def test_llm_batch_persists_current_metadata_and_checks_capture(
     monkeypatch.setattr(service, "page_evidence", lambda db, *, url_id, vocabulary: PageEvidence(latest_get_capture_id(db, url_id), features))
     calls = []
 
-    def structured(request):
-        calls.append(request)
-        if change_capture:
-            with postgres_session_factory.begin() as concurrent:
-                concurrent.add(GetCapture(
-                    id=124, url_id=10, artifact_id=1, content_type_code=1, http_status=200,
-                ))
-        return LLMResult(value=request.response_model(direct="weak", discovery="useful"), metrics=TurnMetrics('codex', 'fake-model', 'low', 0.1))
+    class Adapter:
+        def run(self, request, profile, **kwargs):
+            calls.append(request)
+            if change_capture:
+                with postgres_session_factory.begin() as concurrent:
+                    concurrent.add(GetCapture(
+                        id=124, url_id=10, artifact_id=1, content_type_code=1, http_status=200,
+                    ))
+            return AdapterResult(status="succeeded", model_invoked=True,
+                                 structured_output={"direct": "weak", "discovery": "useful"})
 
+    policy = default_execution_policy()
+    profile = default_profile("openai_responses", id="label-http")
+    policy.configuration.profiles.append(profile)
+    policy.configuration.scenes["manual_labels"].profiles = [profile.id]
     provider = LLMPageLabelProvider(
         vocabulary=lambda: KeywordMatcherSnapshot(version="test", primary_terms=("topic",)),
         authoring_cgroup_root=tmp_path / "cgroup",
-        executor=SimpleNamespace(run=lambda scene, request, context, **kwargs: structured(request)),
+        executor=SceneExecutor(lambda: policy, adapter_factory=lambda _name: Adapter(), run_root=tmp_path / "runs"),
     )
     with postgres_session_factory() as db:
         result = service.label_pages_with_provider(db, provider=provider, vocabulary=None, limit=5)

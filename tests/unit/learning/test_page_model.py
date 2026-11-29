@@ -104,7 +104,7 @@ def test_dual_view_exact_map_lgbm_fusion_and_ipw_calibration(tmp_path) -> None:
     status = model.status()
     assert status["sparse_active"] is True
     assert status["meta_model"] == "lgbm"
-    assert -5.0 <= status["calib_shift"] <= 0.0
+    assert math.isfinite(status["calib_shift"])
     assert np.all(np.linalg.eigvalsh(model.variance) > 0)
 
     pos_score = model.score(*_sample(rng, True))
@@ -112,7 +112,7 @@ def test_dual_view_exact_map_lgbm_fusion_and_ipw_calibration(tmp_path) -> None:
     assert pos_score.p > neg_score.p
     assert pos_score.percentile > 0.95 > neg_score.percentile
 
-    # Full v3 checkpoint round-trip including LightGBM booster, sparse weights, calibration, and buffer
+    # Checkpoint round-trip including LightGBM booster, sparse weights, calibration, and buffer
     path = tmp_path / "page-model.npz"
     probe = _sample(rng, True)
     model.save(path)
@@ -158,7 +158,7 @@ def test_census_holds_estimate_before_each_label_by_block_and_arm() -> None:
     assert (first["first_label"], first["labels"]) == (1, CENSUS_BLOCK_LABELS)
     assert (second["first_label"], second["labels"]) == (CENSUS_BLOCK_LABELS + 1, 1)
     assert first["arms"]["value"] == {"labels": 1, "positives": 1, "expected_positives": round(before, 3)}
-    assert first["unbiased_labels"] == CENSUS_BLOCK_LABELS - 1 and first["unbiased_log_loss"] > 0
+    assert first["unbiased_labels"] == 99 and first["unbiased_log_loss"] > 0
     positives = sum(arm["positives"] for arm in first["arms"].values())
     assert first["missed_positives"] + first["verify_labels"] - first["false_alarms"] == positives
     assert second["unbiased_labels"] == 1 and second["verify_precision"] in {None, 0.0, 1.0}
@@ -167,3 +167,82 @@ def test_census_holds_estimate_before_each_label_by_block_and_arm() -> None:
 def test_missing_checkpoint_starts_from_the_prior(tmp_path) -> None:
     model = PageModel.load(tmp_path / "absent.npz", DIM, PARAMETERS, ARMS, reference=None)
     assert (model.mean[0], model.mean[1 + DIM], model.labels) == (-2.0, 1.0, 0)
+
+
+def test_reservoir_ranks_keyword_evidence_against_observed_keywords(tmp_path) -> None:
+    model = PageModel(DIM, PARAMETERS, ARMS)
+    emb = np.zeros(DIM)
+    scalars = np.zeros(SCALAR_FEATURE_COUNT)
+    for i in range(16):
+        scalars[0] = i
+        model.observe_unlabeled(emb, {}, scalars=scalars.copy())
+    scalars[0] = 8
+    assert model.score(emb, scalars).percentile == pytest.approx(8 / 17)
+    model.save(tmp_path / "rank.npz")
+    restored = PageModel.load(tmp_path / "rank.npz", DIM, PARAMETERS, ARMS)
+    assert restored.score(emb, scalars) == model.score(emb, scalars)
+
+
+def test_calibration_uses_only_random_prelabel_logits() -> None:
+    model = PageModel(DIM, PARAMETERS, ARMS)
+    # Keep the raw forecast fixed while independently sampled outcomes contradict it.
+    for _ in range(15):
+        model.mean[:] = 0.0
+        model.update(np.zeros(DIM), np.zeros(SCALAR_FEATURE_COUNT), 1, "random")
+    for _ in range(10):
+        model.update(np.zeros(DIM), np.zeros(SCALAR_FEATURE_COUNT), 0, "audit")
+    assert model.status()["calib_shift"] > 1.0
+    assert model.status()["census"][0]["unbiased_labels"] == 15
+
+
+def test_meta_requires_independent_training_hosts() -> None:
+    rng = np.random.default_rng(11)
+    model = PageModel(DIM, PARAMETERS, ARMS)
+    for i in range(75):
+        emb, scalars, txt = _sample(rng, i % 2 == 0)
+        model.update(emb, scalars, float(i % 2 == 0), "value", text=txt, apex_key=1)
+    assert model.status()["sparse_active"]
+    assert model.status()["meta_model"] == "linear"
+
+
+def test_fast_sparse_hash_samples_four_windows_and_disagreement_is_prior_aligned() -> None:
+    from aichiver.learning.page_model import fast_sparse_hash
+
+    tail_token = "リリアン女学園山百合会"
+    long_text = ("导航菜单模板" * 1000) + tail_token
+    vec = fast_sparse_hash(long_text)
+    vec_without = fast_sparse_hash("导航菜单模板" * 1000)
+    assert vec != vec_without
+
+    rng = np.random.default_rng(19)
+    ref = _reference(rng, pages=200)
+    params = ModelParameters(
+        prior_intercept=-6.5, prior_keyword_weight=1.0,
+        intercept_variance=4.0, weight_variance_total=4.0,
+        reservoir_size=200, refit_every=25, lgbm_min_labels=200,
+    )
+    model = PageModel(DIM, params, ARMS, reference=ref)
+    for i in range(50):
+        pos = i < 10
+        emb, sc, txt = _sample(rng, pos)
+        model.update(emb, sc, float(pos), "warm", text=txt, apex_key=i % 20)
+    assert model.status()["sparse_active"] is True
+    # An ordinary irrelevant page must have tiny prior-aligned disagreement (not ~0.20 base-rate bias)
+    neg_score = model.score(*_sample(rng, False))
+    assert neg_score.disagreement < 0.05
+
+
+def test_two_parameter_calibration_shrinks_overconfident_audit_tail() -> None:
+    rng = np.random.default_rng(23)
+    ref = _reference(rng, pages=200)
+    model = PageModel(DIM, PARAMETERS, ARMS, reference=ref)
+    # 20 random negatives + 10 audit rows with mixed outcomes on high logits -> calib_scale < 1.0
+    for i in range(20):
+        emb, sc, txt = _sample(rng, False)
+        model.update(emb, sc, 0.0, "random", text=txt, propensity=0.05, apex_key=i)
+    for i in range(10):
+        emb, sc, txt = _sample(rng, True)
+        model.update(emb, sc, float(i < 4), "audit", text=txt, propensity=0.8, apex_key=100 + i)
+    model._exact_refit()
+    status = model.status()
+    assert 0.40 <= status["calib_scale"] < 1.0

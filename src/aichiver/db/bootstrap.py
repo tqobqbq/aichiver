@@ -8,12 +8,16 @@ from sqlalchemy.orm import Session
 from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
 from aichiver.artifact_identity import artifact_content_key
 from aichiver.artifact_locator import EMPTY_ARTIFACT_FILE_ID, EMPTY_ARTIFACT_ID
-from aichiver.db.models import Artifact, ArtifactFile, LlmSchedulerState, SiteAiAuthoringPolicy, SiteAiPackage
+from aichiver.db.models import (
+    Artifact,
+    ArtifactFile,
+    SiteAiAuthoringPolicy,
+    SiteAiPackage,
+)
 
 _REQUIRED_ROWS = (
     (ArtifactFile, {"id": EMPTY_ARTIFACT_FILE_ID, "written_bytes": 1}),
     (SiteAiPackage, {"id": 0}),
-    (LlmSchedulerState, {"id": 1, "registered_tail": -1, "completed_cursor": -1}),
     (Artifact, {"id": EMPTY_ARTIFACT_ID, "content_key": artifact_content_key(b"")}),
     (SiteAiAuthoringPolicy, {
         "id": 1, "success_weight": 5, "failure_weight": 1,
@@ -29,14 +33,10 @@ def bootstrap_database(db: Session, *, storage: LocalArtifactStorage) -> dict[st
     for model, values in _REQUIRED_ROWS:
         db.execute(insert(model).values(**values).on_conflict_do_nothing())
     from aichiver.authoring.execution_policy import default_execution_policy
-    from aichiver.config import get_settings
     from aichiver.db.models import LlmExecutionPolicy
 
-    settings = get_settings()
     db.execute(insert(LlmExecutionPolicy).values(
-        id=1, document=default_execution_policy(
-            settings.site_ai_llm, settings.site_ai_turn_timeout_seconds,
-        ).model_dump(mode="json"),
+        id=1, document=default_execution_policy().model_dump(mode="json"),
     ).on_conflict_do_nothing())
     db.commit()
     return {"default_package_id": 0, "empty_artifact_file_id": 0, "empty_artifact_id": 0}

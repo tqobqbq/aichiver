@@ -16,7 +16,7 @@ from aichiver.authoring.review_preview import CandidatePreviewManager, preview_b
 from aichiver.authoring.testing import sandbox, _free_port
 from aichiver.config import Settings
 from aichiver.db.enums import LlmJobPhase, LlmJobState, LlmOperation, LlmState
-from aichiver.db.models import AuthoringWorkflow, LlmJob, LlmSchedulerState
+from aichiver.db.models import AuthoringWorkflow, LlmJob
 from aichiver.packages.source.repository import PackageRepository
 from aichiver.packages.source.workspaces import CandidateWorkspaceStore
 from tests.helpers.preview_candidate import candidate
@@ -70,7 +70,6 @@ def seed(*, payload):
         'SELECT stage,setting FROM sample_state WHERE id=1',
         "SELECT stage,setting,(SELECT current_commit_oid FROM site_ai_packages WHERE id=1) AS revision,"
         "(SELECT count(*) FROM llm_jobs WHERE id=2) AS llm_history,"
-        "(SELECT registered_tail FROM llm_scheduler_state WHERE id=1) AS tail,"
         "(SELECT count(*) FROM authoring_workflows WHERE id=2) AS workflow_history,"
         "(SELECT count(*) FROM lifecycle_calls WHERE phase='prepare') AS prepares,"
         "(SELECT count(*) FROM lifecycle_calls WHERE phase='trial') AS trials FROM sample_state WHERE id=1"))
@@ -90,7 +89,6 @@ def seed(*, payload):
             db.add(AuthoringWorkflow(id=2, conversation_id=1, state=LlmState.SUCCEEDED,
                                      operation=LlmOperation.REPAIR, target_package_id=1))
             db.add(LlmJob(id=2, workflow_id=2, phase=LlmJobPhase.AUTHORING, state=LlmJobState.SUCCEEDED))
-            db.get(LlmSchedulerState, 1).registered_tail = 2
             db.commit()
         settings = source.settings.model_copy(update={'site_ai_authoring_cgroup_root': str(cgroup),
                                                       'site_ai_snapshot_root': str(snapshot_source)})
@@ -166,7 +164,7 @@ def seed(*, payload):
                         time.sleep(.1)
 
                 expected = {'stage': 2, 'setting': 7, 'prepares': 1, 'trials': 1,
-                            'revision': commit, 'llm_history': 1, 'tail': 2, 'workflow_history': 1}
+                            'revision': commit, 'llm_history': 1, 'workflow_history': 1}
                 assert readback() == expected
                 stopped = client.delete(api, params={'candidate_commit_oid': commit})
                 assert stopped.status_code == 200 and stopped.json()['state'] == 'validated'

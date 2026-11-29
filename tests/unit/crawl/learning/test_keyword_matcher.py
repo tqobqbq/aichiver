@@ -36,6 +36,8 @@ def _validate_watershed(runtime: TopicKeywordMatcherRuntime) -> None:
     ]
     for idx, text in enumerate(texts, start=1):
         runtime.observe_term_label(text, "strong", apex_key=idx)
+    for idx in range(10, 20):
+        runtime.observe_term_label("unrelated discussion", "irrelevant", apex_key=idx)
 
 
 def test_review_pin_veto_and_clear_publish_current_state(tmp_path):
@@ -51,6 +53,17 @@ def test_review_pin_veto_and_clear_publish_current_state(tmp_path):
     runtime.review("watershed", "clear")
     assert runtime.candidates()["items"] == []
     assert runtime.candidates()["candidate_total"] == 0
+
+
+def test_background_alone_publishes_at_refresh_boundary(monkeypatch):
+    runtime = _runtime()
+    published = []
+    monkeypatch.setattr(runtime, "_publish", lambda: published.append(True))
+    for h in range(499):
+        runtime.observe_background(f"unrelated page {h}", apex_key=h)
+    assert not published
+    runtime.observe_background("next unrelated page", apex_key=499)
+    assert published == [True]
 
 
 def test_terms_validated_across_diverse_hosts_enter_two_tier_snapshot_until_vetoed():
@@ -271,3 +284,17 @@ def test_term_label_evidence_is_persisted_and_a_veto_keeps_the_term_out(tmp_path
     assert "watershed" not in runtime.to_payload()["term_evidence"]["terms"]
     with pytest.raises(ValueError, match="categorical"):
         runtime.observe_term_label("watershed", "abstain")
+
+
+def test_downweighted_generic_approved_term_is_blocked_from_link_admission():
+    from aichiver.keyword_matcher import KeywordMatcherSnapshot
+
+    snap = KeywordMatcherSnapshot(
+        version="v3",
+        primary_terms=("marimite",),
+        approved_terms=("lillian", "yuri"),
+        term_weights=(("lillian", 1.2), ("yuri", 0.15)),
+    )
+    assert snap.match("lillian campus").has_positive
+    assert not snap.match("generic yuri manga").has_positive
+    assert snap.match("marimite yuri").primary_hits == ("marimite",)

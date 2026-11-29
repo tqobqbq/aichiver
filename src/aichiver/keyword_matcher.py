@@ -14,6 +14,7 @@ MAX_MATCHER_TERMS = 4_096
 MAX_MATCHER_SNAPSHOT_BYTES = 128 * 1_024
 MAX_MATCH_TEXT_CHARS = 2_048
 MAX_MATCHER_VERSION_BYTES = 128
+MIN_LINK_ADMISSION_WEIGHT = 0.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,15 +124,18 @@ class KeywordMatcherSnapshot:
         return 1.0
 
     def match(self, text: str | None) -> KeywordMatch:
-        """Link/anchor matching uses primary + approved (base/pinned/Tier-A) + negative only."""
+        """Link/anchor matching uses primary + high-precision approved (weight >= 0.5) + negative."""
         bounded = (text or "")[:MAX_MATCH_TEXT_CHARS]
-        all_terms = (*self.primary_terms, *self.approved_terms, *self.negative_terms)
+        admissible_approved = tuple(
+            term for term in self.approved_terms if self.weight_of(term) >= MIN_LINK_ADMISSION_WEIGHT
+        )
+        all_terms = (*self.primary_terms, *admissible_approved, *self.negative_terms)
         if not bounded or not all_terms:
             return KeywordMatch()
         counts = _term_occurrence_counts_normalized(normalize_text(bounded), all_terms)
         return KeywordMatch(
             primary_hits=tuple(term for term in self.primary_terms if counts[term] > 0),
-            approved_hits=tuple(term for term in self.approved_terms if counts[term] > 0),
+            approved_hits=tuple(term for term in admissible_approved if counts[term] > 0),
             negative_hits=tuple(term for term in self.negative_terms if counts[term] > 0),
         )
 

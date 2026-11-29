@@ -80,7 +80,7 @@ Package 执行与 source 归属 `src/aichiver/packages/`，生成和 jobs 归属
 | `src/aichiver/authoring/jobs.py`、`src/aichiver/authoring/store.py` | Workflow 状态机、review 与 AuthoringJobRepository |
 | `src/aichiver/authoring/generation/`、`src/aichiver/authoring/preflight/` | Prompt、生成输入与 authoring 可用性检查 |
 | `src/aichiver/authoring/global_notes.py` | 正式 GLOBAL_NOTES AUTO/MANUAL |
-| `src/aichiver/authoring/adapters/` | Codex / Claude CLI adapter：每个 turn 直接运行本机 `codex exec` / `claude --print` |
+| `src/aichiver/authoring/execution.py` | 将宿主场景、运行目录和 cgroup 交给 migagent Runner 执行 |
 
 公共 SDK 位于 `src/site_package_sdk/`，默认站点基类在 `site.py`，当前调用事实在 `current.py`。
 宿主能力模块用 `f = expose("name")` 声明函数，`rpc.py` 统一调用并绑定当前调用，导入不连接；不生成 `.pyi`。

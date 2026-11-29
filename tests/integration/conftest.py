@@ -193,9 +193,6 @@ def postgres_database_engine(postgres_engine: sa.Engine) -> sa.Engine:
 def postgres_session_factory(
     postgres_database_engine: sa.Engine,
 ) -> sessionmaker[Session]:
-    from aichiver.db.models import LlmSchedulerState
-    with postgres_database_engine.begin() as connection:
-        connection.execute(sa.insert(LlmSchedulerState).values(id=1))
     return sessionmaker(
         bind=postgres_database_engine,
         autoflush=False,

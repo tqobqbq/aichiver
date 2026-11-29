@@ -29,6 +29,11 @@ def build_authoring_service(
         run_root=settings.site_ai_authoring_run_root,
     )
     topic = topic_profile.canonical_name if isinstance(topic_profile, TopicProfile) else None
+    topic_aliases = (
+        (*topic_profile.aliases, *topic_profile.transliterations)
+        if isinstance(topic_profile, TopicProfile)
+        else ()
+    )
     if topic is None:
         preflight["status"] = "not_ready"
         preflight["checks"]["topic_profile_available"] = False
@@ -40,12 +45,16 @@ def build_authoring_service(
     service = AuthoringService(
         session_scope=session_scope,
         exports=exports,
-        selection_root=layout.state_root / "target-selection",
         run_root=settings.site_ai_authoring_run_root,
         authoring_cgroup_root=settings.site_ai_authoring_cgroup_root,
         direct_capabilities=capabilities,
-        executor=SceneExecutor(execution_policy),
+        executor=SceneExecutor(
+            execution_policy,
+            run_root=settings.site_ai_authoring_run_root,
+            capacity_root=layout.state_root / "llm-capacity",
+        ),
         authoring_subject=topic,
+        authoring_subject_aliases=topic_aliases,
         preflight=preflight,
     )
     return service, preflight

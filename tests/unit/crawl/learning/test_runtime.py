@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from threading import Event, Thread
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -161,6 +163,33 @@ def test_builder_enables_online_reservoir_when_reference_omitted(tmp_path, monke
     assert runtime.status_snapshot()["model"]["reference_mode"] == "online_reservoir"
     runtime.observe_unlabeled(PAGE, apex_key=1)
     assert runtime._model._res_seen == 1
+
+
+def test_observe_unlabeled_skips_keyword_background_for_topic_positive_pages(tmp_path) -> None:
+    seen: list[tuple[str, int | None]] = []
+
+    class _Matcher:
+        def observe_background(self, text: str, *, apex_key: int | None = None) -> None:
+            seen.append((text, apex_key))
+
+        def snapshot(self):
+            return SimpleNamespace(confirmed_dictionary=())
+
+        def status_snapshot(self):
+            return {}
+
+    runtime = _runtime(tmp_path)
+    runtime._keyword_matcher = _Matcher()
+    # High-confidence predicted positive page is excluded from keyword contrast background
+    runtime.observe_unlabeled(PAGE, apex_key=1, prediction=LearningPrediction(0.25, 0.99))
+    assert seen == []
+    # Page matching a primary topic term is excluded even without a high prediction
+    primary_page = replace(PAGE, primary_distinct=1, primary_occurrences=1)
+    runtime.observe_unlabeled(primary_page, apex_key=2, prediction=LearningPrediction(0.01, 0.5))
+    assert seen == []
+    # Ordinary low-value page without primary terms enters background normally
+    runtime.observe_unlabeled(PAGE, apex_key=3, prediction=LearningPrediction(0.005, 0.3))
+    assert seen == [(PAGE.readable_text, 3)]
 
 
 @pytest.mark.parametrize("missing", ["encoder", "dimension"])

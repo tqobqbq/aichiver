@@ -47,7 +47,6 @@ EXPECTED_SIGNED_INTEGER_COLUMNS = {
         "site_ai_authoring_policy.id",
         "site_accounts.account_id",
         "llm_execution_policy.id",
-        "llm_scheduler_state.id",
         "sweep_state.id",
     },
     SignedInt32: {
@@ -116,8 +115,6 @@ EXPECTED_SIGNED_INTEGER_COLUMNS = {
         "runtime_failure_events.id",
         "sweep_state.cursor",
         "sweep_state.fixed_tail",
-        "llm_scheduler_state.completed_cursor",
-        "llm_scheduler_state.registered_tail",
         "topic_page_labels.capture_id",
     },
 }

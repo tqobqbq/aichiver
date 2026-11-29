@@ -24,6 +24,11 @@ does not establish that different representations share every property.
 Validate every independently fallible component needed for a whole-object claim; a reduced case cannot distinguish sampling
 from complete validation. Reuse evidence only within its content and contract scope.
 Known absence can resolve availability without completing reconstruction; unknown is not absent.
+When repairing a failed runtime assertion, evaluate whether the failure reflects a broader class of
+legitimate source variations—such as empty archive slices, user-customized layouts, external media or
+redirect targets, alternate page states, or legacy templates—rather than exempting only the single
+failing URL or host. Narrowing an invariant one sample at a time turns normal source diversity into
+repeated repair loops.
 
 Compare evidence only after establishing identity, units, scope, authority and observation/change
 semantics. Differently timed views may legitimately disagree on mutable facts; shared names

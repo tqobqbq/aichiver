@@ -6,11 +6,11 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from migagent import FileRunStore
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-import aichiver.packages.console.payloads as payloads
-import aichiver.packages.console.queries as queries
+from aichiver.authoring.conversations import ConversationAudit
 from aichiver.authoring.execution_policy import ExecutionPolicy
 from aichiver.authoring.state import (
     ACTION_ACCEPT,
@@ -23,7 +23,8 @@ from aichiver.authoring.state import (
 )
 from aichiver.authoring.store import AuthoringJobRepository
 from aichiver.db.apex_identity import apex_hostnames
-from aichiver.db.models import LlmConversation, AuthoringWorkflow
+from aichiver.db.models import AuthoringWorkflow, LlmConversation
+from aichiver.packages.console import payloads, queries
 from aichiver.packages.layout import PackageLayout
 from aichiver.packages.source.exports import CommitExportStore
 
@@ -40,10 +41,24 @@ class SiteAiConsoleService:
         self.layout = layout
         self.exports = exports
         self.workflow = workflow
+        self._audit: ConversationAudit | None = None
 
     @property
     def audit_root(self) -> Path:
         return self.workflow.generator.audit_root
+
+    @property
+    def conversation_audit(self) -> ConversationAudit:
+        target = Path(self.audit_root).resolve()
+        runner = getattr(getattr(self.workflow.generator, "executor", None), "runner", None)
+        store = getattr(runner, "run_store", None)
+        if isinstance(store, FileRunStore) and store.run_root == target:
+            if self._audit is None or self._audit.store is not store:
+                self._audit = ConversationAudit(store)
+            return self._audit
+        if self._audit is None or self._audit.root != target:
+            self._audit = ConversationAudit(target)
+        return self._audit
 
     def start_conversation(self, db: Session, *, package_id: int, instruction: str) -> dict[str, object]:
         job = AuthoringJobRepository(db).begin_repair(
@@ -152,6 +167,24 @@ class SiteAiConsoleService:
         job = review(
             job_id, expected_commit_oid=expected_commit_oid,
             expected_review_epoch=expected_review_epoch, **options,
+        )
+        return payloads.receipt(job.job_id, job.state)
+
+    def submit_human(
+        self,
+        *,
+        job_id: int,
+        revision: int,
+        structured_output: dict[str, object],
+        actor: str = "human",
+        expected_commit_oid: str | None = None,
+    ) -> dict[str, object]:
+        job = self.workflow.submit_human(
+            job_id,
+            revision=revision,
+            structured_output=structured_output,
+            actor=actor,
+            expected_commit_oid=expected_commit_oid,
         )
         return payloads.receipt(job.job_id, job.state)
 

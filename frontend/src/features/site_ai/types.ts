@@ -47,6 +47,7 @@ export type SiteAiJobState =
   | 'generating'
   | 'validating'
   | 'awaiting_review'
+  | 'awaiting_human'
   | 'publishing'
   | 'succeeded'
   | 'failed'

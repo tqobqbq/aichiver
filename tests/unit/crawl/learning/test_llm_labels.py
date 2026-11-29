@@ -1,22 +1,33 @@
 from __future__ import annotations
 
 import json
-import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 from threading import Event, Lock
 from time import monotonic
 from types import SimpleNamespace
 from uuid import uuid4
-from pathlib import Path
 
 import pytest
+from migagent import (
+    AdapterResult,
+    ErrorInfo,
+    ProcessOutcome,
+    UpstreamPolicy,
+    default_profile,
+)
+from migagent.agents import cli_transport
 
-from aichiver.authoring.llm import LLMConfig, LLMError, LLMResult, TurnMetrics
-from aichiver.crawl.learning.llm_labels import LLMPageLabelProvider
 from aichiver.authoring.execution import SceneExecutor
 from aichiver.authoring.execution_policy import default_execution_policy
-from aichiver.crawl.learning.providers import PageLabelChoice, PageLabelRequest, ProviderDecisionError
+from aichiver.authoring.llm import AuthoringProcessCancelled, LLMError
+from aichiver.crawl.learning.llm_labels import LLMPageLabelProvider
+from aichiver.crawl.learning.providers import (
+    PageLabelChoice,
+    PageLabelRequest,
+    ProviderDecisionError,
+)
 from aichiver.keyword_matcher import KeywordMatcherSnapshot
 from tests.helpers.crawl import extract_page_features
 
@@ -26,24 +37,56 @@ def _request(text="Rosarium has sufficient readable primary content for a reliab
 
 
 def _payload(request):
-    return json.loads(request.prompt.split("\n", 1)[1])
+    return json.loads(request.prompt)
 
 
 def _provider(tmp_path, run, adapter="codex", **options):
     contexts = []
+    policy = default_execution_policy(
+        default_profile(adapter, model="fixed-model", effort="low"),
+        30,
+        upstream=UpstreamPolicy(enabled=False),
+    )
+    for rule in policy.configuration.scenes.values():
+        rule.retry.max_retries = 0
 
-    def adapter_factory(name, context):
-        assert name == adapter
-        contexts.append(context)
-        def invoke(request):
-            result = run(request)
-            return LLMResult(request.response_model.model_validate(result.value), TurnMetrics(name, request.config.model, request.config.effort, 0.1),
-                             continuation=str(uuid4()))
-        return SimpleNamespace(run=invoke)
+    class FakeAdapter:
+        def run(
+            self,
+            request,
+            profile,
+            *,
+            run_dir,
+            session_id=None,
+            fork=False,
+            cancel_event,
+            environment=None,
+            on_event=None,
+            context=None,
+        ):
+            assert profile.adapter == adapter
+            contexts.append(context["adapter_context"])
+            turn = SimpleNamespace(
+                system_prompt=request.system_prompt,
+                prompt=request.prompt,
+                workspace=request.cwd,
+                profile=profile,
+            )
+            try:
+                result = run(turn)
+            except AuthoringProcessCancelled as exc:
+                return AdapterResult(status="cancelled", error=ErrorInfo(category="cancelled", message=str(exc)))
+            except LLMError as exc:
+                return AdapterResult(status="failed", error=ErrorInfo(category="process_error", message=str(exc)))
+            return AdapterResult(
+                status="succeeded",
+                structured_output=result.value,
+                session_id=str(uuid4()),
+                elapsed_seconds=0.1,
+            )
 
     provider = LLMPageLabelProvider(
-        executor=SceneExecutor(lambda: default_execution_policy(LLMConfig(adapter, "fixed-model", "low"), 30),
-                               adapter_factory=adapter_factory),
+        executor=SceneExecutor(lambda: policy, adapter_factory=lambda _name: FakeAdapter()),
         vocabulary=lambda: KeywordMatcherSnapshot(version="v1", primary_terms=("rosarium",)),
         authoring_cgroup_root=tmp_path / "cgroup",
         **options,
@@ -69,9 +112,11 @@ def test_parallel_label_usage_remains_attributed_after_temporary_sessions_close(
     completed = [event for event in events if event.get("event") == "label_finished"]
     assert {event["url_id"] for event in completed} == {0, 1, 2}
     assert len({event["request_id"] for event in completed}) == 3
-    assert len({event["session_id"] for event in completed}) == 3
+    assert len({event["run_id"] for event in completed}) == 3
     assert all(event["capture_id"] == str(100 + event["url_id"]) for event in completed)
-    assert all("prompt" not in event and "text" not in event for event in events)
+    assert all({"input", "prompt", "raw_response", "metrics", "parsed"}.isdisjoint(event) for event in events)
+    for event in completed:
+        assert provider._executor.runner.get_run(event["run_id"])["request"]["metadata"]["url_id"] == event["url_id"]
     page = provider.usage_events(limit=2)
     assert page["items"] == events[:2]
     assert provider.usage_events(offset=page["next_offset"], limit=100)["items"] == events[2:]
@@ -84,18 +129,26 @@ def test_parallel_label_usage_remains_attributed_after_temporary_sessions_close(
     '{"direct":',
 ])
 def test_raw_and_parsed_label_audit_survives_real_adapter_cleanup(tmp_path, monkeypatch, raw):
-    from aichiver.authoring.adapters import cli
+    from migagent import cgroup as mig_cgroup
 
     calls = []
+    monkeypatch.setattr(
+        mig_cgroup.CgroupContainment,
+        "create",
+        lambda self, owner=None, *, root=None: SimpleNamespace(
+            path=Path(self._resolve_root(root)) / "leaf", kill=lambda: None, settle=lambda **_kw: None
+        ),
+    )
 
-    def run(argv, **kwargs):
-        calls.append(argv)
-        kwargs["stdout_line_observer"](json.dumps({"type": "thread.started", "thread_id": "session"}))
-        kwargs["stdout_line_observer"](json.dumps({"type": "turn.completed", "usage": {}}))
-        Path(argv[argv.index("--output-last-message") + 1]).write_text(raw)
-        return subprocess.CompletedProcess(argv, 0, "", "")
+    def run(argv, *, on_line, **_kwargs):
+        inner = argv[7:]
+        calls.append(inner)
+        on_line("stdout", json.dumps({"type": "thread.started", "thread_id": "session"}))
+        on_line("stdout", json.dumps({"type": "turn.completed", "usage": {}}))
+        Path(inner[inner.index("--output-last-message") + 1]).write_text(raw)
+        return ProcessOutcome(0, "succeeded", 0.1)
 
-    monkeypatch.setattr(cli, "run_process_tree", run)
+    monkeypatch.setattr(cli_transport, "run_process", run)
     provider = LLMPageLabelProvider(
         executor=SceneExecutor(default_execution_policy),
         vocabulary=lambda: KeywordMatcherSnapshot(version="fixed", primary_terms=("rosarium",)),
@@ -115,18 +168,22 @@ def test_raw_and_parsed_label_audit_survives_real_adapter_cleanup(tmp_path, monk
     assert {event["capture_id"] for event in events} == {"123"}
     assert len({event["request_id"] for event in events}) == 1
     assert len(calls) == 1 and calls[0][1] == "exec"
-    sent = json.loads(events[0]["input"].split("\n", 1)[1])
+    run_id = events[0]["run_id"]
+    checkpoint = provider._executor.runner.get_run(run_id)
+    sent = json.loads(checkpoint["request"]["prompt"])
+    assert "direct" in checkpoint["request"]["system_prompt"]
+    assert "negative_terms" in checkpoint["request"]["system_prompt"]
     assert sent["topic"]["primary_terms"] == ["rosarium"] and sent["page"] == request.prompt_payload()
-    responses = [event for event in events if event.get("event") == "llm_response"]
-    assert [event["phase"] for event in responses] == ["task"]
-    assert responses[0]["raw_response"] == raw and responses[0]["executor_attempt"] == 1
-    assert responses[0]["config"]["model"]
+    responses = [e for e in provider._executor.runner.read_events(run_id)["events"] if e["event"] == "attempt_finished"]
+    assert len(responses) == 1
+    assert responses[0]["raw_response"] == raw and responses[0]["attempt"] == 1
+    assert responses[0]["model"]
     if raw.endswith(':'):
         assert events[-1]["event"] == "label_failed"
-        assert events[-1]["discard_reason"] == "invalid_output"
+        assert events[-1]["discard_reason"] == "output_invalid"
     else:
         finished = next(event for event in events if event.get("event") == "label_finished")
-        assert finished["parsed"] == json.loads(raw)
+        assert checkpoint["result"]["structured_output"] == json.loads(raw)
         assert finished["eligible_for_persistence"] is decision.should_persist
         assert events[-1]["event"] == "label_outcome" and events[-1]["reason"] == "stale_capture"
 
@@ -175,26 +232,35 @@ def test_large_allowed_label_sends_the_complete_text_including_its_tail(tmp_path
 
 
 def test_retry_starts_a_fresh_single_turn_exec_for_each_attempt(tmp_path, monkeypatch):
+    from migagent import cgroup as mig_cgroup
+
     from tests.helpers.llm import fake_retry_clock
-    from aichiver.authoring.adapters import cli
 
     calls = []
     _, delays = fake_retry_clock(monkeypatch)
-    def run(argv, **kwargs):
-        calls.append(argv)
+    monkeypatch.setattr(
+        mig_cgroup.CgroupContainment,
+        "create",
+        lambda self, owner=None, *, root=None: SimpleNamespace(
+            path=Path(self._resolve_root(root)) / "leaf", kill=lambda: None, settle=lambda **_kw: None
+        ),
+    )
+
+    def run(argv, *, on_line, **_kwargs):
+        inner = argv[7:]
+        calls.append(inner)
         index = len(calls)
-        observer = kwargs["stdout_line_observer"]
-        observer(json.dumps({"type": "thread.started", "thread_id": f"session-{index}"}))
-        Path(argv[argv.index("--output-last-message") + 1]).write_text(
+        on_line("stdout", json.dumps({"type": "thread.started", "thread_id": f"session-{index}"}))
+        Path(inner[inner.index("--output-last-message") + 1]).write_text(
             '{"direct":"abstain","discovery":"unknown"}',
         )
         if index == 1:
-            observer(json.dumps({"type": "turn.failed", "error": {"message": "Selected model is at capacity."}}))
-        else:
-            observer(json.dumps({"type": "turn.completed", "usage": {}}))
-        return subprocess.CompletedProcess(argv, 1 if index == 1 else 0, "", "")
+            on_line("stdout", json.dumps({"type": "turn.failed", "error": {"message": "Selected model is at capacity."}}))
+            return ProcessOutcome(1, "failed", 0.1)
+        on_line("stdout", json.dumps({"type": "turn.completed", "usage": {}}))
+        return ProcessOutcome(0, "succeeded", 0.1)
 
-    monkeypatch.setattr(cli, "run_process_tree", run)
+    monkeypatch.setattr(cli_transport, "run_process", run)
     provider = LLMPageLabelProvider(
         executor=SceneExecutor(default_execution_policy),
         vocabulary=lambda: KeywordMatcherSnapshot(version="fixed", primary_terms=("rosarium",)),
@@ -204,16 +270,16 @@ def test_retry_starts_a_fresh_single_turn_exec_for_each_attempt(tmp_path, monkey
         decision = provider.label(replace(_request(), capture_id=123))
     finally:
         provider.close()
-    assert not decision.should_persist and delays == [60]
+    assert not decision.should_persist and delays == [15]
     assert len(calls) == 2
     assert all(argv[1] == "exec" and "resume" not in argv for argv in calls)
     assert calls[0][-1] == calls[1][-1] == "-"
     events = provider.usage_events(limit=100)["items"]
-    responses = [event for event in events if event.get("event") == "llm_response"]
-    assert [(event["phase"], event["executor_attempt"]) for event in responses] == [("task", 1), ("task", 2)]
+    run_id = events[0]["run_id"]
+    responses = [e for e in provider._executor.runner.read_events(run_id)["events"] if e["event"] == "attempt_finished"]
+    assert [event["attempt"] for event in responses] == [1, 2]
     assert [event["session_id"] for event in responses] == ["session-1", "session-2"]
-    finished = next(event for event in events if event.get("event") == "label_finished")
-    assert finished["metrics"]["attempt_count"] == 2
+    assert len(provider._executor.runner.get_run(run_id)["attempts"]) == 2
 
 
 @pytest.mark.parametrize("adapter", ["codex", "claude"])
@@ -231,8 +297,8 @@ def test_provider_uses_fixed_configuration_and_host_provenance(tmp_path, adapter
     assert decision.discovery.value == "useful"
     assert decision.provenance.model == "fixed-model"
     assert decision.provenance.provider == adapter
-    assert calls[0].config.model == "fixed-model"
-    assert calls[0].config.effort == "low"
+    assert calls[0].profile.model == "fixed-model"
+    assert calls[0].profile.effort == "low"
     payload = _payload(calls[0])
     assert payload["topic"]["primary_terms"] == ["rosarium"]
     assert set(payload["page"]) == {"text"} and "Rosarium" in payload["page"]["text"]
@@ -350,16 +416,17 @@ def test_live_limit_increase_and_decrease_does_not_cancel_existing_calls(tmp_pat
         assert release[index].wait(5)
         return _result()
 
-    provider, contexts = _provider(tmp_path, run, concurrency=lambda: limit[0])
+    provider, contexts = _provider(tmp_path, run)
+    live_policy = provider._executor.policy()
+    live_policy.configuration.concurrency.scopes["labeling"] = limit[0]
     with ThreadPoolExecutor(max_workers=4) as pool:
         calls = [pool.submit(provider.label, _request()) for _ in range(4)]
         try:
             assert entered[0].wait(3)
             assert not entered[1].wait(0.15)
-            limit[0] = 3
+            live_policy.configuration.concurrency.scopes["labeling"] = 3
             assert entered[2].wait(3)
-            limit[0] = 1
-            # Wait for the shared cached limit to observe the saved decrease.
+            live_policy.configuration.concurrency.scopes["labeling"] = 1
             deadline = monotonic() + 3
             while provider.concurrency_limit() != 1:
                 assert monotonic() < deadline
@@ -394,10 +461,8 @@ def test_concurrency_limit_uses_one_shared_short_cache(tmp_path, monkeypatch):
     provider.close()
 
 
-def test_close_wakes_waiting_requests_and_cleans_every_running_workspace(tmp_path):
-    from aichiver.crawl.learning.providers import PageLabelProviderClosed
-    from aichiver.infra.process.tree import AuthoringProcessCancelled
-    started, cleanup = Event(), Event()
+def test_close_wakes_waiting_requests_and_cleans_every_running_workspace(tmp_path, monkeypatch):
+    started, queued, cleanup = Event(), Event(), Event()
     workspaces = []
     contexts = []
     def run(request):
@@ -406,14 +471,26 @@ def test_close_wakes_waiting_requests_and_cleans_every_running_workspace(tmp_pat
         assert contexts[0].cancel_event.wait(3)
         assert cleanup.wait(3)
         raise AuthoringProcessCancelled('closed')
-    provider, contexts = _provider(tmp_path, run, concurrency=lambda: 1)
+    provider, contexts = _provider(tmp_path, run)
+    provider._executor.policy().configuration.concurrency.scopes["labeling"] = 1
+    capacity = provider._executor.capacity
+    acquire = capacity.try_acquire_upstream
+
+    def observe_acquire(*args, **kwargs):
+        result = acquire(*args, **kwargs)
+        if result.token is None:
+            queued.set()
+        return result
+
+    monkeypatch.setattr(capacity, "try_acquire_upstream", observe_acquire)
     with ThreadPoolExecutor(max_workers=3) as pool:
         running = pool.submit(provider.label, _request())
         assert started.wait(3)
         waiting = pool.submit(provider.label, _request())
+        assert queued.wait(3)
         closing = pool.submit(provider.close)
         try:
-            with pytest.raises(PageLabelProviderClosed):
+            with pytest.raises(AuthoringProcessCancelled):
                 waiting.result(timeout=3)
             assert not closing.done()
         finally:
@@ -423,3 +500,27 @@ def test_close_wakes_waiting_requests_and_cleans_every_running_workspace(tmp_pat
         closing.result(timeout=3)
     assert len(workspaces) == 1
     assert not workspaces[0].exists()
+
+
+def test_closing_label_provider_does_not_close_shared_authoring_executor(tmp_path):
+    from migagent import AgentRequest
+
+    from tests.helpers.llm import ObjectOutput
+
+    provider, _ = _provider(tmp_path, lambda _: _result())
+    provider.close()
+    with pytest.raises(ProviderDecisionError, match="closed"):
+        provider.label(_request())
+    authoring_result = provider._executor.run(
+        ObjectOutput,
+        AgentRequest(
+            cwd=tmp_path,
+            prompt="still open",
+            scene="initial_generation",
+            scope_path=["authoring"],
+            output_mode="json",
+            output_schema=ObjectOutput.model_json_schema(),
+        ),
+        provider._context.__class__({}),
+    )
+    assert authoring_result.value.model_dump() == {"direct": "weak", "discovery": "useful"}

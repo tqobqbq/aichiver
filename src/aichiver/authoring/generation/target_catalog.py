@@ -3,21 +3,26 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+import shutil
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 
+import migagent
+from migagent import AgentRequest, Configuration, PromptTemplate
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from aichiver.authoring.execution_policy import Scene
+from aichiver.authoring.generation.terminal import DiscoveryEnvelope
 from aichiver.db.models import ApexDomain, SiteAiPackage
 from aichiver.packages.source.exports import CommitExportStore
 from aichiver.authoring.state import JobSnapshot
 from aichiver.packages.routing import PACKAGE_PROCESSABLE
 
 from .errors import AuthoringError
-from .prompts import CLEAN_ROOM, COMMAND_GUIDANCE, platform_schema_policy
+from .prompts import CLEAN_ROOM, COMMAND_GUIDANCE
 
 
 SessionScope = Callable[[], AbstractContextManager[Session]]
@@ -81,6 +86,9 @@ class TargetCatalog:
         """Write ``catalog.json`` and link ``packages/<id>`` to each read-only export."""
 
         packages = workspace / "packages"
+        # A crash before the Runner saved its initial request may leave a partial catalog.
+        if packages.exists():
+            shutil.rmtree(packages)
         packages.mkdir()
         for package in snapshot.packages:
             (packages / str(package.package_id)).symlink_to(package.source, target_is_directory=True)
@@ -102,26 +110,10 @@ class TargetCatalog:
         (workspace / "catalog.json").write_text(json.dumps(index, sort_keys=True) + "\n", encoding="ascii")
 
 
-def target_prompt(
-    job: JobSnapshot,
-    apex_hostname: str,
-    *,
-    subject_term: str,
-) -> str:
-    subject = json.dumps(
-        {
-            "apex_hostname": apex_hostname,
-            "subject_term": subject_term,
-            "operator_instruction": job.review_instruction or "",
-            "previous_resolution": job.resolution or "",
-        },
-        ensure_ascii=False,
-        allow_nan=False,
-        separators=(",", ":"),
-    )
-    return """You are selecting the package for the apex in SUBJECT_JSON.
-Read AICHIVER_APPROVED_KNOWLEDGE_ROOT/script-design-principles.md for the authoritative scope and
-Discovery criteria, and AICHIVER_AUTHORING_QUICKSTART for the procedure and evidence commands.
+DISCOVERY_INSTRUCTIONS = (
+    """You are selecting the package for the apex in SUBJECT_JSON.
+Apply the injected SCRIPT DESIGN PRINCIPLES for the authoritative scope and Discovery criteria,
+and read AICHIVER_AUTHORING_QUICKSTART for the procedure and evidence commands.
 """ + COMMAND_GUIDANCE + """
 Detailed site mapping, access strategy, schema design and implementation belong to Authoring.
 
@@ -143,12 +135,76 @@ Return exactly one JSON object with action, package_id, apex_id and reason, noth
 - "blacklist": apply the principles' whole-apex criteria; unavailable without a configured
   subject. The host persists the blacklist and binds the apex to package 0.
 package_id and apex_id are null unless the action needs them. reason gives the evidence Authoring
-will build on: the subject value found, related domains with apex IDs, and why the choice follows.
-""" + "\n\n" + CLEAN_ROOM + "\n\n" + platform_schema_policy() + "\n\nSUBJECT_JSON=" + subject + "\n"
+will build on: the subject value found, related domains with apex IDs, and why the choice follows."""
+)
+
+DISCOVERY_CALL = migagent.call(
+    "discovery",
+    "SUBJECT_JSON={subject}\n",
+    system=PromptTemplate(
+        "{instructions}\n\n{clean_room}\n\n"
+        "SCRIPT DESIGN PRINCIPLES (operator-maintained, authoritative):\n{design_principles}",
+        fixed={"clean_room": CLEAN_ROOM},
+        editable={"instructions": DISCOVERY_INSTRUCTIONS},
+        collapse_blank_lines=False,
+    ),
+    collapse_blank_lines=False,
+    group="站点包 · 选包与审核",
+    label="站点选择",
+    description="为新发现的主域名决定新建站点包、复用已有包、等待依赖、跳过或加入黑名单",
+    output_mode="json",
+    response_model=DiscoveryEnvelope,
+    skip_output={
+        "action": "create",
+        "package_id": None,
+        "apex_id": None,
+        "reason": "Discovery is skipped by policy; creating a new package.",
+    },
+)
+
+
+def discovery_request(
+    job: JobSnapshot,
+    apex_hostname: str,
+    *,
+    cwd: Path,
+    subject_term: str,
+    package_ids: list[int],
+    design_principles: str = "",
+    subject_aliases: Sequence[str] = (),
+    policy: Configuration | None = None,
+) -> AgentRequest:
+    subject_payload: dict[str, object] = {
+        "apex_hostname": apex_hostname,
+        "subject_term": subject_term,
+        "operator_instruction": job.review_instruction or "",
+        "previous_resolution": job.resolution or "",
+    }
+    apex_domain_id = getattr(job, "apex_domain_id", None)
+    if apex_domain_id is not None:
+        subject_payload["apex_domain_id"] = apex_domain_id
+    if subject_aliases:
+        subject_payload["subject_aliases"] = list(subject_aliases)
+    subject = json.dumps(
+        subject_payload,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    )
+    return DISCOVERY_CALL.build_request(
+        policy,
+        cwd=cwd,
+        scope_path=[Scene.DISCOVERY.scope],
+        metadata={"package_ids": package_ids},
+        values={"subject": subject},
+        system_values={"design_principles": design_principles},
+    )
 
 
 __all__ = [
+    "DISCOVERY_CALL",
+    "DISCOVERY_INSTRUCTIONS",
     "TargetCatalog",
     "TargetCatalogSnapshot",
-    "target_prompt",
+    "discovery_request",
 ]

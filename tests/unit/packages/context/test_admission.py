@@ -70,11 +70,14 @@ def test_dependencies_and_non_page_kinds_use_their_own_rules() -> None:
     def decide(source, kind):
         return _decide(FRONTIER, MATCHER, _link(source, kind=kind), kind, True, lambda: 0)
 
-    resource = decide(0.85, UrlKind.RESOURCE)
-    assert (resource.admitted, resource.reason, resource.rank) == (True, "non_page", FRONTIER_RANK_HOP)
+    # Low-value pages must not flood non_page resources/attachments even at high cold-start percentiles.
+    assert decide(0.995, UrlKind.RESOURCE) == _Admission(False, "non_page_rejected", 995, FRONTIER_RANK_HOP)
+    assert decide(0.999, UrlKind.ATTACHMENT) == _Admission(False, "non_page_rejected", 999, FRONTIER_RANK_ADMITTED)
+    resource = decide(LearningPrediction(0.15, 0.85), UrlKind.RESOURCE)
+    assert (resource.admitted, resource.reason, resource.rank) == (True, "non_page", FRONTIER_RANK_TRUSTED)
     assert decide(LearningPrediction(0.5, 0.999), UrlKind.RESOURCE).rank == FRONTIER_RANK_TRUSTED
-    assert decide(0.999, UrlKind.ATTACHMENT).rank == FRONTIER_RANK_ADMITTED
-    attachment = decide(0.9, UrlKind.ATTACHMENT)
+    assert decide(LearningPrediction(0.2, 0.96), UrlKind.ATTACHMENT) == _Admission(True, "non_page", 960, FRONTIER_RANK_TRUSTED)
+    attachment = decide(LearningPrediction(0.2, 0.9), UrlKind.ATTACHMENT)
     assert (attachment.admitted, attachment.reason) == (False, "non_page_rejected")
     assert not decide(UNSCORED, UrlKind.RESOURCE).admitted
 

@@ -4,69 +4,84 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Condition, Event, Lock, RLock, Thread
 from typing import TYPE_CHECKING, Any
 
+from migagent import (
+    Done,
+    HumanRevisionConflict,
+    Next,
+    RunAwaitingHuman,
+    RunDeferred,
+    WorkflowEngine,
+    WorkflowRun,
+)
 
+from aichiver.authoring.execution_jobs import LlmJobRepository, QueuedJob
 from aichiver.authoring.execution_policy import (
     ExecutionPolicy,
-    Scene,
     default_execution_policy,
 )
-from aichiver.authoring.execution_jobs import LlmJobRepository
-from aichiver.authoring.notifications import AuthoringChanges, subscribe
-from aichiver.authoring.queue import LlmQueue
-from aichiver.db.enums import LlmJobPhase
-from aichiver.authoring.feedback import ValidationFeedback, validation_feedback
-from aichiver.authoring.generation.terminal import ControlEnvelope, DiscoveryEnvelope, RuntimeRepairEnvelope
+from aichiver.authoring.feedback import validation_feedback
+from aichiver.authoring.generation.terminal import (
+    DiscoveryEnvelope,
+    ReviewEnvelope,
+)
 from aichiver.authoring.job_models import (
     CoordinationCommitOutcomeUnknown,
-    GenerationRequest,
     PublicationOutcomeUnknown,
-    RepeatedValidationFailure,
     SessionScope,
 )
 from aichiver.authoring.llm import LLMError
+from aichiver.authoring.notifications import AuthoringChanges, subscribe
+from aichiver.authoring.queue import LlmQueue
 from aichiver.authoring.state import (
     OP_CREATE,
-    OP_SELECT,
     OP_REPAIR,
+    OP_SELECT,
+    STATE_AWAITING_HUMAN,
     STATE_AWAITING_REVIEW,
     STATE_CANCELLED,
     STATE_CANCELLING,
     STATE_FAILED,
     STATE_PUBLISHING,
     STATE_QUEUED,
-    STATE_WAITING_DEPENDENCY,
     STATE_SUCCEEDED,
     STATE_VALIDATING,
+    STATE_WAITING_DEPENDENCY,
     TERMINAL_JOB_STATES,
     UNFINISHED_JOB_STATES,
     ClaimToken,
     JobSnapshot,
-    WorkflowConflict,
     PackageWriterBusy,
+    WorkflowConflict,
     WorkflowNotFound,
 )
-from aichiver.authoring.store import ApexBindingError, AuthoringJobRepository
+from aichiver.authoring.store import AuthoringJobRepository
+from aichiver.authoring.workflow_graph import (
+    build_authoring_workflow,
+    builtin_review,
+)
+from aichiver.authoring.workflow_store import PostgresWorkflowStore, flow_id_for_job
+from aichiver.db.enums import LlmJobPhase
 from aichiver.db.models import SiteAiPackage
 from aichiver.infra.durable_fs import remove_tree
 from aichiver.infra.postgres_locks import CoordinatorLeadershipUnavailable
-from aichiver.packages.contract import check_site_notes, read_frontend_registration
-from aichiver.packages.contracts import (
-    HostProcessingError, PackageCallCancelled, PackageCallTimedOut, PackageContractError, PackageDraining,
-)
+from aichiver.packages.contract import read_frontend_registration
+from aichiver.packages.contracts import PackageDraining
 from aichiver.packages.deletion import delete_package_facts
 from aichiver.packages.frontend.storage import FrontendReleaseStorage
 from aichiver.packages.layout import package_lock
 from aichiver.packages.runtime import PackageRuntime
-from aichiver.packages.source.exports import CommitExportStore
 from aichiver.packages.source.current import PACKAGE_ZERO_REVISION
+from aichiver.packages.source.exports import CommitExportStore
 from aichiver.packages.source.repository import PackageRepository
 from aichiver.packages.source.workspaces import CandidateWorkspaceStore
 
@@ -76,6 +91,9 @@ if TYPE_CHECKING:
     from aichiver.authoring.service import AuthoringService
 
 _LOG = logging.getLogger(__name__)
+_REPAIR_COOLDOWN_WINDOW_SECONDS = 7200.0
+_REPAIR_COOLDOWN_BASE_SECONDS = 600.0
+_REPAIR_COOLDOWN_MAX_SECONDS = 3600.0
 
 
 class _Cancellation(Event):
@@ -93,6 +111,9 @@ class _Running:
     cancellation: _Cancellation = field(default_factory=_Cancellation)
     finished: Future[tuple[JobSnapshot, bool] | None] = field(default_factory=lambda: Future())
     review_identity: tuple[str | None, int] | None = None
+
+
+_TURN_POLICY: ContextVar[ExecutionPolicy | None] = ContextVar("aichiver_turn_policy", default=None)
 
 
 class WorkflowService:
@@ -113,6 +134,7 @@ class WorkflowService:
         queue_capacity: int = 128,
         queue_low_watermark: int = 32,
         sweep_batch_size: int = 256,
+        repair_cooldown_base_seconds: float = _REPAIR_COOLDOWN_BASE_SECONDS,
     ) -> None:
         self.session_scope = session_scope
         self.package_runtime = package_runtime
@@ -148,8 +170,75 @@ class WorkflowService:
         self._backlog = False
         self._control_pending: dict[int, int] = {}
         self._blocked: dict[int, int | None] = {}
+        self._repair_cooldown_base = float(repair_cooldown_base_seconds)
+        self._recent_auto_repairs: dict[int, deque[tuple[int, float]]] = {}
+        self._deferred_repairs: dict[int, tuple[QueuedJob, float]] = {}
+        self._retry_waits: dict[int, tuple[float, str | None]] = {}
+        self.workflow_store = PostgresWorkflowStore(session_scope)
+        self.workflow = build_authoring_workflow(self)
+        runner = getattr(getattr(generator, "executor", None), "runner", None)
+        self.engine = WorkflowEngine(self.workflow, runner, self.workflow_store)
+        if runner is not None:
+            runner.capacity.add_listener(self._on_capacity_change)
         with self.session_scope() as db:
             self._unsubscribe = subscribe(db.get_bind().engine, self._on_changes)
+
+    def workflow_topology(self) -> dict[str, Any]:
+        return self.workflow.describe()
+
+    def get_workflow_run(self, job_id: int) -> WorkflowRun | None:
+        return self.workflow_store.get_or_none(flow_id_for_job(job_id))
+
+    @staticmethod
+    def _step_for_job(job: JobSnapshot) -> str:
+        if job.state == STATE_PUBLISHING:
+            return "publish"
+        if job.state == STATE_AWAITING_REVIEW:
+            return "review"
+        if job.state == STATE_VALIDATING:
+            return "validate"
+        if job.operation == OP_SELECT:
+            return "discovery"
+        return "generate"
+
+    def _ensure_flow(self, job: JobSnapshot, policy: ExecutionPolicy | None = None) -> WorkflowRun:
+        fid = flow_id_for_job(job.job_id)
+        step = self._step_for_job(job)
+        existing = self.workflow_store.get_or_none(fid)
+        cwd = str(self.workspaces.layout.state_root)
+        if existing is None:
+            return self.engine.start(
+                cwd=cwd,
+                context={"job_id": job.job_id, "conversation_id": job.conversation_id},
+                resource_key=None if job.target_package_id is None else f"package:{job.target_package_id}",
+                flow_id=fid,
+                entry_step=step,
+                auto_advance=False,
+            )
+        if existing.state == "waiting":
+            return self.engine.wake(fid, step=step)
+        if existing.state == "awaiting_human":
+            if step == "review" and self.automatic_review(job, policy):
+                return self.engine.resume_from(fid, "review")
+            if step != existing.current_step:
+                return self.engine.resume_from(fid, step)
+            return existing
+        if existing.state in {"failed", "cancelled", "rejected", "succeeded"} and job.state not in TERMINAL_JOB_STATES:
+            return self.engine.resume_from(fid, step)
+        if existing.current_step != step:
+            existing.current_step = step
+            return self.workflow_store.save(existing)
+        return existing
+
+    def _review_gate(self, job: JobSnapshot, policy: ExecutionPolicy) -> WorkflowRun:
+        flow = self._ensure_flow(job, policy)
+        if flow.state == "awaiting_human" and flow.pending_run_id:
+            return flow
+        try:
+            builtin_review(self, job, policy, "human")
+        except RunAwaitingHuman as waiting:
+            return self.engine.park_human(flow.id, "review", waiting)
+        raise WorkflowConflict("candidate review is already settled")
 
     def run_once(self, job_id: int, *, deadline_monotonic: float | None = None) -> bool:
         """Synchronously advance one job, sharing capacity with resident dispatch."""
@@ -161,7 +250,9 @@ class WorkflowService:
             while self._run_once(job_id, deadline_monotonic):
                 advanced = True
                 job = self._read(lambda store: store.get_job(job_id))
-                if self._closed or publishing or job.state in TERMINAL_JOB_STATES or job.state in {STATE_QUEUED, STATE_PUBLISHING, STATE_WAITING_DEPENDENCY}:
+                if self._closed or publishing or job.state in TERMINAL_JOB_STATES or job.state in {
+                    STATE_QUEUED, STATE_PUBLISHING, STATE_WAITING_DEPENDENCY, STATE_AWAITING_HUMAN,
+                }:
                     break
                 if job.state == STATE_AWAITING_REVIEW and not self.automatic_review(job):
                     break
@@ -179,7 +270,7 @@ class WorkflowService:
                     return False
             policy = self.execution_policy()
             lane = self._lane(job, policy)
-            limit = policy.concurrency.authoring
+            limit = policy.authoring_concurrency
             with self._idle:
                 self._require_open()
                 running = self._running.get(job_id)
@@ -201,9 +292,14 @@ class WorkflowService:
             except TimeoutError as exc:
                 raise TimeoutError("authoring operation deadline expired while waiting") from exc
             return False
-        return self._execute(running, deadline_monotonic)
+        return self._execute(running, deadline_monotonic, policy)
 
-    def _execute(self, running: _Running, deadline: float | None) -> bool:
+    def _execute(
+        self,
+        running: _Running,
+        deadline: float | None,
+        policy: ExecutionPolicy | None = None,
+    ) -> bool:
         job_id, cancellation = running.job_id, running.cancellation
         retired = False
         try:
@@ -212,19 +308,25 @@ class WorkflowService:
                     if self._closed:
                         return False
                     job = self._read(lambda store: store.get_job(job_id))
-                    if running.lane == "authoring" and self._lane(job) != "authoring":
+                    active_policy = self.execution_policy() if policy is None else policy
+                    if running.lane == "authoring" and self._lane(job, active_policy) != "authoring":
                         # Review can finish while admission waits for this
                         # job's guard. Redispatch changed work in its own lane.
                         return False
                     if running.lane == "publication":
-                        if job.state == STATE_AWAITING_REVIEW and not self.automatic_review(job):
+                        if job.state == STATE_AWAITING_REVIEW and not self.automatic_review(job, active_policy):
                             # Restoring a manual-review drain must never turn
                             # into LLM work in the publication-only slot.
                             self._hold_job_drain(job)
+                            self._review_gate(job, active_policy)
                             return False
                         if job.state not in TERMINAL_JOB_STATES and job.state not in {STATE_PUBLISHING, STATE_CANCELLING, STATE_VALIDATING, STATE_AWAITING_REVIEW}:
                             return False
-                    return self._advance(job_id, deadline, cancellation)
+                    policy_token = _TURN_POLICY.set(active_policy)
+                    try:
+                        return self._advance(job_id, deadline, cancellation)
+                    finally:
+                        _TURN_POLICY.reset(policy_token)
                 finally:
                     try:
                         self._finish_run(running, settle_cancellation=True)
@@ -296,11 +398,11 @@ class WorkflowService:
             yield
 
     def _lane(self, job: JobSnapshot, policy: ExecutionPolicy | None = None) -> str:
-        if job.state in TERMINAL_JOB_STATES or job.state in {STATE_PUBLISHING, STATE_CANCELLING}:
+        if job.state in TERMINAL_JOB_STATES or job.state in {STATE_PUBLISHING, STATE_CANCELLING, STATE_AWAITING_HUMAN}:
             return "publication"
         if job.state == STATE_AWAITING_REVIEW:
             policy = self.execution_policy() if policy is None else policy
-            if not self.automatic_review(job, policy) or policy.scenes[Scene(job.review_scene or job.generation_scene)].review_mode != "llm":
+            if not self.automatic_review(job, policy) or policy.review_is_skip():
                 return "publication"
         return "authoring" if job.llm_job_id is not None else "publication"
 
@@ -324,7 +426,7 @@ class WorkflowService:
         if job.state == STATE_CANCELLING:
             cancellation.set()
             return False
-        if job.state == STATE_WAITING_DEPENDENCY:
+        if job.state in {STATE_WAITING_DEPENDENCY, STATE_AWAITING_HUMAN}:
             return False
         if job.state in TERMINAL_JOB_STATES:
             self._cleanup_job(job, discard_workspace=not (
@@ -332,51 +434,46 @@ class WorkflowService:
             ))
             self._release_drain(job_id)
             return False
-        if job.state == STATE_AWAITING_REVIEW and not self.automatic_review(job):
+        active_policy = _TURN_POLICY.get() or self.execution_policy()
+        if job.state == STATE_AWAITING_REVIEW and not self.automatic_review(job, active_policy):
             self._hold_job_drain(job)
+            self._review_gate(job, active_policy)
             return False
         self._check_deadline(deadline)
         token, job = self._write(lambda store: store.take_claim(job_id))
         try:
-            if job.llm_job_id is not None and self._lane(job) == "authoring":
+            if job.llm_job_id is not None and self._lane(job, active_policy) == "authoring":
                 self._write(lambda store: LlmJobRepository(store.db).start(job.llm_job_id))
-            if job.state == STATE_PUBLISHING:
-                self._publish(job, token, deadline)
-            else:
-                if job.state == STATE_AWAITING_REVIEW:
-                    job = self._decide_review(job, token, deadline, cancellation)
-                    if job.state in TERMINAL_JOB_STATES:
-                        self._cleanup_job(job)
-                        self._release_drain(job_id)
-                    return True
-                result = self._generate(job, token, deadline, cancellation)
-                if result is not None:
-                    repeated = isinstance(result, RepeatedValidationFailure)
-                    if repeated:
-                        terminal = self._write(lambda store: store.finish(
-                            job_id, state=STATE_FAILED, token=token, llm_completed=True,
-                            reason=f"同一候选重复出现相同的验证失败：{result.feedback}"[:2000],
-                        ))
-                        # Keep the candidate for an explicit retry.
-                        self.workspaces.mark_recovery(job_id)
-                    elif result.action == "resume":
-                        terminal = self._write(lambda store: store.resume_current(token, result.reason))
-                    elif result.action == "answer":
-                        terminal = self._write(lambda store: store.finish_answer(token, result.reason))
-                        if terminal.state == STATE_AWAITING_REVIEW:
-                            return True
-                    else:
-                        terminal = self._write(lambda store: store.finish(
-                            job_id, state=STATE_FAILED, token=token, llm_completed=True,
-                            reason=f"模型拒绝生成：{result.reason}",
-                        ))
-                    self._cleanup_job(terminal, discard_workspace=not repeated)
-                    self._release_drain(job_id)
-                else:
-                    observed = self._read(lambda store: store.get_job(job_id))
-                    if observed.state in TERMINAL_JOB_STATES:
-                        self._cleanup_job(observed)
-                        self._release_drain(job_id)
+            flow = self._ensure_flow(job, active_policy)
+            start_step = flow.current_step or self._step_for_job(job)
+            stop_before = (
+                {"generate"}
+                if start_step in {"discovery", "publish"}
+                else {"publish"}
+            )
+            self.engine.advance(
+                flow.id,
+                max_steps=10,
+                stop_before=stop_before,
+                cancel_event=cancellation,
+                runtime_context={
+                    "token": token,
+                    "deadline": deadline,
+                    "cancellation": cancellation,
+                    "policy": active_policy,
+                    "propagate_code_errors": True,
+                },
+            )
+            observed = self._read(lambda store: store.get_job(job_id))
+            if observed.state in TERMINAL_JOB_STATES:
+                self._cleanup_job(observed, discard_workspace=not (
+                    observed.state == STATE_FAILED and self.workspaces.recovery_available(observed.job_id)
+                ))
+                self._release_drain(job_id)
+        except RunDeferred as deferred:
+            with self._running_lock:
+                self._retry_waits[job_id] = (deferred.next_run_at, deferred.waiting_upstream)
+            return False
         except (CoordinationCommitOutcomeUnknown, PublicationOutcomeUnknown, CoordinatorLeadershipUnavailable):
             raise
         except (PackageDraining, PackageWriterBusy):
@@ -385,6 +482,12 @@ class WorkflowService:
             with self._running_lock:
                 selected = self._selections.get(job_id)
                 self._blocked[job_id] = job.target_package_id if selected is None else selected.package_id
+            fid = flow_id_for_job(job_id)
+            existing = self.workflow_store.get_or_none(fid)
+            if existing is not None:
+                existing.state = "waiting"
+                existing.error = None
+                self.workflow_store.save(existing)
             return False
         except WorkflowConflict:
             if self._stopped(cancellation):
@@ -396,7 +499,7 @@ class WorkflowService:
             # A failed authoring attempt releases the old source only after
             # the generator/process scope has closed and returned here.
             # Provider shortages and an exhausted turn keep the candidate for an explicit retry.
-            recover = isinstance(exc, LLMError) and (exc.recoverable or exc.timed_out)
+            recover = isinstance(exc, LLMError) and exc.retryable
             reason = f"{type(exc).__name__}: {exc}"[:2000]
             terminal = self._write(lambda store: store.finish(
                 job_id, state=STATE_FAILED, token=token, reason=reason,
@@ -409,100 +512,6 @@ class WorkflowService:
             raise
         return True
 
-    def _generate(
-        self, job: JobSnapshot, token: ClaimToken, deadline: float | None, cancellation: Event,
-    ) -> ControlEnvelope | RuntimeRepairEnvelope | RepeatedValidationFailure | None:
-        if job.state == STATE_QUEUED:
-            job = self._write(lambda store: store.start_generation(token))
-        if job.operation == OP_SELECT:
-            decision = self._selections.get(job.job_id)
-            if decision is None:
-                decision = self.generator.select_target(job, deadline_monotonic=deadline, cancel_event=cancellation)
-                self._selections[job.job_id] = decision
-            def apply(store):
-                if decision.action == "skip":
-                    store.consume_llm(token)
-                    return store.finish(job.job_id, state=STATE_CANCELLED, token=token,
-                                        reason=f"Discovery skipped: {decision.reason}")
-                if decision.action == "blacklist":
-                    return store.finish_blacklist(token, decision.reason)
-                if decision.action == "wait":
-                    return store.wait_for_apex(token, decision.apex_id, decision.reason)
-                if decision.action == "create":
-                    return store.create_target(token, decision.reason)
-                return store.select_existing_target(token, decision.package_id, decision.reason)
-            self._write(apply)
-            self._selections.pop(job.job_id, None)
-            return None
-        self._hold_job_drain(job)
-        job = self._write(lambda store: store.begin_update(token))
-        package_id = job.target_package_id
-        with self._package_guard(package_id), package_lock(package_id):
-            base_commit = job.candidate_commit_oid or self._read(lambda store: store.current_commit(package_id))
-            if job.candidate_commit_oid is not None:
-                self.repository.retain_candidate(job_id=job.job_id, claim_epoch=token.epoch,
-                                                 commit_oid=job.candidate_commit_oid)
-            source = self._source(package_id, base_commit)
-            workspace = self.workspaces.prepare(job_id=job.job_id, source=source)
-            self.workspaces.discard_other_claims(job.job_id, keep_claim_epoch=token.epoch)
-            feedback = None if job.validation_feedback is None else ValidationFeedback.from_prompt(job.validation_feedback)
-
-            def repair(key: str | list[str], failure: ValidationFeedback) -> RepeatedValidationFailure | None:
-                # The same submission failing the same way again is not repaired a second time.
-                record = [key, failure.error_type, failure.message, failure.traceback]
-                if record in (job.validation_failures or ()):
-                    return RepeatedValidationFailure(failure)
-                self._write(lambda store: store.request_validation_repair(
-                    token, feedback=failure.to_prompt(), failure=record))
-                return None
-
-            with self.generator.generation_conversation(job, cancel_event=cancellation):
-                self._check_deadline(deadline)
-                if job.state != STATE_VALIDATING:
-                    answer_base = self.repository.workspace_tree(
-                        job_id=job.job_id, claim_epoch=token.epoch, base_commit=base_commit, source=source,
-                    ) if job.allow_answer else None
-                    submission = self.generator.generate(GenerationRequest(
-                        job=job, workspace=workspace, validation_feedback=feedback,
-                        deadline_monotonic=deadline, discovery_reason=(
-                            job.resolution.removeprefix("Discovery: ") if job.resolution else None),
-                    ))
-                    if submission.action in {"refuse", "resume"}:
-                        return submission
-                    if submission.action == "answer":
-                        if answer_base is None:
-                            raise WorkflowConflict("this execution does not permit a plain answer")
-                        after_answer = self.repository.workspace_tree(
-                            job_id=job.job_id, claim_epoch=token.epoch, base_commit=base_commit)
-                        if after_answer == answer_base:
-                            return submission
-                        return repair(after_answer, ValidationFeedback("SubmissionError",
-                            "A plain answer changed package files. Submit the changes for validation and review."))
-                    try:
-                        check_site_notes(workspace, package_id)
-                        bindings = self._read(lambda store: store.apex_binding_plan(job, submission.bind_apexes))
-                    except (PackageContractError, ApexBindingError) as exc:
-                        return repair(list(submission.bind_apexes), ValidationFeedback("SubmissionError", str(exc)))
-                    committed = self.repository.commit_candidate(
-                        job_id=job.job_id, claim_epoch=token.epoch, base_commit=base_commit)
-                    self.generator.record_submission(committed, submission)
-                    job = self._write(lambda store: store.mark_validating(token, committed, bindings))
-                commit = job.candidate_commit_oid
-                snapshot = None
-                try:
-                    snapshot = self.exports.materialize(package_id=package_id, commit_oid=commit)
-                    report = self.candidate_validator(job, snapshot, deadline_monotonic=deadline, cancellation=cancellation)
-                except (HostProcessingError, PackageCallCancelled, PackageCallTimedOut):
-                    raise
-                except Exception as exc:
-                    feedback = validation_feedback(exc, None if snapshot is None else snapshot.source)
-                    self.generator.record_validation(commit, feedback.to_prompt())
-                    return repair(commit, feedback)
-                self.generator.record_validation(commit, report.as_dict())
-                job = self._write(lambda store: store.mark_awaiting_review(token, commit))
-                self._decide_review(job, token, deadline, cancellation, report)
-                return None
-
     def automatic_review(self, job: JobSnapshot, policy: ExecutionPolicy | None = None) -> bool:
         with self._running_lock:
             running = self._running.get(job.job_id)
@@ -510,47 +519,7 @@ class WorkflowService:
                 return True
         # Taking an apex from another generated package needs a human decision.
         policy = self.execution_policy() if policy is None else policy
-        rule = policy.scenes[Scene(job.review_scene or job.generation_scene)]
-        return not job.manual_review_required and rule.review_mode != "manual" and not job.moves_apexes
-
-    def _decide_review(
-        self, job: JobSnapshot, token: ClaimToken, deadline: float | None, cancellation: Event,
-        validation: object = None,
-    ) -> JobSnapshot:
-        policy = self.execution_policy()
-        rule = policy.scenes[Scene(job.review_scene or job.generation_scene)]
-        if not self.automatic_review(job, policy):
-            return job
-        with self._running_lock:
-            running = self._running.get(job.job_id)
-            if running is not None:
-                running.review_identity = (job.candidate_commit_oid, job.claim_epoch)
-        try:
-            if rule.review_mode == "none":
-                action, reason = "accept", "Review is disabled for this scene; exact-commit validation passed."
-            else:
-                if job.llm_job_id is None:
-                    return self._write(lambda store: store.schedule_llm(job.job_id, LlmJobPhase.REVIEW))
-                snapshot = self.exports.materialize(package_id=job.target_package_id, commit_oid=job.candidate_commit_oid)
-                base_commit = self._read(lambda store: store.current_commit(job.target_package_id))
-                base = self._source(job.target_package_id, base_commit)
-                decision = self.generator.review(job, source=snapshot.source, base_source=base,
-                    validation=validation, deadline_monotonic=deadline, cancel_event=cancellation)
-                action, reason = decision.action, decision.reason
-                if action == "modify" and job.review_rounds >= rule.max_revision_rounds:
-                    resolution = f"Automatic revision limit ({rule.max_revision_rounds}) reached. {reason}"
-                    if rule.on_limit == "stop":
-                        return self._write(lambda store: store.finish(
-                            job.job_id, state=STATE_FAILED, token=token, reason=resolution, llm_completed=True,
-                        ))
-                    return self._write(lambda store: store.require_manual_review(token, resolution))
-            return self._write(lambda store: store.review(job.job_id, action=action,
-                expected_commit_oid=job.candidate_commit_oid, expected_review_epoch=job.claim_epoch,
-                instruction=reason, automated=True))
-        finally:
-            if running is not None:
-                with self._running_lock:
-                    running.review_identity = None
+        return not job.manual_review_required and not policy.review_is_human() and not job.moves_apexes
 
     def _source(self, package_id: int, commit: str | None) -> Path | None:
         if commit is not None:
@@ -624,10 +593,52 @@ class WorkflowService:
     def reject(self, job_id: int, *, expected_commit_oid: str, expected_review_epoch: int) -> JobSnapshot:
         return self._review(job_id, "reject", expected_commit_oid, expected_review_epoch)
 
+    def submit_human(
+        self,
+        job_id: int,
+        *,
+        revision: int,
+        structured_output: dict[str, Any],
+        actor: str = "human",
+        expected_commit_oid: str | None = None,
+    ) -> JobSnapshot:
+        """Settle a human-paused call site (review or discovery) via migagent.workflow."""
+        with self._control():
+            job = self._read(lambda store: store.get_job(job_id))
+            if job.state == STATE_AWAITING_REVIEW:
+                decision = ReviewEnvelope.model_validate(structured_output)
+                if expected_commit_oid is None:
+                    raise WorkflowConflict("candidate commit is required for review")
+                return self._review(
+                    job_id,
+                    action=decision.action,
+                    expected_commit_oid=expected_commit_oid,
+                    expected_review_epoch=revision,
+                    instruction=decision.reason, actor=actor,
+                )
+            if job.state == STATE_AWAITING_HUMAN:
+                decision = DiscoveryEnvelope.model_validate(structured_output)
+                fid = flow_id_for_job(job_id)
+
+                def resume_discovery(store):
+                    resumed = store.resume_from_human(job_id, phase=LlmJobPhase.DISCOVERY)
+                    with self.workflow_store.in_transaction(store.db):
+                        self.engine.respond_human(
+                            fid, revision=revision, structured_output=decision.model_dump(mode="json"),
+                            actor=actor, advance=False,
+                        )
+                    return resumed
+
+                try:
+                    return self._write(resume_discovery)
+                except HumanRevisionConflict as exc:
+                    raise WorkflowConflict(str(exc)) from exc
+            raise WorkflowConflict("workflow is not awaiting human input")
+
     def _review(
         self, job_id: int, action: str, expected_commit_oid: str, expected_review_epoch: int,
         instruction: str | None = None,
-        *, conversational: bool = False,
+        *, conversational: bool = False, actor: str = "human",
     ) -> JobSnapshot:
         with self._control():
             while True:
@@ -656,15 +667,40 @@ class WorkflowService:
                         raise WorkflowConflict("review identity is stale")
                     with self._package_guard(job.target_package_id):
                         self._hold_job_drain(job)
-                        after = self._write(lambda store: store.review(
-                            job_id, action=action, expected_commit_oid=expected_commit_oid,
-                            expected_review_epoch=expected_review_epoch, instruction=instruction,
-                            conversational=conversational,
-                        ))
+                        after = self._settle_review(job, action, instruction, conversational, actor)
                         if after.state in TERMINAL_JOB_STATES:
                             self._cleanup_job(after)
                             self._release_drain(job_id)
                         return after
+
+    def _settle_review(
+        self, job: JobSnapshot, action: str, instruction: str | None, conversational: bool, actor: str
+    ) -> JobSnapshot:
+        flow = self._review_gate(job, self.execution_policy())
+        reason = instruction or f"Human review: {action}"
+        transition = {
+            "accept": Next("publish", reason=reason),
+            "modify": Next("generate", session_mode="resume", reason=reason),
+            "reject": Done(status="rejected", reason=reason),
+        }[action]
+
+        def settle(store):
+            reviewed = store.review(
+                job.job_id, action=action, expected_commit_oid=job.candidate_commit_oid,
+                expected_review_epoch=job.claim_epoch, instruction=instruction,
+                conversational=conversational,
+            )
+            with self.workflow_store.in_transaction(store.db):
+                self.engine.finish_human_step(
+                    flow.id, revision=flow.human_revision, transition=transition,
+                    structured_output={"action": action, "reason": reason}, actor=actor,
+                )
+            return reviewed
+
+        try:
+            return self._write(settle)
+        except HumanRevisionConflict as exc:
+            raise WorkflowConflict(str(exc)) from exc
 
     def blacklist_apex(self, apex_domain_id: int) -> dict[str, object]:
         """Use normal cancellation before changing an apex's routing facts."""
@@ -713,7 +749,15 @@ class WorkflowService:
                 return result
 
     def _finish_cancel(self, job_id: int) -> tuple[JobSnapshot, bool]:
-        result = self._write(lambda store: store.finish(job_id, state=STATE_CANCELLED))
+        fid = flow_id_for_job(job_id)
+        def cancel(store):
+            result = store.finish(job_id, state=STATE_CANCELLED)
+            with self.workflow_store.in_transaction(store.db):
+                if self.workflow_store.get_or_none(fid) is not None:
+                    self.engine.cancel(fid)
+            return result
+
+        result = self._write(cancel)
         cleaned = self._cleanup_job(result)
         self._release_drain(job_id)
         return result, cleaned
@@ -760,8 +804,50 @@ class WorkflowService:
     def wake(self) -> None:
         self._wake.set()
 
+    def _on_capacity_change(self, upstream: str | None) -> None:
+        self._wake.set()
+
     def wait_for_work(self, timeout: float | None = None) -> None:
+        with self._running_lock:
+            delays = [ready_at - time.monotonic() for _, ready_at in self._deferred_repairs.values()]
+            delays.extend(ready_at - time.time() for ready_at, _ in self._retry_waits.values())
+            if delays:
+                delay = max(0.0, min(delays))
+                timeout = delay if timeout is None else min(timeout, delay)
         self._wake.wait(timeout)
+
+    def _record_auto_repair_completion(self, package_id: int, workflow_id: int, now: float) -> None:
+        history = self._recent_auto_repairs.setdefault(package_id, deque())
+        cutoff = now - _REPAIR_COOLDOWN_WINDOW_SECONDS
+        while history and history[0][1] < cutoff:
+            history.popleft()
+        if not any(existing == workflow_id for existing, _ in history):
+            history.append((workflow_id, now))
+
+    def _auto_repair_ready_at(self, package_id: int, now: float) -> float | None:
+        if self._repair_cooldown_base <= 0:
+            return None
+        history = self._recent_auto_repairs.get(package_id)
+        if not history:
+            return None
+        cutoff = now - _REPAIR_COOLDOWN_WINDOW_SECONDS
+        while history and history[0][1] < cutoff:
+            history.popleft()
+        if not history:
+            del self._recent_auto_repairs[package_id]
+            return None
+        delay = min(_REPAIR_COOLDOWN_MAX_SECONDS, self._repair_cooldown_base * (2.0 ** (len(history) - 1)))
+        ready_at = history[-1][1] + delay
+        return ready_at if ready_at > now else None
+
+    def _release_due_deferred_repairs(self, now: float) -> None:
+        due = [wf_id for wf_id, (_, ready_at) in self._deferred_repairs.items() if ready_at <= now]
+        for wf_id in due:
+            item, _ = self._deferred_repairs.pop(wf_id)
+            if wf_id not in self._running and wf_id not in self._blocked:
+                if len(self._queue) == self._queue.capacity and item.job_id not in self._queue:
+                    self._backlog = True
+                self._queue.offer(item)
 
     def _initialize(self) -> None:
         if self._initialized:
@@ -790,6 +876,21 @@ class WorkflowService:
         document = policy.model_dump()
         changes.policy |= self._policy_document is not None and self._policy_document != document
         self._policy_document = document
+        with self._running_lock:
+            waits = dict(self._retry_waits)
+        if waits:
+            blocked = (
+                self.engine.runner.capacity.blocked_upstreams(policy.configuration)[0]
+                if any(upstream for _, upstream in waits.values()) else set()
+            )
+            now = time.time()
+            with self._running_lock:
+                for identity, wait in waits.items():
+                    ready_at, upstream = wait
+                    due = now >= ready_at or (upstream is not None and upstream not in blocked)
+                    if (due or changes.policy) and identity not in self._running and self._retry_waits.get(identity) == wait:
+                        del self._retry_waits[identity]
+                        changes.workflows.add(identity)
         if changes.policy:
             reviews = self._read(lambda store: store.list_jobs(states=(STATE_AWAITING_REVIEW,)))
             changes.workflows.update(job.job_id for job in reviews)
@@ -801,6 +902,17 @@ class WorkflowService:
                 changes.jobs.add(job.llm_job_id)
                 job = self._write(lambda store: store.cancel_pending_review(job.job_id))
             if job.state in TERMINAL_JOB_STATES:
+                if (
+                    job.state == STATE_SUCCEEDED
+                    and job.operation == OP_REPAIR
+                    and job.runtime_error is not None
+                    and job.target_package_id not in (None, 0)
+                ):
+                    with self._running_lock:
+                        self._record_auto_repair_completion(job.target_package_id, job.job_id, time.monotonic())
+                with self._running_lock:
+                    self._deferred_repairs.pop(job.job_id, None)
+                    self._retry_waits.pop(job.job_id, None)
                 if job.apex_domain_id is not None:
                     changes.apexes.add(job.apex_domain_id)
                 if job.target_package_id is not None:
@@ -811,7 +923,7 @@ class WorkflowService:
                 self._control_pending.pop(job.job_id, None)
                 if job.state in TERMINAL_JOB_STATES and job.job_id not in self._drains:
                     continue
-                if self._lane(job, policy) == "publication" and job.state != STATE_WAITING_DEPENDENCY:
+                if self._lane(job, policy) == "publication" and job.state not in {STATE_WAITING_DEPENDENCY, STATE_AWAITING_HUMAN}:
                     manual = job.state == STATE_AWAITING_REVIEW and not self.automatic_review(job, policy)
                     if not manual or (job.target_package_id is not None and job.operation != OP_CREATE
                                       and job.job_id not in self._drains):
@@ -826,15 +938,21 @@ class WorkflowService:
                 del self._blocked[identity]
             if awakened:
                 self._sweep_needed = True
-            excluded = set(self._running) | set(self._blocked)
+            excluded = set(self._running) | set(self._blocked) | set(self._retry_waits)
         queued = self._read(lambda store: LlmJobRepository(store.db).queued(changes.jobs))
         with self._running_lock:
             live = {job.job_id for job in queued}
             for identity in changes.jobs - live:
                 self._queue.discard(identity)
+                for wf_id in [w for w, (it, _) in self._deferred_repairs.items() if it.job_id == identity]:
+                    del self._deferred_repairs[wf_id]
             for job in queued:
                 if job.workflow_id in excluded:
                     self._queue.discard(job.job_id)
+                    self._deferred_repairs.pop(job.workflow_id, None)
+                elif job.workflow_id in self._deferred_repairs:
+                    _, ready_at = self._deferred_repairs[job.workflow_id]
+                    self._deferred_repairs[job.workflow_id] = (job, ready_at)
                 else:
                     self._queue.offer(job, fast=True)
                     self._sweep_needed = True
@@ -842,9 +960,10 @@ class WorkflowService:
     def _sweep(self) -> None:
         """One fixed-tail pass, using keyset pages and bounded candidate memory."""
         self._sweep_incomplete = True
-        after, tail = self._read(lambda store: LlmJobRepository(store.db).watermarks())
+        after = -1
+        tail = self._read(lambda store: LlmJobRepository(store.db).queued_tail())
         backlog = False
-        while after < tail:
+        while tail is not None and after < tail:
             if self._closed:
                 return
             page = self._read(lambda store: LlmJobRepository(store.db).page(after, tail, self._sweep_batch_size))
@@ -852,7 +971,12 @@ class WorkflowService:
                 break
             with self._running_lock:
                 for job in page:
-                    if job.workflow_id not in self._running and job.workflow_id not in self._blocked:
+                    if (
+                        job.workflow_id not in self._running
+                        and job.workflow_id not in self._blocked
+                        and job.workflow_id not in self._deferred_repairs
+                        and job.workflow_id not in self._retry_waits
+                    ):
                         # Pending cancellation notices may leave stale entries
                         # in the queue. Count actual overflow, not total rows
                         # versus queue size, so those entries cannot hide skips.
@@ -889,15 +1013,23 @@ class WorkflowService:
                         return
                     self._threads = {thread for thread in self._threads if thread.is_alive()}
                     for job_id in sorted(self._control_pending, key=lambda identity: (self._control_pending[identity], identity)):
-                        if job_id not in self._running and self._has_capacity("publication", policy.concurrency.authoring):
+                        if job_id not in self._running and self._has_capacity("publication", policy.authoring_concurrency):
                             self._control_pending.pop(job_id, None)
                             self._launch(job_id, "publication", deadline_monotonic)
-                    while self._has_capacity("authoring", policy.concurrency.authoring):
+                    now = time.monotonic()
+                    self._release_due_deferred_repairs(now)
+                    while self._has_capacity("authoring", policy.authoring_concurrency):
                         item = self._queue.pop()
                         if item is None:
                             break
-                        if item.workflow_id not in self._running and item.workflow_id not in self._blocked:
-                            self._launch(item.workflow_id, "authoring", deadline_monotonic)
+                        if item.workflow_id in self._running or item.workflow_id in self._blocked or item.workflow_id in self._retry_waits:
+                            continue
+                        if item.is_auto_repair and item.target_package_id not in (None, 0):
+                            ready_at = self._auto_repair_ready_at(item.target_package_id, now)
+                            if ready_at is not None:
+                                self._deferred_repairs[item.workflow_id] = (item, ready_at)
+                                continue
+                        self._launch(item.workflow_id, "authoring", deadline_monotonic)
                     if self._backlog and len(self._queue) <= self._queue.low_watermark:
                         self._wake.set()
         finally:
@@ -921,7 +1053,9 @@ class WorkflowService:
 
     def _background(self, running: _Running, deadline: float | None) -> None:
         try:
-            self._execute(running, deadline)
+            runner = self.engine.runner
+            with runner.defer_waits() if runner is not None else nullcontext():
+                self._execute(running, deadline)
         except (WorkflowConflict, WorkflowNotFound):
             pass
         except BaseException as failure:
@@ -956,7 +1090,15 @@ class WorkflowService:
                 raise WorkflowConflict("only a failed authoring job can be resumed")
             if not self.resumable(job):
                 raise WorkflowConflict("failed job has no retained recovery workspace")
-            return self._write(lambda store: store.resume_failed(job_id))
+            fid = flow_id_for_job(job_id)
+            def resume(store):
+                resumed = store.resume_failed(job_id)
+                with self.workflow_store.in_transaction(store.db):
+                    if self.workflow_store.get_or_none(fid) is not None:
+                        self.engine.resume_from(fid, self._step_for_job(resumed), session_mode="resume")
+                return resumed
+
+            return self._write(resume)
 
     def close(self) -> None:
         self.request_stop()
@@ -972,6 +1114,8 @@ class WorkflowService:
         for job_id in drains:
             self._release_drain(job_id)
         self._unsubscribe()
+        if self.engine.runner is not None:
+            self.engine.runner.capacity.remove_listener(self._on_capacity_change)
 
     def _hold_job_drain(self, job: JobSnapshot) -> None:
         if job.target_package_id is not None and job.operation != OP_CREATE:
@@ -994,7 +1138,7 @@ class WorkflowService:
         with self._idle:
             self._drains[job_id] = (package_id, manager)
             if authoring and running.lane == "waiting":
-                while not self._has_capacity("authoring", self.execution_policy().concurrency.authoring):
+                while not self._has_capacity("authoring", self.execution_policy().authoring_concurrency):
                     if self._closed or running.cancellation.is_set():
                         raise WorkflowConflict("authoring stopped while waiting for capacity")
                     self._idle.wait(0.5)

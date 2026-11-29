@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+from migagent.sqlalchemy import ConfigurationMixin, ConversationMessageMixin, ConversationMixin
 from sqlalchemy import JSON, Boolean, CheckConstraint, Index, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -13,41 +14,26 @@ from aichiver.db.models.base import (
     Base,
     SignedInt16Enum,
     SignedInt32,
-    SignedInt16,
     ProjectSecond,
     surrogate_id,
 )
 
 
-class LlmExecutionPolicy(Base):
+class LlmExecutionPolicy(ConfigurationMixin, Base):
     __tablename__ = "llm_execution_policy"
 
-    id: Mapped[int] = mapped_column(SignedInt16, primary_key=True, autoincrement=False)
-    document: Mapped[dict] = mapped_column(JSONB, nullable=False)
+
+class _ConversationStorage:
+    id: Mapped[int] = surrogate_id(SignedInt32)
+    created_at: Mapped[datetime] = mapped_column(ProjectSecond(), default=lambda: datetime.now(UTC))
 
 
-class LlmConversation(Base):
-    """A durable work conversation, independent of its execution jobs."""
-
+class LlmConversation(_ConversationStorage, ConversationMixin, Base):
     __tablename__ = "llm_conversations"
 
-    id: Mapped[int] = surrogate_id(SignedInt32)
-    title: Mapped[str] = mapped_column(Text, nullable=False)
-    source: Mapped[str] = mapped_column(String(16), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(ProjectSecond(), default=lambda: datetime.now(UTC))
 
-
-class LlmConversationMessage(Base):
-    """User instructions recorded in the same transaction as their execution."""
-
+class LlmConversationMessage(_ConversationStorage, ConversationMessageMixin, Base):
     __tablename__ = "llm_conversation_messages"
-    __table_args__ = (Index("ix_llm_conversation_messages_conversation_id_id", "conversation_id", "id"),)
-
-    id: Mapped[int] = surrogate_id(SignedInt32)
-    conversation_id: Mapped[int] = mapped_column(SignedInt32, nullable=False)
-    job_id: Mapped[int] = mapped_column(SignedInt32, nullable=False)
-    content: Mapped[str] = mapped_column(Text, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(ProjectSecond(), default=lambda: datetime.now(UTC))
 
 
 _unfinished = ','.join(str(state.code) for state in LlmState if state not in TERMINAL_LLM_STATES)
@@ -88,6 +74,9 @@ class AuthoringWorkflow(Base):
     id: Mapped[int] = surrogate_id(SignedInt32)
     conversation_id: Mapped[int] = mapped_column(SignedInt32, nullable=False)
     conversation_mode: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    workflow_checkpoint: Mapped[dict | None] = mapped_column(
+        JSON(none_as_null=True).with_variant(JSONB(none_as_null=True), "postgresql"), deferred=True,
+    )
     llm_job_id: Mapped[int | None] = mapped_column(SignedInt32, nullable=True)
     validation_feedback: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)
     validation_failures: Mapped[list | None] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)

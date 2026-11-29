@@ -134,29 +134,12 @@ authoring preflight 不可用不妨碍 Package 0 执行。Learning policy 配置
 `AICHIVER_SITE_AI_AUTHORING_CGROUP_ROOT` 指定。服务在取得 leadership 后先清理遗留 authoring cgroup，再开始工作。
 `/api/readiness` 的 `authoring_preflight` 和 `make local-gate` 显示 preflight 状态；它们不运行付费真实 LLM。
 
-配置 `AICHIVER_SITE_AI_LLM_ADAPTER` 为 `codex`（默认）或 `claude`，model 和 effort 分别使用
-`AICHIVER_SITE_AI_LLM_MODEL`、`AICHIVER_SITE_AI_LLM_EFFORT`。这些值仅在首次 bootstrap 时初始化默认 LLM 配置。
-之后在 `/llm-config` 修改可复用配置及场景策略；保存后下一次模型调用生效，无需重启，页面标注可选独立配置。
-Codex 不填写时使用 `gpt-6.1-sol` / `max`；Claude 必须显式填写，例如：
+首次 bootstrap 按 `migagent` 默认值初始化数据库中的 LLM 执行策略；不再通过 `AICHIVER_SITE_AI_LLM_*` 环境变量配置 provider/model/effort 或 turn 超时。
+之后在 `/llm`（或对应 API）管理所有可复用 profile、provider、超时及场景策略；保存后下一次模型调用生效，无需重启，页面标注可选独立配置（包括 HTTP provider）。
+预检检查宿主 cgroup 和路径；每次调用按场景的当前配置经 `migagent` 启动所选 provider。
 
-```dotenv
-AICHIVER_SITE_AI_LLM_ADAPTER=claude
-AICHIVER_SITE_AI_LLM_MODEL=sonnet
-AICHIVER_SITE_AI_LLM_EFFORT=high
-```
-
-model 可使用本机 Claude CLI 接受的完整 ID 或别名；effort 接受 `low/medium/high/xhigh/max`，模型实际能力由 CLI/provider 决定。
-旧 `AICHIVER_SITE_AI_CODEX_MODEL`、`AICHIVER_SITE_AI_CODEX_REASONING_EFFORT` 配置已删除，应改用上述通用名称。
-预检检查宿主 cgroup 和路径；每次调用按场景的当前配置启动 CLI，命令不存在时直接终止，不顺延。
-
-每个 turn 拼接参数列表直接执行 `codex exec` 或 `claude --print --verbose --output-format stream-json`，Prompt 从 stdin 传入。
-两者都使用本机登录与 settings，工具权限应在本机 CLI 中配置为适合无人值守运行；应用不创建独立登录或权限 profile。
-Claude 使用 `--json-schema` 的 `structured_output`、`--resume` 和原生 `system/init` 会话事件，
-见[CLI 文档](https://code.claude.com/docs/en/headless)。Claude 用量以本 turn 主会话的 `usage` 为准，
-不重复累计续接时的会话总额；中断或发生子 agent 调用时标记为 partial。
-Codex adapter 另附模型 shell 直连参数。本机 Codex 0.160 的无模型检查记录了
-`~/.codex/.env` 的代理加载与 `CODEX_*` 限制，见[验证记录](2026-09-24-second-simplification-audit-and-decisions.md#53-2026-10-04-修订与执行记录)；
-这不是跨 CLI 版本保证。provider 需要的 `CODEX_CA_CERTIFICATE` 等由 serve 环境导出。
+本地 CLI provider 使用各自本机登录与 settings，工具权限应在本机 CLI 中配置为适合无人值守运行；应用不创建独立登录或权限 profile。
+provider 需要的环境变量（例如 API key 或 `CODEX_CA_CERTIFICATE`）由 serve 环境导出。
 缺少 Linux、测试工具或私网 IPv4 等运行前提的测试会 skip，skip 不能算通过。
 
 Authoring 直接使用正式数据库完整 SQL、原 packfile、普通 candidate、聚焦源码与网络；不使用另一个试验数据库。

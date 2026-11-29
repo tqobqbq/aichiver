@@ -19,16 +19,16 @@
     "recrawl_share": 0.2
   },
   "labeling": {
-    "rate": 0.01,
-    "min_rate": 0.001,
+    "rate": 0.05,
+    "min_rate": 0.003,
     "value": 0.6,
     "random": 0.3,
     "audit": 0.1,
     "warm_labels": 80,
-    "window": 5000,
+    "window": 1000,
     "max_pending": 32,
     "max_active_per_apex": 5,
-    "decay_half_labels": 180,
+    "decay_half_labels": 300,
     "disagreement_wakeup": 0.45
   },
   "sweep": {

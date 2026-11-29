@@ -213,13 +213,8 @@ Authoring。充分证据表明整个主域无帮助时输出 blacklist：宿主�
 LLM 名额按严格优先级分配：运行故障修复（Package 0 最先）、已有候选的返修与人工修复、Discovery、新生成；同级按任务 ID。
 
 Workflow 状态与含义见[发布流程](rollout.md#current-与工作流事实)。
-AuthoringService 通过通用 LLMAdapter 工作，SceneExecutor 在每次 provider 调用前读取已保存的 profiles 和场景策略。
-LLM agent 就是本机 CLI：每个 turn 构造 argv，直接运行 `codex exec` 或 `claude --print`，Prompt 从 stdin 传入。
-两者使用各自本机 auth 与 settings，只附加 model、effort、输出 schema、事件格式和续接 session 等必要参数；
-Codex 另附模型 shell 的代理排除设置。不设工具调用或 token 上限，每个 turn 只有墙钟超时。
-`AICHIVER_SITE_AI_LLM_ADAPTER/MODEL/EFFORT` 提供初始化默认值，实际调用使用数据库保存的完整执行策略。
-业务层提供 schema，CLI adapter 负责协议解析，共用进程管理和结果校验。恢复以宿主 checkpoint 为唯一依据；
-重启后 adapter/model/effort 改变时保留候选代码、任务 Prompt 和剩余时间，在新 CLI 会话继续，不跨 provider 传 session ID。
+AuthoringService 使用 migagent 运行已注册的调用点，向 Runner 提供场景、提示词、结构化输出合同、超时与宿主执行环境。每个场景按持久化策略选择 profile 和 provider。
+bootstrap 初始化 migagent 执行策略，可在 `/llm` 或 API 更新。migagent 负责 CLI、TUI 和 HTTP 执行、并发与回退，在 `FileRunStore` 保存每次尝试和最终结果。宿主消费结果并处理候选验证与发布。
 
 生成与修复的规则正文按来源分工：prompt 写角色、访问边界、交付格式与终止合同，设计原则写设计与验收偏好，quickstart
 写步骤、命令与示例，`--api` 写接口及运行语义；模型输入不含编写指南与 Runtime 合同。确实续接同一 provider 会话时只发送场景说明、终止合同和

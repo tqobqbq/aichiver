@@ -5,12 +5,13 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from migagent import RunMetrics
 from sqlalchemy import select
 
 from aichiver.authoring.execution_policy import Scene, default_execution_policy
 from aichiver.authoring.execution_jobs import LlmJobRepository
 from aichiver.db.enums import LlmJobPhase
-from aichiver.authoring.llm import LLMError, TurnMetrics
+from aichiver.authoring.llm import LLMError
 from aichiver.authoring.generation.terminal import DiscoveryEnvelope
 from aichiver.authoring.state import (
     OP_CREATE, OP_REPAIR, OP_SELECT, STATE_AWAITING_REVIEW, STATE_FAILED, STATE_QUEUED, JobSnapshot,
@@ -60,7 +61,10 @@ def test_the_same_failure_twice_fails_the_job_and_keeps_its_workspace(workflow, 
 def test_an_exhausted_turn_keeps_its_workspace_for_an_explicit_retry(workflow, monkeypatch):
     def timed_out(request):
         (request.workspace / "progress.txt").write_text("kept")
-        raise LLMError("codex turn timed out", metrics=TurnMetrics("codex", "m", "high", 1.0, timed_out=True))
+        raise LLMError(
+            "codex turn timed out",
+            metrics=RunMetrics(adapter="codex", model="m", effort="high", elapsed_seconds=1.0, timed_out=True),
+        )
 
     monkeypatch.setattr(workflow.generator, "generate", timed_out)
     job = workflow.begin(repair=True)
@@ -127,7 +131,7 @@ def test_submitted_apex_bindings_are_planned_from_current_routing(workflow):
 def test_moving_an_apex_from_another_package_needs_a_human_even_with_llm_review(workflow):
     _apexes(workflow)
     policy = default_execution_policy()
-    policy.scenes[Scene.INITIAL_GENERATION].review_mode = "llm"
+    policy.configuration.scenes[Scene.REVIEW.value].profiles = ["default"]
     workflow.service.execution_policy = lambda: policy
     reviews = []
     workflow.generator.review = lambda job, **kwargs: reviews.append(job) or SimpleNamespace(
@@ -172,7 +176,7 @@ def _job(job_id, operation, *, runtime_error=None, candidate=None, package=None)
     )
 
 
-def test_llm_capacity_goes_to_runtime_repairs_then_started_candidates_then_discovery(workflow):
+def test_llm_capacity_goes_to_runtime_repairs_then_started_candidates_then_authoring_then_discovery(workflow):
     jobs = [
         _job(1, OP_CREATE, package=5),
         _job(2, OP_SELECT),
@@ -193,8 +197,115 @@ def test_llm_capacity_goes_to_runtime_repairs_then_started_candidates_then_disco
             db.flush()
             store.create(row, LlmJobPhase.DISCOVERY if job.operation == OP_SELECT else LlmJobPhase.AUTHORING)
         db.commit()
-        candidates = store.page(-1, 6, 10)
-        assert [job.workflow_id for job in sorted(candidates, key=lambda job: job.priority)] == [6, 4, 3, 7, 2, 5, 1]
+        candidates = store.page(-1, store.queued_tail(), 10)
+        assert [job.workflow_id for job in sorted(candidates, key=lambda job: job.priority)] == [6, 4, 3, 7, 1, 2, 5]
+
+
+def test_repeat_automatic_repairs_yield_priority_to_new_authoring_and_keep_recent_history(workflow):
+    import json
+
+    from aichiver.authoring.generation.workflow_inputs import load_task_context
+    from aichiver.authoring.state import STATE_SUCCEEDED
+
+    with workflow.sessions() as db:
+        store = LlmJobRepository(db)
+        # Package 9 already had 2 succeeded automatic runtime repairs
+        for idx in (1, 2):
+            db.add(AuthoringWorkflow(
+                id=idx, conversation_id=idx, apex_domain_id=1, target_package_id=9,
+                operation=OP_REPAIR, state=STATE_SUCCEEDED,
+                runtime_error=json.dumps({
+                    "entry": "router", "function": "process_url",
+                    "url": f"https://example.test/page/{idx}",
+                    "type": "AssertionError", "message": f"missing entries {idx}",
+                }),
+                resolution=f"patched {idx}",
+            ))
+        # Queue: wf 3 = 3rd auto-repair on pkg 9, wf 4 = OP_CREATE on pkg 10, wf 5 = OP_SELECT, wf 6 = 1st auto-repair on pkg 11
+        queued = [
+            AuthoringWorkflow(
+                id=3, conversation_id=3, apex_domain_id=1, target_package_id=9,
+                operation=OP_REPAIR, state=STATE_QUEUED,
+                runtime_error=json.dumps({"entry": "router", "function": "process_url", "type": "AssertionError", "message": "missing entries 3"}),
+            ),
+            AuthoringWorkflow(
+                id=4, conversation_id=4, apex_domain_id=2, target_package_id=10,
+                operation=OP_CREATE, state=STATE_QUEUED,
+            ),
+            AuthoringWorkflow(
+                id=5, conversation_id=5, apex_domain_id=3, target_package_id=None,
+                operation=OP_SELECT, state=STATE_QUEUED,
+            ),
+            AuthoringWorkflow(
+                id=6, conversation_id=6, apex_domain_id=4, target_package_id=11,
+                operation=OP_REPAIR, state=STATE_QUEUED,
+                runtime_error=json.dumps({"entry": "router", "function": "process_url", "type": "AssertionError", "message": "first failure"}),
+            ),
+        ]
+        for row in queued:
+            db.add(row)
+            db.flush()
+            store.create(row, LlmJobPhase.DISCOVERY if row.operation == OP_SELECT else LlmJobPhase.AUTHORING)
+        db.commit()
+        candidates = store.page(-1, store.queued_tail(), 10)
+        # Order: 1st repair (6) -> OP_CREATE (4) -> repeat repair #3 (3) -> OP_SELECT (5)
+        assert [job.workflow_id for job in sorted(candidates, key=lambda job: job.priority)] == [6, 4, 3, 5]
+        repeat_job = AuthoringJobRepository(db).get_job(3)
+        first_job = AuthoringJobRepository(db).get_job(6)
+
+    repeat_ctx = load_task_context(workflow.sessions, "topic", repeat_job)
+    assert [r["workflow_id"] for r in repeat_ctx["recent_runtime_repairs"]] == [2, 1]
+    assert repeat_ctx["recent_runtime_repairs"][0]["message"] == "missing entries 2"
+    first_ctx = load_task_context(workflow.sessions, "topic", first_job)
+    assert "recent_runtime_repairs" not in first_ctx
+
+
+def test_repeat_automatic_repair_cooldown_yields_slot_and_releases_when_due(workflow, monkeypatch):
+    import time
+
+    clock = [1000.0]
+    monkeypatch.setattr("aichiver.authoring.jobs.time.monotonic", lambda: clock[0])
+    service = workflow.service
+    service._repair_cooldown_base = 60.0
+    dispatched: list[int] = []
+    monkeypatch.setattr(service, "_launch", lambda identity, lane, deadline: dispatched.append(identity))
+    monkeypatch.setattr(service, "_has_capacity", lambda lane, limit: lane == "authoring")
+
+    # Record one recent automatic repair completion on package 1
+    service._record_auto_repair_completion(1, 100, clock[0])
+
+    with workflow.sessions() as db:
+        store = LlmJobRepository(db)
+        repeat_wf = AuthoringWorkflow(
+            id=201, conversation_id=201, apex_domain_id=1, target_package_id=1,
+            operation=OP_REPAIR, state=STATE_QUEUED,
+            runtime_error='{"type": "AssertionError", "message": "again"}',
+        )
+        other_wf = AuthoringWorkflow(
+            id=202, conversation_id=202, apex_domain_id=2, target_package_id=2,
+            operation=OP_CREATE, state=STATE_QUEUED,
+        )
+        for row in (repeat_wf, other_wf):
+            db.add(row)
+            db.flush()
+            store.create(row, LlmJobPhase.AUTHORING)
+        db.commit()
+
+    # Immediate reconcile: pkg 1 repeat repair is deferred by 60s cooldown, pkg 2 launches immediately
+    service.reconcile()
+    assert dispatched == [202]
+    assert 201 in service._deferred_repairs
+
+    # Still cooling at +30s
+    clock[0] += 30.0
+    service.reconcile()
+    assert dispatched == [202]
+
+    # Once cooldown expires at +61s, repeat repair releases and launches
+    clock[0] += 31.0
+    service.reconcile()
+    assert dispatched == [202, 201]
+    assert 201 not in service._deferred_repairs
 
 
 @pytest.mark.parametrize(("state", "blocked"), [(STATE_QUEUED, False), ("generating", True)])

@@ -243,7 +243,6 @@ def build_app_resources(settings: Settings | None = None) -> AppResources:
                 vocabulary=keyword_matcher.base_snapshot,
                 authoring_cgroup_root=authoring_cgroups,
                 executor=authoring.executor,
-                concurrency=lambda: authoring.executor.policy().concurrency.labeling,
                 usage_log=layout.state_root / "label-usage.jsonl",
             )
             cleanup.callback(page_label_provider.close)

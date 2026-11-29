@@ -33,7 +33,11 @@ PACKAGE_STATE = case(
     (or_(SiteAiPackage.runtime_paused.is_(True), PACKAGE_WRITER), "waiting"),
     else_="ready",
 )
-PACKAGE_PROCESSABLE = PACKAGE_STATE == "ready"
+PACKAGE_PROCESSABLE = and_(
+    PACKAGE_HAS_RELEASE,
+    SiteAiPackage.runtime_paused.is_(False),
+    ~PACKAGE_WRITER,
+)
 APEX_NOT_BLACKLISTED = ~select(ApexBlacklistEntry.apex_domain_id).where(
     ApexBlacklistEntry.apex_domain_id == ApexDomain.id,
 ).correlate(ApexDomain).exists()
@@ -44,7 +48,12 @@ APEX_STATE = case(
     (APEX_WAITING, "waiting"),
     else_=PACKAGE_STATE,
 )
-APEX_PROCESSABLE = and_(APEX_STATE == "ready", APEX_NOT_BLACKLISTED)
+APEX_PROCESSABLE = and_(
+    ApexDomain.status == ApexDomainStatus.ACTIVE,
+    PACKAGE_PROCESSABLE,
+    ~APEX_WAITING,
+    APEX_NOT_BLACKLISTED,
+)
 APEX_ROUTE = select(
     ApexDomain.apex_hostname, ApexDomain.site_ai_package_id,
     APEX_STATE.label("state"), (~APEX_NOT_BLACKLISTED).label("blacklisted"),

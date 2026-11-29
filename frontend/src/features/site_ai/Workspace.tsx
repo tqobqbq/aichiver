@@ -45,7 +45,7 @@ const AuthoringJobs = ({ selectedJobId, onSelect }: {
       <option value="job">Job ID / hostname</option><option value="apex">Apex ID / hostname</option><option value="package">Package ID</option><option value="conversation">Conversation ID</option>
     </select>
     <select aria-label="Job state" value={state} onChange={(event) => { setState(event.target.value); list.setPage(1); }}>
-      <option value="">All jobs</option>{['awaiting_review', 'queued', 'waiting_dependency', 'draining', 'cancelling', 'generating', 'validating', 'publishing', 'succeeded', 'failed', 'cancelled', 'rejected'].map((value) => <option key={value} value={value}>{value.replaceAll('_', ' ')}</option>)}
+      <option value="">All jobs</option>{['awaiting_review', 'awaiting_human', 'queued', 'waiting_dependency', 'draining', 'cancelling', 'generating', 'validating', 'publishing', 'succeeded', 'failed', 'cancelled', 'rejected'].map((value) => <option key={value} value={value}>{value.replaceAll('_', ' ')}</option>)}
     </select>
   </div>;
   return <>

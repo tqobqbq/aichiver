@@ -23,7 +23,7 @@ validation 保留业务根事务回滚；中性主域身份登记与 HTTP 配额
 SDK 只有 `site_package_sdk` 一个公共命名空间，保留默认 hooks 和 Learning。
 
 页面模型、首抓分层、自动标注和复抓参数由 [policy](config/topic-learning-policy.json) 定义，实际加载状态以服务 API 为准。
-模型效果和运行容量仍需实际测量，见[现状与债务](docs/current-state-and-architecture-debt.md)。
+已有归档上的跨站准确率、链接负例拦截率和标注预算对比见[在线学习评测](docs/2026-11-25-learning.md)。运行容量见[现状与债务](docs/current-state-and-architecture-debt.md)。
 
 ## 文档
 

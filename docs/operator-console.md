@@ -22,7 +22,7 @@
 | `/crawl` | Crawl | 手工抓取与回执、frontier retry/suppress、domain、黑名单解除和 crawl plan 管理 |
 | `/site-ai` | Site AI | Apex binding、jobs、candidate 审核、package files、authoring policy 与 GLOBAL_NOTES 审核 |
 | `/review` | Review | 页面主题审核、术语候选和 durable learning 状态 |
-| `/llm-config` | LLM 配置 | CLI 命令模板、可复用配置、各场景候选顺序与生成类场景的会话/审核策略 |
+| `/llm` | LLM 配置 | CLI 命令模板、可复用配置、各场景候选顺序与生成类场景的会话/审核策略 |
 
 ## 读取、刷新与交互
 
@@ -182,27 +182,9 @@ deferred 或超时宽限期收到失败观察时只结算 fetch facts。请求�
 
 ## Site AI 与审核
 
-`/llm-config` 先展示 Codex CLI / Claude Code CLI 的新会话与 resume 命令模板，再编辑可复用配置。
-每份配置包含名称、CLI 类型、可执行文件、model、effort、超时和逐项额外参数；effort 词表包含 `ultra`，
-Claude 配置仍须显式填写 model/effort。命令预览只拼接参数，不运行模型，输出协议由宿主固定。
-场景以 `generation` 表示生成类能力：只有生成/修复场景同时提供会话方式与审核策略，不再分别维护两套能力标志。
-每个场景引用有序配置列表；保存后运行中任务的下一次 provider 调用立即读取新配置，无需重启或重建任务，已发出的调用不被改写。
-限流、模型容量不足、临时服务/连接故障、调用超时、额度耗尽和模型不可用均在当前候选上进行指数退避重试。
-每个候选首次调用之外最多重试 10 次（共 11 次调用），等待为 `60 × 1.5^(重试序号−1)` 秒。
-重试耗尽后切换下一个候选，并重置重试次数和等待时间；鉴权失败、命令不存在、schema/输出错误及未识别的调用错误直接切换下一个候选。
-最后一个候选沿用同一规则，尝试切换时没有下一个候选则以错误结束，不回到之前的候选。
-重试受任务总 deadline 约束，取消可打断等待；每次调用仍受对应 profile 的超时约束。
-这里统计应用层调用，CLI 内部网络重连另计。
-未编辑的配置表单随最新服务端策略更新；已有草稿不会被后台读取覆盖，Discard 恢复最新服务端策略，保存失败保留草稿。
-自动返修上限必须为非负安全整数，允许 0，不接受小数、负数或超出安全整数范围的值。
-
-Codex 公共前缀仍由一个持久父会话初始化，每个页面通过同一 Codex 可执行文件的 App Server 创建独立临时分叉。
-子会话按当前 thread/turn 的 `thread/tokenUsage/updated.last` 累加原生响应计数，重复通知去重；
-`llm_usage` 记录 `native_response_usage`、响应数和 `first_response_usage`，可直接统计首个响应的缓存量与比例。
-缺少计数标记 unavailable，中断或不完整计数标记 partial，不再扣减父会话计数来估算子会话成本。
-旧实验的 `inherited_delta_unverified` 记录保留原口径，不能混入新的精确响应统计。
-分叉支持附加参数 `--ephemeral`、`--enable`、`--disable`、`--strict-config` 和显式绕过沙箱参数；
-不能映射到 App Server 的 exec 参数会明确报错，不静默忽略。普通生成与 resume 继续使用 exec。
+`/llm` 嵌入 migagent 的面板，可编辑 provider profile、场景策略与调用点覆盖，预览有效模型和命令，并查询上游容量与运行记录。
+每个场景保存有序 profile、会话方式和重试策略。模型调用通过共享 Runner 执行，按当前策略处理回退、限流、超时和取消。审核场景另存自动返修上限及达到上限时的宿主动作。
+实验通过 `GET /api/site-ai/llm-config/api/config/export` 导出完整 `configuration` 和 `scene_extras`，将该 JSON 原样 `PUT /api/site-ai/llm-config/api/config`，然后再次导出核对。快照包含 profile、调用点覆盖、并发、上游、场景和宿主审核策略。
 
 生成和修复场景分别配置新会话或 resume。初始生成续接站点选择；普通返修续接候选的生成会话；新建手动修复和运行诊断
 续接当前发布版本对应的最近生成/修复会话。会话选项只决定首次进入本流程时是否承接前一流程；本流程内的重试与候选切换统一优先续接当前会话。
@@ -300,7 +282,7 @@ MANUAL 展示独立 diff，由 Approve notes 或 Reject notes 决定。Package A
 实验控制 LLM 依据证据维护共享 baseline。它与正式 AUTO/MANUAL 分开。
 
 通用运行配置通过 `.env.local` 和部署配置管理；控制台没有通用 Settings 或任意 SQL 页面。
-生产 authoring 每次调用读取 `/llm-config` 保存的最新配置，无需重启；实验在 round 开始前冻结输入和执行策略。
+生产 authoring 每次调用读取 `/llm` 保存的最新配置，无需重启；实验在 round 开始前冻结输入和执行策略。
 
 ## 页面主题审核
 
@@ -316,9 +298,9 @@ MANUAL 展示独立 diff，由 Approve notes 或 Reject notes 决定。Package A
 direct 的 `strong/weak/irrelevant` 与 discovery 判断按 URL 保存当前标签。队列卡片上的 `abstain + unknown` 是纯前端跳过：
 不发送标签 POST、不写标签或更新状态，但仍把该 URL 选入 Current Label。Current Label 中这个组合也是 no-op，保存按钮禁用。
 direct 为 abstain、discovery 已知时仍保存 discovery 标签，direct 不作为页面训练目标。训练特征在当次反馈中消费。
-LLM 标注审计单独保存到 package store 状态目录的 `label-usage.jsonl`，可从 `/api/topic-review/llm-labels/usage` 分页导出：包括 request/Capture 身份、
-每次标注作为单轮 exec 发送的完整输入（规则、主题词与页面文本）、每次尝试的原始返回（先于 JSON/schema 校验）、模型配置、解析结果、归一化判断与原因、用量，
-以及保存成功、过期 Capture、无训练目标或取消等最终处置。重试同样新开会话，不续接失败的会话。
+每次标注的完整输入、模型配置、尝试、原始响应、结构化输出与用量由 migagent 保存，在 `/llm` 的运行记录中按 run ID 查看。
+package store 的 `label-usage.jsonl` 记录 request、Capture、run ID、训练资格及最终处置，通过 `/api/topic-review/llm-labels/usage` 分页导出。
+在调用前跳过的页面，其 run ID 为 null。实验按 run ID 关联两份证据；标注重试使用新会话。
 截断文本不能证明全页不相关或无有用链接，相应负判断降为 abstain/unknown；保留原始判断但不把它当作训练真值。
 实验需在清空运行目录前把日志和关联 Capture 证据归档到该轮实验目录，历史审计不自动进入下一轮训练。
 当前 Capture 已有人工标签时，晚到或复用的 LLM 结果在锁内丢弃并记为 `human_label_current`，不能覆盖这次人工判断；

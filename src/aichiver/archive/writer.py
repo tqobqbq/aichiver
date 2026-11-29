@@ -52,13 +52,14 @@ class CaptureWriter:
         self, request: FetchRequest, *, error_kind: GetUrlErrorKind,
         finished_at: datetime,
         response: FetchedResponse | None = None, error_message: str | None = None,
+        elapsed_ns: int | None = None,
     ) -> ArchiveStoreResult:
         """Append an independent failed attempt; absent response bytes have no Artifact."""
         return self._store(
             request, response=response, if_changed=False, error_kind=error_kind,
             error_message=error_message,
             finished_at=finished_at,
-            elapsed_ns=0 if response is None else response.elapsed_ns,
+            elapsed_ns=max(0, elapsed_ns or 0) if response is None else response.elapsed_ns,
         )
 
     def _store(

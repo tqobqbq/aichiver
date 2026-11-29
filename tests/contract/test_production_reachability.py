@@ -8,8 +8,8 @@ import re
 from tests.contract.import_graph import ROOT, SourceModule, import_edges, source_modules
 
 
-# Executed by file path (``python .../exec_in_cgroup.py``), never imported.
-_PATH_EXECUTED = frozenset({"aichiver.infra.process.exec_in_cgroup"})
+# Path-executed helper modules (if any) not imported directly.
+_PATH_EXECUTED: frozenset[str] = frozenset()
 _DOTTED_REFERENCE = re.compile(
     r"((?:aichiver|site_package_sdk)(?:\.[A-Za-z_][A-Za-z0-9_]*)+)(?::[A-Za-z_][A-Za-z0-9_]*)?"
 )

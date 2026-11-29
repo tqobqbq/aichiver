@@ -4,12 +4,13 @@ from tests.helpers.routing import route, state
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from migagent import RunMetrics
 from sqlalchemy import func, select
 
 from aichiver.api.deps import db_session
 from aichiver.api.packages import router
 from aichiver.api.packages.dependencies import console_service
-from aichiver.authoring.llm import LLMError, TurnMetrics
+from aichiver.authoring.llm import LLMError
 from aichiver.authoring.state import WorkflowConflict
 from aichiver.authoring.store import AuthoringJobRepository
 from aichiver.db.models import ApexDomain, AuthoringWorkflow, SiteAiPackage
@@ -36,7 +37,7 @@ def client(workflow):
 def _capacity_error(recoverable=True):
     return LLMError(
         "Selected model is at capacity. Please try a different model.",
-        metrics=TurnMetrics(
+        metrics=RunMetrics(
             adapter="fake", model="fake", effort="max", elapsed_seconds=1.0,
             failure_category="model_unavailable" if recoverable else "invalid_output",
         ),
@@ -159,8 +160,8 @@ def test_automatic_review_rejects_manual_api_immediately_then_allows_fallback(
     from aichiver.authoring.execution_policy import Scene, default_execution_policy
 
     policy = default_execution_policy()
-    rule = policy.scenes[Scene.INITIAL_GENERATION]
-    rule.review_mode, rule.max_revision_rounds = "llm", 0
+    policy.configuration.scenes[Scene.REVIEW.value].profiles = ["default"]
+    policy.review_loop.max_revision_rounds = 0
     workflow.service.execution_policy = lambda: policy
     started, release = Event(), Event()
 
@@ -176,7 +177,7 @@ def test_automatic_review_rejects_manual_api_immediately_then_allows_fallback(
         try:
             assert started.wait(3)
             if change_policy:
-                rule.review_mode = "manual"
+                policy.configuration.scenes[Scene.REVIEW.value].profiles = ["human"]
             detail = client.get(f"/api/site-ai/jobs/{job.job_id}").json()
             listing = client.get("/api/site-ai/jobs").json()["items"][0]
             assert "runtime_error" not in listing
