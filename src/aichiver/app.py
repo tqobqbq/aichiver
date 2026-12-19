@@ -61,7 +61,7 @@ from aichiver.packages.source.repository import PackageRepository
 from aichiver.packages.source.workspaces import CandidateWorkspaceStore
 
 if TYPE_CHECKING:
-    from aichiver.authoring.review_preview import CandidatePreviewManager
+    from aichiver.authoring.submission_validation import CandidateValidationManager
     from aichiver.authoring.service import AuthoringService
     from aichiver.packages.console.service import SiteAiConsoleService
     from aichiver.authoring.jobs import WorkflowService
@@ -91,7 +91,7 @@ class AppResources:
     keyword_matcher: TopicKeywordMatcherRuntime | None = None
     topic_page_label_provider: LLMPageLabelProvider | None = None
     console_only: bool = False
-    candidate_previews: CandidatePreviewManager | None = None
+    candidate_validation: CandidateValidationManager | None = None
     # Display-only operator counts; never consulted by a decision path.
     display_counts: DisplayCountsCache = field(default_factory=DisplayCountsCache)
     _closed: bool = False
@@ -111,8 +111,8 @@ class AppResources:
             cleanups.append(self.label_sampler.request_stop)
         if self.topic_page_label_provider is not None:
             cleanups.append(self.topic_page_label_provider.close)
-        if self.candidate_previews is not None:
-            cleanups.append(self.candidate_previews.close)
+        if self.candidate_validation is not None:
+            cleanups.append(self.candidate_validation.close)
         cleanups.extend([
             self.package_runtime.close, self.coordinator.stop, self.workflow.close,
             self.authoring.close,
@@ -266,15 +266,15 @@ def build_app_resources(settings: Settings | None = None) -> AppResources:
             cleanup.callback(close_sampler_on_startup_failure)
             learning.bind_page_observer(label_sampler.offer, status=label_sampler.status_snapshot)
         topic_review.bind_online_label(learning.record_page_label)
-        from aichiver.authoring.review_preview import CandidatePreviewManager
-        previews = CandidatePreviewManager(root=authoring.audit_root / "review-previews", settings=settings, sessions=sessions)
-        cleanup.callback(previews.close)
+        from aichiver.authoring.submission_validation import CandidateValidationManager
+        validation = CandidateValidationManager(root=authoring.audit_root / "candidate-validation", settings=settings, sessions=sessions)
+        cleanup.callback(validation.close)
         workflow = WorkflowService(
             session_scope=sessions, package_runtime=runtime, workspaces=workspaces,
             repository=repository, exports=exports, frontend_storage=frontend_storage,
             generator=authoring,
             execution_policy=lambda: authoring.executor.policy(),
-            candidate_validator=previews.validate,
+            candidate_validator=validation.validate,
             queue_capacity=settings.site_ai_llm_queue_capacity,
             queue_low_watermark=settings.site_ai_llm_queue_low_watermark,
             sweep_batch_size=settings.site_ai_llm_sweep_batch_size,
@@ -304,7 +304,7 @@ def build_app_resources(settings: Settings | None = None) -> AppResources:
             script_resources=script_resources,
             topic_review=topic_review,
             console_only=settings.console_only,
-            candidate_previews=previews,
+            candidate_validation=validation,
         )
         cleanup.pop_all()
         return resources

@@ -39,7 +39,7 @@ leadership，再启动共享 Runtime 与 resident coordinator，负责统一关�
 | `src/aichiver/api/` | HTTP 参数、业务调用、graph/currentness 验证和响应 |
 | `src/aichiver/api/crawl/` | Frontier 与 crawl plan HTTP 路由 |
 | `src/aichiver/api/packages/` | Package/source 运维路由及 Site-AI 路由聚合 |
-| `src/aichiver/api/authoring/` | Jobs、candidate review、GLOBAL_NOTES 与 authoring policy HTTP 路由 |
+| `src/aichiver/api/authoring/` | Jobs、候选证据、GLOBAL_NOTES 与 authoring policy HTTP 路由 |
 | `src/aichiver/cli/` | 在线 operator HTTP 客户端及独立离线/维护命令 |
 | `src/aichiver/crawl/coordinator.py` | Resident 调度与 workflow 线程，以及共享 control lock |
 | `src/aichiver/crawl/frontier/` | 分层首抓、按 ID 的复抓 sweep、派发份额与 URL 后续结算 |
@@ -77,7 +77,7 @@ Package 执行与 source 归属 `src/aichiver/packages/`，生成和 jobs 归属
 | `src/aichiver/packages/deletion.py` | 同步删除的数据库事实 |
 | `src/aichiver/packages/console/` | 运维界面的 package/job/source 查询与操作 |
 | `src/aichiver/authoring/service.py`、`src/aichiver/authoring/llm.py` | AuthoringService 与 LLMAdapter |
-| `src/aichiver/authoring/jobs.py`、`src/aichiver/authoring/store.py` | Workflow 状态机、review 与 AuthoringJobRepository |
+| `src/aichiver/authoring/jobs.py`、`src/aichiver/authoring/store.py` | Workflow 状态机、自动发布 与 AuthoringJobRepository |
 | `src/aichiver/authoring/generation/`、`src/aichiver/authoring/preflight/` | Prompt、生成输入与 authoring 可用性检查 |
 | `src/aichiver/authoring/global_notes.py` | 正式 GLOBAL_NOTES AUTO/MANUAL |
 | `src/aichiver/authoring/execution.py` | 将宿主场景、运行目录和 cgroup 交给 migagent Runner 执行 |
@@ -123,7 +123,7 @@ Capture 写入与 graph 验证位于 `src/aichiver/archive/persistence/`；写�
 不进入运维前端产物。前端测试与 feature/source colocate，由 `make frontend-test` 运行。
 
 后端使用 `tests/unit/`、`tests/contract/`、`tests/integration/`，依照被测职责组织。默认 pytest 排除 integration；
-真实数据库测试显式启用并创建隔离测试库。候选审核快照与脚本作者沙盒的产品回归位于 `tests/integration/authoring/preview/`，物理快照用例需配置专用 Btrfs 测试卷。SDK 帮助、HTML 诊断和编写示例在 `tests/unit/authoring/` 中验证。实验控制器测试随各自驱动保留。测试 helper 留在 tests，文档测试核对稳定入口和路径，不保护旧行文、内部类名或数量。
+真实数据库测试显式启用并创建隔离测试库。候选验证快照与脚本作者沙盒的产品回归位于 `tests/integration/authoring/preview/`，物理快照用例需配置专用 Btrfs 测试卷。SDK 帮助、HTML 诊断和编写示例在 `tests/unit/authoring/` 中验证。实验控制器测试随各自驱动保留。测试 helper 留在 tests，文档测试核对稳定入口和路径，不保护旧行文、内部类名或数量。
 
 ## 职责图与实际文件组织
 

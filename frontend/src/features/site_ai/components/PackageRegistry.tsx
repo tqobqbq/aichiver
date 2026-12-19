@@ -8,8 +8,6 @@ import { useRecordList } from '@/shared/lib/recordList';
 import { RecordIdentity, RecordTable } from '@/shared/components/RecordTable';
 import { statusTone } from '@/shared/lib/status';
 import { useToast } from '@/shared/lib/toast';
-import { SpaLink } from '@/shared/lib/navigation';
-import { conversationHref } from '@/features/llm/Page';
 
 
 export const PackageRegistry = () => {
@@ -50,14 +48,13 @@ export const PackageRegistry = () => {
         { key: 'commit', label: 'Current release', className: 'record-mono', render: (row) => row.current_commit_oid?.slice(0, 12) ?? (row.id === 0 ? 'application deployment' : 'Unpublished') },
         { key: 'bindings', label: 'Current / pending bindings', className: 'record-number', render: (row) => `${row.current_binding_count} / ${row.pending_binding_count}` },
       ]}
-      actions={(row) => <><button type="button" className="secondary small" onClick={() => setPackageId(row.id)}>View source</button><SpaLink href={conversationHref(null, row.id)}>对话</SpaLink></>}
+      actions={(row) => <button type="button" className="secondary small" onClick={() => setPackageId(row.id)}>View source</button>}
     />
     {selectedPackage && <PageSection title={`Package #${selectedId} · source`}>
-            {selectedId !== null ? <SpaLink href={conversationHref(null, selectedId)}>查看 Package #{selectedId} 的全部对话</SpaLink> : null}
             {hasCurrentSource ? <QueryState query={source.itemsQuery} error={source.fileList.error} empty={source.fileList.value?.total === 0} emptyLabel="No package files">
               <div className="package-file-heading"><span>{source.fileList.value?.loaded ?? 0} / {source.fileList.value?.total ?? 0} · {selectedPackage?.current_commit_oid ? `commit ${selectedPackage.current_commit_oid.slice(0, 12)}` : 'application deployment'}</span></div>
               <FileBrowser {...source} />
-            </QueryState> : selectedPackage ? <p className="muted">此 package 尚未发布，请在上方审核区查看候选代码和试运行前端。</p> : null}
+            </QueryState> : selectedPackage ? <p className="muted">此 package 尚未发布，可在任务详情查看候选代码和验证证据。</p> : null}
             {selectedPackage && selectedPackage.id !== 0 ? <>
               <button className="secondary site-ai-delete" type="button" disabled={deletePackage.isPending || selectedPackage.current_binding_count > 0 || selectedPackage.has_writer} onClick={() => window.confirm(`Delete package #${selectedPackage.id}?`) && deletePackage.mutate(selectedPackage.id)}>Delete package</button>
               <p className="muted">Rebind current and pending apexes, disable plans, and finish authoring jobs before deleting a package.</p>

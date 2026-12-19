@@ -76,6 +76,9 @@ def test_console_only_lifespan_stops_admission_without_starting_workers() -> Non
     ("POST", "/api/topic-review/llm-labels/batch"),
     ("POST", "/api/operator/topic/run"),
     ("POST", "/api/site-ai/jobs/1/resume"),
+    ("POST", "/api/site-ai/llm-config/api/tasks/task/retry"),
+    ("POST", "/api/site-ai/llm-config/api/tasks/task/cancel"),
+    ("PATCH", "/api/site-ai/llm-config/api/tasks/task"),
     ("GET", "/frontend/1/"),
 ])
 def test_console_only_rejects_execution_before_handlers(method, path) -> None:
@@ -93,6 +96,7 @@ def test_console_only_rejects_execution_before_handlers(method, path) -> None:
 def test_console_only_allows_llm_configuration_save_and_command_preview(monkeypatch) -> None:
     from aichiver.api.app import create_app
     from aichiver.api.deps import db_session
+    from aichiver.authoring.execution import SceneExecutor
     from aichiver.authoring.execution_policy import ExecutionPolicyRepository, default_execution_policy
     from aichiver.config import Settings
 
@@ -101,6 +105,9 @@ def test_console_only_allows_llm_configuration_save_and_command_preview(monkeypa
     monkeypatch.setattr(ExecutionPolicyRepository, "read", lambda self, db, *, lock=False: policy)
     monkeypatch.setattr(ExecutionPolicyRepository, "save", lambda self, db, value: calls.append(value) or value)
     app = create_app(settings=Settings(_env_file=None, console_only=True, enforce_write_origin=False))
+    app.state.resources = SimpleNamespace(
+        console_only=True, authoring=SimpleNamespace(executor=SceneExecutor(lambda: policy)),
+    )
     app.dependency_overrides[db_session] = lambda: SimpleNamespace(commit=lambda: calls.append("commit"))
     with TestClient(app, base_url="https://frp.example") as client:
         assert client.get("/api/site-ai/llm-config/panel.js").status_code == 200
@@ -109,17 +116,18 @@ def test_console_only_allows_llm_configuration_save_and_command_preview(monkeypa
         loaded = client.get("/api/site-ai/llm-config/api/config")
         assert loaded.status_code == 200
         data = loaded.json()
-        assert data["features"]["records"] is False
+        assert data["features"]["records"] is True
+        assert data["features"]["run_control"] is False
         assert data["providers"]
         cfg = data["configuration"]
-        cfg["profiles"][0]["name"] = "可在停止时编辑"
+        cfg["profiles"][0]["model"] = "edited-while-stopped"
         response = client.put(
             "/api/site-ai/llm-config/api/config",
             json={"configuration": cfg, "scene_extras": data["scene_extras"]},
         )
         assert response.status_code == 200
-        assert response.json()["configuration"]["profiles"][0]["name"] == "可在停止时编辑"
-        assert calls[0].configuration.profiles[0].name == "可在停止时编辑"
+        assert response.json()["configuration"]["profiles"][0]["model"] == "edited-while-stopped"
+        assert calls[0].configuration.profiles[0].model == "edited-while-stopped"
         assert calls[1] == "commit"
         preview = client.post(
             "/api/site-ai/llm-config/api/preview",
@@ -135,10 +143,8 @@ def test_console_only_allows_llm_configuration_save_and_command_preview(monkeypa
         call_map = {item["name"]: item for item in calls_listing.json()["calls"]}
         assert {
             "discovery",
-            "review",
             "initial_generation",
             "validation_repair",
-            "review_revision",
             "activation_repair",
             "manual_repair",
             "runtime_diagnosis",

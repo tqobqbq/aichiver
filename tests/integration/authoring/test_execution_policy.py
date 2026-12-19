@@ -8,7 +8,6 @@ from aichiver.api.app import create_app
 from aichiver.api.deps import db_session
 from aichiver.authoring.execution_policy import (
     ExecutionPolicyRepository,
-    GENERATION_SCENES,
     Scene,
     default_execution_policy,
 )
@@ -24,17 +23,17 @@ def test_saved_policy_is_visible_to_another_session_without_restarting(
         db.commit()
     with postgres_session_factory() as writer, postgres_session_factory() as reader:
         repo = ExecutionPolicyRepository()
-        assert repo.read(reader).configuration.profiles[0].model == "gpt-6.1-sol"
+        assert repo.read(reader).configuration.profiles[0].model == default_profile().model
         reader.commit()
         policy.configuration.profiles[0].model = "edited-model"
-        policy.configuration.scenes[Scene.INITIAL_GENERATION.value].session_mode = "resume"
+        policy.configuration.scenes[Scene.INITIAL_GENERATION.value].retry.max_retries = 7
         policy.configuration.concurrency.scopes["authoring"] = 3
         policy.configuration.concurrency.scopes["labeling"] = 7
         repo.save(writer, policy)
         writer.commit()
         latest = repo.read(reader)
         assert latest.configuration.profiles[0].model == "edited-model"
-        assert latest.configuration.scenes[Scene.INITIAL_GENERATION.value].session_mode == "resume"
+        assert latest.configuration.scenes[Scene.INITIAL_GENERATION.value].retry.max_retries == 7
         assert latest.authoring_concurrency == 3
         assert latest.labeling_concurrency == 7
 
@@ -58,20 +57,17 @@ def test_configuration_api_persists_order_and_rejects_dangling_references(
         initial = client.get(export_path).json()
         assert len(payload["providers"]) >= 7
         assert set(payload["scenes"]) == {scene.value for scene in Scene}
-        assert payload["features"]["records"] is False
+        assert payload["features"]["records"] is True
         cfg = payload["configuration"]
         extras = payload["scene_extras"]
         assert cfg["concurrency"]["scopes"] == {"authoring": 5, "labeling": 5}
         cfg["concurrency"]["scopes"]["authoring"] = 3
         cfg["concurrency"]["scopes"]["labeling"] = 7
         second = default_profile("claude").model_dump(mode="json")
-        second.update(id="backup", name="备用 Claude")
+        second["id"] = "backup"
         cfg["profiles"].append(second)
-        cfg["scenes"]["initial_generation"].update(
-            profiles=["backup", "default"], session_mode="resume"
-        )
-        cfg["scenes"]["review"]["profiles"] = ["backup", "human"]
-        extras["review"]["max_revision_rounds"] = 5
+        cfg["scenes"]["initial_generation"]["profiles"] = ["backup", "default"]
+        assert "review" not in cfg["scenes"] and not extras
         saved = client.put(
             "/api/site-ai/llm-config/api/config",
             json={"configuration": cfg, "scene_extras": extras},
@@ -79,15 +75,10 @@ def test_configuration_api_persists_order_and_rejects_dangling_references(
         assert saved.status_code == 200, saved.text
         assert postgres_session.scalar(select(LlmExecutionPolicy.document)) == {"configuration": cfg, "scene_extras": extras}
         assert client.put("/api/site-ai/llm-config/api/config", json=cfg).status_code == 200
-        for bad_extras in ({"unknown": {}}, {"review": {"unknown": "error"}}, {"review": {"max_revision_rounds": -1}}):
-            invalid = client.put(
-                "/api/site-ai/llm-config/api/config", json={"configuration": cfg, "scene_extras": bad_extras},
-            )
-            assert invalid.status_code == 422
         assert client.get(export_path).json() == {"configuration": cfg, "scene_extras": extras}
         assert client.get("/api/site-ai/llm-config/api/config").json()["configuration"] == cfg
         for group in ("authoring", "labeling"):
-            for value in (0, -1, 1.5, True, "5"):
+            for value in (-1, 1.5, True, "5"):
                 invalid_limit = deepcopy(cfg)
                 invalid_limit["concurrency"]["scopes"][group] = value
                 assert (
@@ -97,9 +88,8 @@ def test_configuration_api_persists_order_and_rejects_dangling_references(
                     ).status_code
                     == 422
                 )
+        # Every call, repairs included, starts its own native session.
         for scene in Scene:
-            if scene in GENERATION_SCENES:
-                continue
             invalid_scene = deepcopy(cfg)
             invalid_scene["scenes"][scene.value]["session_mode"] = "resume"
             assert (
@@ -109,6 +99,15 @@ def test_configuration_api_persists_order_and_rejects_dangling_references(
                 ).status_code
                 == 422
             )
+        human_discovery = deepcopy(cfg)
+        human_discovery["profiles"].append(default_profile("human", id="human").model_dump(mode="json"))
+        human_discovery["scenes"]["discovery"]["profiles"] = ["human"]
+        rejected = client.put(
+            "/api/site-ai/llm-config/api/config",
+            json={"configuration": human_discovery, "scene_extras": extras},
+        )
+        assert rejected.status_code == 422
+        assert "human profile 'human' is not allowed" in rejected.text
         assert postgres_session.scalar(select(LlmExecutionPolicy.document))["configuration"]["scenes"][
             "initial_generation"
         ]["profiles"] == ["backup", "default"]
@@ -138,3 +137,28 @@ def test_configuration_api_persists_order_and_rejects_dangling_references(
         assert "--resume" in preview.json()["shell_command"]
         assert client.put("/api/site-ai/llm-config/api/config", json=initial).status_code == 200
         assert client.get(export_path).json() == initial
+
+
+def test_call_editor_saves_prompt_and_policy_together_and_rejects_stale_edits(postgres_session):
+    initial = default_execution_policy().model_dump(mode="json")
+    postgres_session.add(LlmExecutionPolicy(id=1, document=initial))
+    postgres_session.commit()
+    app = create_app()
+    app.dependency_overrides[db_session] = lambda: postgres_session
+    with TestClient(app, headers={"Origin": "http://localhost:8000"}) as client:
+        base = "/api/site-ai/llm-config/api"
+        rule = initial["configuration"]["scenes"]["discovery"]
+        edit = {
+            "expected": {"policy": rule, "override": {}},
+            "value": {
+                "policy": {**rule, "profiles": ["skip"]},
+                "override": {"system_editable": {"instructions": "Select a target."}},
+            },
+        }
+        response = client.patch(f"{base}/calls/discovery", json=edit)
+        assert response.status_code == 200, response.text
+        assert client.patch(f"{base}/calls/discovery", json=edit).status_code == 409
+        exported = client.get(f"{base}/config/export").json()
+        assert exported["scene_extras"] == initial["scene_extras"]
+        assert exported["configuration"]["scenes"]["discovery"]["profiles"] == ["skip"]
+        assert exported["configuration"]["calls"]["discovery"]["system_editable"] == edit["value"]["override"]["system_editable"]

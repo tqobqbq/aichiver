@@ -115,7 +115,7 @@ def test_reclaimed_job_rejects_the_stale_epoch(sessions):
         assert AuthoringJobRepository(db).start_generation(second).claim_epoch == second.epoch
 
 
-def _review_job(sessions):
+def _candidate(sessions, *, validated=True):
     with sessions() as db:
         store = AuthoringJobRepository(db)
         job = store.begin_repair(1, 1)
@@ -123,23 +123,26 @@ def _review_job(sessions):
         store.start_generation(token)
         store.begin_update(token)
         store.mark_validating(token, "a" * 40)
-        review = store.mark_awaiting_review(token, "a" * 40)
+        if validated:
+            store.mark_publishing(token, "a" * 40)
+        candidate = store.get_job(job.job_id)
         db.commit()
-        return review
+        return candidate
 
 
 @pytest.mark.parametrize("method,source,target", [
     ("mark_validating", "generating", "validating"),
     ("request_validation_repair", "generating", "generating"),
     ("request_validation_repair", "validating", "generating"),
-    ("require_manual_review", "awaiting_review", "awaiting_review"),
+    ("mark_publishing", "validating", "publishing"),
     ("rollback_activation", "publishing", "generating"),
 ])
 def test_named_transitions_reject_stale_epochs_and_wrong_states(sessions, method, source, target):
-    job = _review_job(sessions)
+    job = _candidate(sessions)
     arguments = {
         "mark_validating": ("b" * 40, []), "request_validation_repair": (),
-        "require_manual_review": ("review limit reached",), "rollback_activation": ("prepare rolled back",),
+        "mark_publishing": ("a" * 40,),
+        "rollback_activation": ("prepare rolled back", [["activation", "a" * 40], "ValueError", "prepare rolled back", ""]),
     }[method]
     with sessions() as db:
         store = AuthoringJobRepository(db)
@@ -154,7 +157,6 @@ def test_named_transitions_reject_stale_epochs_and_wrong_states(sessions, method
         with pytest.raises(WorkflowConflict):
             getattr(store, method)(token, *arguments)
         row.state = source
-        row.review_rounds = 2
         row.activation_expected_current_package_id = 1
         row.activation_expected_current_commit_oid = "1" * 40
         db.flush()
@@ -166,12 +168,10 @@ def test_named_transitions_reject_stale_epochs_and_wrong_states(sessions, method
             assert after.candidate_commit_oid == job.candidate_commit_oid
         if method == "request_validation_repair":
             assert after.generation_scene == "validation_repair"
-        if method == "require_manual_review":
-            assert after.manual_review_required and after.resolution == "review limit reached"
         if method == "rollback_activation":
             assert after.generation_scene == "activation_repair"
-            assert after.review_instruction == "prepare rolled back"
-            assert after.review_scene is None and after.review_rounds == 0
+            assert after.instruction == "prepare rolled back"
+            assert after.validation_failures == [arguments[1]]
             assert after.activation_expected_current_package_id is None
             assert after.activation_expected_current_commit_oid is None
         db.rollback()
@@ -179,48 +179,43 @@ def test_named_transitions_reject_stale_epochs_and_wrong_states(sessions, method
         assert AuthoringJobRepository(db).get_job(job.job_id) == job
 
 
-def test_concurrent_reviews_cannot_both_change_the_candidate(sessions):
-    job = _review_job(sessions)
+def test_publication_requires_the_exact_validated_commit(sessions):
+    job = _candidate(sessions, validated=False)
+    with sessions.begin() as db, pytest.raises(WorkflowConflict, match="candidate changed"):
+        AuthoringJobRepository(db).mark_publishing(ClaimToken(job.job_id, job.claim_epoch), "b" * 40)
+    with sessions() as db:
+        assert AuthoringJobRepository(db).get_job(job.job_id) == job
+
+
+def test_concurrent_validation_completions_admit_one_publisher(sessions):
+    job = _candidate(sessions, validated=False)
     ready = Barrier(2)
 
-    def review(instruction):
+    def publish():
         ready.wait(timeout=5)
-        with sessions() as db:
-            try:
-                AuthoringJobRepository(db).review(
-                    job.job_id,
-                    action="modify",
-                    expected_commit_oid=job.candidate_commit_oid,
-                    expected_review_epoch=job.claim_epoch,
-                    instruction=instruction,
+        try:
+            with sessions.begin() as db:
+                AuthoringJobRepository(db).mark_publishing(
+                    ClaimToken(job.job_id, job.claim_epoch), job.candidate_commit_oid,
                 )
-                db.commit()
-                return instruction
-            except WorkflowConflict:
-                return None
+            return True
+        except WorkflowConflict:
+            return False
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(review, ["first change", "second change"]))
-    winners = [value for value in results if value is not None]
-    assert len(winners) == 1
+        futures = [pool.submit(publish) for _ in range(2)]
+        assert sum(future.result() for future in futures) == 1
     with sessions() as db:
         after = AuthoringJobRepository(db).get_job(job.job_id)
-        assert after.state == "generating"
-        assert after.review_instruction == winners[0]
+        assert after.state == "publishing"
         assert after.candidate_commit_oid == job.candidate_commit_oid
 
 
 @pytest.mark.parametrize("frontend_name", ["console", None])
 def test_activation_and_prepare_effects_share_the_callers_transaction(sessions, frontend_name):
-    job = _review_job(sessions)
+    job = _candidate(sessions)
     with sessions() as db:
         store = AuthoringJobRepository(db)
-        store.review(
-            job.job_id,
-            action="accept",
-            expected_commit_oid=job.candidate_commit_oid,
-            expected_review_epoch=job.claim_epoch,
-        )
         token, _ = store.take_claim(job.job_id)
         db.execute(text("CREATE TABLE prepare_effects (value TEXT NOT NULL)"))
         db.get(SiteAiPackage, 1).frontend_registered_name = "previous-console"

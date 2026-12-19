@@ -14,6 +14,7 @@ def test_load_topic_profile_uses_injected_settings_path(tmp_path) -> None:
         json.dumps(
             {
                 "canonical_name": "  Example Topic  ",
+                "description": "  Concise scope description.  ",
                 "aliases": [" Example Alias ", "Second Alias"],
                 "transliterations": [" Example Transliteration "],
                 "negative_terms": [" Ignore Me "],
@@ -35,6 +36,7 @@ def test_load_topic_profile_uses_injected_settings_path(tmp_path) -> None:
     profile = load_topic_profile(Settings(topic_profile_path=str(profile_path)))
 
     assert profile.canonical_name == "Example Topic"
+    assert profile.description == "Concise scope description."
     assert profile.aliases == ("Example Alias", "Second Alias")
     assert profile.transliterations == ("Example Transliteration",)
     assert profile.negative_terms == ("Ignore Me",)

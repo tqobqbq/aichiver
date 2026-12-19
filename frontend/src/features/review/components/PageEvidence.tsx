@@ -28,7 +28,11 @@ const ModelProjection = ({ item }: { item: TopicReviewItem }) => {
       <section aria-label="Page model prediction">
         <h4>Page model</h4>
         <dl className="metric-row">
-          <div><dt>Value</dt><dd>{formatPercent(model?.value)}</dd></div>
+          <div><dt>Any relevance</dt><dd>{formatPercent(model?.value)}</dd></div>
+          <div><dt>Strong</dt><dd>{formatPercent(model?.strong)}</dd></div>
+          <div><dt>Weak</dt><dd>{formatPercent(model?.weak)}</dd></div>
+          <div><dt>Useful links</dt><dd>{formatPercent(model?.discovery)}</dd></div>
+          <div><dt>Expected score</dt><dd>{formatPercent(model?.expected_value)}</dd></div>
           <div><dt>Percentile</dt><dd>{formatPercent(model?.percentile)}</dd></div>
           <div><dt>Verify</dt><dd>{model ? (model.verify ? 'Yes' : 'No') : 'n/a'}</dd></div>
         </dl>
@@ -56,7 +60,7 @@ export const PageEvidence = ({ item, blind }: { item: TopicReviewItem; blind: bo
           <dl className="evidence-summary">
             <div><dt>Characters</dt><dd>{item.page_evidence.readable_char_count}</dd></div>
             <div><dt>Tokens</dt><dd>{item.page_evidence.token_count}</dd></div>
-            <div><dt>Keyword score</dt><dd>{item.page_evidence.keyword_score.toFixed(2)}</dd></div>
+            {!blind ? <div><dt>Keyword score</dt><dd>{item.page_evidence.keyword_score.toFixed(2)}</dd></div> : null}
           </dl>
           {item.page_evidence.readable_text_truncated_for_review || item.page_evidence.extraction_truncated
             ? <p className="evidence-warning">Evidence was bounded for review or feature extraction.</p>

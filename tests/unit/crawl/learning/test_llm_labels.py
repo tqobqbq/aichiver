@@ -14,6 +14,7 @@ from migagent import (
     AdapterResult,
     ErrorInfo,
     ProcessOutcome,
+    TaskStateError,
     UpstreamPolicy,
     default_profile,
 )
@@ -37,7 +38,17 @@ def _request(text="Rosarium has sufficient readable primary content for a reliab
 
 
 def _payload(request):
-    return json.loads(request.prompt)
+    prompt = request.prompt if hasattr(request, "prompt") else request
+    topic_block = prompt.split("<topic>\n", 1)[1].split("\n</topic>", 1)[0]
+    page_text = prompt.split("<page>\n", 1)[1].rsplit("\n</page>", 1)[0]
+    topic: dict[str, object] = {}
+    for line in topic_block.splitlines():
+        key, _, value = line.partition(": ")
+        if key == "description":
+            topic[key] = value
+        else:
+            topic[key] = [item for item in value.split(", ") if item] if value else []
+    return {"topic": topic, "page": {"text": page_text}}
 
 
 def _provider(tmp_path, run, adapter="codex", **options):
@@ -87,7 +98,9 @@ def _provider(tmp_path, run, adapter="codex", **options):
 
     provider = LLMPageLabelProvider(
         executor=SceneExecutor(lambda: policy, adapter_factory=lambda _name: FakeAdapter()),
-        vocabulary=lambda: KeywordMatcherSnapshot(version="v1", primary_terms=("rosarium",)),
+        vocabulary=lambda: KeywordMatcherSnapshot(
+            version="v1", primary_terms=("rosarium",), description="Specific botanical archive.",
+        ),
         authoring_cgroup_root=tmp_path / "cgroup",
         **options,
     )
@@ -170,9 +183,16 @@ def test_raw_and_parsed_label_audit_survives_real_adapter_cleanup(tmp_path, monk
     assert len(calls) == 1 and calls[0][1] == "exec"
     run_id = events[0]["run_id"]
     checkpoint = provider._executor.runner.get_run(run_id)
-    sent = json.loads(checkpoint["request"]["prompt"])
+    sent = _payload(checkpoint["request"]["prompt"])
+    assert checkpoint["request"]["execution_mode"] == "tool_free"
     assert "direct" in checkpoint["request"]["system_prompt"]
     assert "negative_terms" in checkpoint["request"]["system_prompt"]
+    assert "any clear mention" in checkpoint["request"]["system_prompt"]
+    assert "tag list, recommendation" in checkpoint["request"]["system_prompt"]
+    assert "generic site-wide navigation" in checkpoint["request"]["system_prompt"]
+    assert "even inside [NAV]" in checkpoint["request"]["system_prompt"]
+    assert "A pure directory" not in checkpoint["request"]["system_prompt"]
+    assert "Do not browse" not in checkpoint["request"]["system_prompt"]
     assert sent["topic"]["primary_terms"] == ["rosarium"] and sent["page"] == request.prompt_payload()
     responses = [e for e in provider._executor.runner.read_events(run_id)["events"] if e["event"] == "attempt_finished"]
     assert len(responses) == 1
@@ -197,7 +217,7 @@ def test_oversized_evidence_skips_llm_before_initializing_a_session(tmp_path, do
         pytest.fail("oversized evidence must never initialize or call the LLM")
 
     provider = LLMPageLabelProvider(
-        executor=SimpleNamespace(run=forbidden), vocabulary=forbidden,
+        executor=SceneExecutor(default_execution_policy, adapter_factory=forbidden), vocabulary=forbidden,
         authoring_cgroup_root=tmp_path / "cgroup", usage_log=tmp_path / "usage.jsonl",
     )
     try:
@@ -301,6 +321,7 @@ def test_provider_uses_fixed_configuration_and_host_provenance(tmp_path, adapter
     assert calls[0].profile.effort == "low"
     payload = _payload(calls[0])
     assert payload["topic"]["primary_terms"] == ["rosarium"]
+    assert payload["topic"]["description"] == "Specific botanical archive."
     assert set(payload["page"]) == {"text"} and "Rosarium" in payload["page"]["text"]
     assert calls[0].workspace.exists()
     assert contexts[0].authoring_cgroup_root == tmp_path / "cgroup"
@@ -326,15 +347,30 @@ def test_invalid_provider_outputs_are_errors_not_training_labels(tmp_path, chang
     provider, _ = _provider(tmp_path, lambda _: _result(**changes))
     with pytest.raises(ProviderDecisionError):
         provider.label(_request())
+    provider.close()
 
 
-def test_failed_model_call_is_not_an_irrelevant_label(tmp_path):
+@pytest.mark.parametrize("automatic", [False, True])
+def test_failed_label_is_recorded_and_cancelled_before_the_next_page(tmp_path, automatic):
     def unavailable(request):
         raise LLMError("provider unavailable")
 
-    provider, _ = _provider(tmp_path, unavailable)
-    with pytest.raises(ProviderDecisionError, match="LLMError"):
-        provider.label(_request())
+    provider, _ = _provider(tmp_path, unavailable, usage_log=tmp_path / "usage.jsonl")
+    try:
+        with pytest.raises(ProviderDecisionError, match="LLMError"):
+            provider.label(replace(_request(), automatic=automatic))
+        event, = provider.usage_events()["items"]
+        assert event["event"] == "label_failed" and event["automatic"] == automatic
+        assert event["discard_reason"] != "cancelled"
+        task = provider.runtime.get(event["run_id"])
+        assert task.state == "cancelled" and task.error
+        assert [step.status for step in task.history] == ["failed"]
+        with pytest.raises(TaskStateError):
+            provider.runtime.resume(task.id)
+        with pytest.raises(TaskStateError):
+            provider.runtime.rerun(task.id)
+    finally:
+        provider.close()
 
 
 def test_close_waits_for_cancelled_label_call_cleanup(tmp_path):
@@ -523,4 +559,4 @@ def test_closing_label_provider_does_not_close_shared_authoring_executor(tmp_pat
         ),
         provider._context.__class__({}),
     )
-    assert authoring_result.value.model_dump() == {"direct": "weak", "discovery": "useful"}
+    assert authoring_result.validated_output.model_dump() == {"direct": "weak", "discovery": "useful"}

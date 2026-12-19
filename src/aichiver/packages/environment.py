@@ -363,12 +363,15 @@ class ProductionRunEnvironment:
                 raise ValueError("fetch observation belongs to another request")
             now = datetime.now(UTC).replace(microsecond=0)
             observations.fetch_failure = None
-            succeeded = 200 <= response.status_code < 300
-            error = None if succeeded else GetUrlErrorKind.HTTP_ERROR
+            error = None
+            if response.challenge_provider:
+                error = GetUrlErrorKind.PERMISSION_DENIED
+            elif not 200 <= response.status_code < 300:
+                error = GetUrlErrorKind.HTTP_ERROR
             success_at = session.scalar(
                 update(GetUrlState).where(GetUrlState.url_id == source.url_id).values(
                     last_fetch_attempted_at=now,
-                    last_fetch_success_at=now if succeeded else GetUrlState.last_fetch_success_at,
+                    last_fetch_success_at=now if error is None else GetUrlState.last_fetch_success_at,
                     last_http_status=response.status_code, last_fetch_error_kind=error,
                 ).returning(GetUrlState.last_fetch_success_at)
             )

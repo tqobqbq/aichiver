@@ -105,3 +105,13 @@ class _Db:
         assert model is SweepState
         assert key == 1
         return self._sweep
+
+
+def test_status_distinguishes_pretrained_weights_from_a_new_local_checkpoint(tmp_path, monkeypatch) -> None:
+    learning = _learning(tmp_path)
+    seed = tmp_path / "trained.npz"
+    seed.write_bytes(b"seed")
+    monkeypatch.setattr(CoordinatorLearningRuntime, "pretrained_path", property(lambda _self: seed))
+    assert learning_status_snapshot(_Db(None), learning=learning)["checkpoint"] == {"state": "pretrained", "bytes": 4}
+    learning.checkpoint_path.write_bytes(b"local")
+    assert learning_status_snapshot(_Db(None), learning=learning)["checkpoint"] == {"state": "committed", "bytes": 5}

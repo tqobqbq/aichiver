@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ReactNode } from 'react';
 import { siteAiApi } from '@/features/site_ai/api';
-import { JobReview } from '@/features/site_ai/components/JobReview';
+import { JobDetails } from '@/features/site_ai/components/JobDetails';
 import { PackageRegistry } from '@/features/site_ai/components/PackageRegistry';
 import type { SiteAiJob, SiteAiPackageSummary, SiteAiTextFilePage } from '@/features/site_ai/types';
 import { ToastProvider } from '@/shared/lib/toast';
@@ -12,13 +12,13 @@ import { ToastProvider } from '@/shared/lib/toast';
 const CANDIDATE_OID = 'a'.repeat(40);
 const CURRENT_OID = 'b'.repeat(40);
 const FILE_CONTENT = 'print(1)';
-const reviewableJob = (overrides: Partial<SiteAiJob> = {}): SiteAiJob => ({
+const candidateJob = (overrides: Partial<SiteAiJob> = {}): SiteAiJob => ({
   llm_job_id: null,
-  job_id: 7, conversation_id: 3, apex_domain_id: 1, target_package_id: 2, operation: 'repair', state: 'awaiting_review',
-  review_instruction: null, candidate_commit_oid: CANDIDATE_OID, claim_epoch: 3,
-  generation_scene: 'initial_generation', review_rounds: 0, manual_review_required: false,
-  review_owner: 'human', resumable: false, apex_bindings: [], resolution: null,
-  wait_for_apex_id: null, allowed_actions: ['accept', 'reject'], ...overrides,
+  job_id: 7, conversation_id: 3, apex_domain_id: 1, target_package_id: 2, operation: 'repair', state: 'publishing',
+  instruction: null, candidate_commit_oid: CANDIDATE_OID, claim_epoch: 3,
+  generation_scene: 'initial_generation',
+  resumable: false, apex_bindings: [], resolution: null,
+  wait_for_apex_id: null, allowed_actions: [], ...overrides,
 });
 const packageSummary = (overrides: Partial<SiteAiPackageSummary> = {}): SiteAiPackageSummary => ({
   id: 4, frontend_name: null, status: 'ready', has_writer: false, runtime_paused: false, current_commit_oid: CURRENT_OID,
@@ -36,7 +36,7 @@ const diffPage = {
   content: '+diff', encoding: 'utf-8' as const, offset: 0, content_bytes: 5, total_bytes: 5,
 };
 const mockCandidate = () => ({
-  job: vi.spyOn(siteAiApi, 'job').mockResolvedValue({ ...reviewableJob(), runtime_error: null }),
+  job: vi.spyOn(siteAiApi, 'job').mockResolvedValue({ ...candidateJob(), runtime_error: null }),
   diff: vi.spyOn(siteAiApi, 'jobDiff').mockResolvedValue(diffPage),
   files: vi.spyOn(siteAiApi, 'candidateFiles').mockResolvedValue({ candidate_commit_oid: CANDIDATE_OID, ...fileList }),
   file: vi.spyOn(siteAiApi, 'candidateFile').mockResolvedValue({ candidate_commit_oid: CANDIDATE_OID, ...filePage }),
@@ -56,20 +56,20 @@ const renderWith = (ui: ReactNode) => {
 
 afterEach(() => vi.restoreAllMocks());
 
-describe('review refresh policy', () => {
-  it('shows partial diff notice and links to the unified conversation decision page', async () => {
+describe('job refresh policy', () => {
+  it('shows partial diff notice without approval controls', async () => {
     const mock = mockCandidate();
     mock.diff.mockResolvedValue({ ...diffPage, content: 'part', content_bytes: 4, total_bytes: 20 });
     mock.files.mockResolvedValue({ candidate_commit_oid: CANDIDATE_OID, items: [], total: 0, offset: 0 });
-    renderWith(<JobReview job={reviewableJob()} />);
-    expect(await screen.findByText(/16 B of this diff has not been loaded/)).toBeVisible();
-    const link = screen.getByRole('link', { name: '前往对话提交决定' });
-    expect(link).toHaveAttribute('href', '/llm/conversations/3');
+    renderWith(<JobDetails job={candidateJob()} />);
+    expect(await screen.findByText(/4 B \/ 20 B/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Accept' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: '前往对话提交决定' })).not.toBeInTheDocument();
   });
 
   it('re-reads diagnostics without re-reading content pinned to the candidate commit', async () => {
     const mock = mockCandidate();
-    const { refreshLive } = renderWith(<JobReview job={reviewableJob()} />);
+    const { refreshLive } = renderWith(<JobDetails job={candidateJob()} />);
     await screen.findByText(FILE_CONTENT);
     await act(refreshLive);
     expect(mock.job).toHaveBeenCalledTimes(2);
@@ -80,11 +80,11 @@ describe('review refresh policy', () => {
 
   it('shows runtime diagnostics in a collapsed block without taking job facts from detail', async () => {
     const mock = mockCandidate();
-    mock.job.mockResolvedValue({ ...reviewableJob({ state: 'failed', allowed_actions: [] }), runtime_error: { error_type: 'ReadTimeout', package_id: 2 } });
-    renderWith(<JobReview job={reviewableJob()} />);
+    mock.job.mockResolvedValue({ ...candidateJob({ state: 'failed', allowed_actions: [] }), runtime_error: { error_type: 'ReadTimeout', package_id: 2 } });
+    renderWith(<JobDetails job={candidateJob()} />);
     const summary = await screen.findByText('Runtime error');
     expect(summary.closest('details')).not.toHaveAttribute('open');
-    expect(screen.getByRole('link', { name: '前往对话提交决定' })).toHaveAttribute('href', '/llm/conversations/3');
+    expect(screen.queryByRole('button', { name: 'Accept' })).not.toBeInTheDocument();
     await userEvent.setup().click(summary);
     expect(screen.getByText(/"error_type": "ReadTimeout"/)).toBeVisible();
     expect(screen.getByText('initial_generation')).toBeVisible();
@@ -94,11 +94,11 @@ describe('review refresh policy', () => {
     const mock = mockCandidate();
     let reject!: (reason: Error) => void;
     mock[kind].mockReturnValue(new Promise<never>((_resolve, fail) => { reject = fail; }));
-    renderWith(<JobReview job={reviewableJob()} />);
+    renderWith(<JobDetails job={candidateJob()} />);
     await waitFor(() => expect(mock[kind]).toHaveBeenCalledTimes(1));
     await act(async () => reject(new Error(`${kind} unavailable`)));
     expect(await screen.findByText(`${kind} unavailable`)).toBeVisible();
-    expect(screen.getByText('Candidate source read failed; retry before deciding.')).toBeVisible();
+    expect(screen.getByText('Candidate source read failed. Retry to view the source.')).toBeVisible();
   });
 
   it.each([
@@ -112,15 +112,15 @@ describe('review refresh policy', () => {
     if (kind === 'diff') mock.diff.mockResolvedValue({ ...diffPage, offset: 5, content: 'tail', content_bytes: 4, total_bytes: 9 });
     if (kind === 'files') mock.files.mockResolvedValue({ candidate_commit_oid: CANDIDATE_OID, offset: 1, total: 2, items: [{ path: 'other.py', size: 0, executable: false }] });
     if (kind === 'file') mock.file.mockResolvedValue({ candidate_commit_oid: CANDIDATE_OID, ...filePage, offset: FILE_CONTENT.length, content: 'tail', content_bytes: 4, size: FILE_CONTENT.length + 4 });
-    renderWith(<JobReview job={reviewableJob()} />);
+    renderWith(<JobDetails job={candidateJob()} />);
     expect(await screen.findByText(FILE_CONTENT)).toBeVisible();
     await userEvent.setup().click(screen.getByRole('button', { name: label }));
     const error = (await screen.findByText('next range failed')).closest<HTMLElement>('[role=alert]')!;
     expect(error).toHaveTextContent('next range failed');
     expect(screen.getByText(FILE_CONTENT)).toBeVisible();
-    expect(screen.getByText('Candidate source read failed; retry before deciding.')).toBeVisible();
+    expect(screen.getByText('Candidate source read failed. Retry to view the source.')).toBeVisible();
     await userEvent.setup().click(within(error).getByRole('button', { name: 'Retry' }));
-    await waitFor(() => expect(screen.queryByText('Candidate source read failed; retry before deciding.')).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByText('Candidate source read failed. Retry to view the source.')).not.toBeInTheDocument());
     expect(mock[kind]).toHaveBeenCalledTimes(3);
     expect(mock[kind].mock.calls[1]).toEqual(mock[kind].mock.calls[2]);
     expect(mock[kind].mock.calls[0]).not.toEqual(mock[kind].mock.calls[2]);
@@ -128,12 +128,12 @@ describe('review refresh policy', () => {
 
   it('changes candidate source without querying the previous selected path', async () => {
     const mock = mockCandidate();
-    const { rerender } = renderWith(<JobReview job={reviewableJob()} />);
+    const { rerender } = renderWith(<JobDetails job={candidateJob()} />);
     await screen.findByText(FILE_CONTENT);
     let resolve!: (value: Awaited<ReturnType<typeof siteAiApi.candidateFiles>>) => void;
     mock.files.mockReturnValue(new Promise((done) => { resolve = done; }));
     mock.file.mockResolvedValue({ candidate_commit_oid: CURRENT_OID, ...filePage, path: 'replacement.py', content: 'new text' });
-    rerender(<JobReview job={reviewableJob({ job_id: 8, candidate_commit_oid: CURRENT_OID })} />);
+    rerender(<JobDetails job={candidateJob({ job_id: 8, candidate_commit_oid: CURRENT_OID })} />);
     await waitFor(() => expect(mock.files).toHaveBeenCalledWith(8, CURRENT_OID, 0));
     expect(mock.file.mock.calls.filter(([id]) => id === 8)).toEqual([]);
     await act(async () => resolve({ candidate_commit_oid: CURRENT_OID, ...fileList, items: [{ path: 'replacement.py', size: 8, executable: false }] }));

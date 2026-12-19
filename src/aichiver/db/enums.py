@@ -69,19 +69,17 @@ class LlmState(CodedStrEnum):
     QUEUED = ("queued", 0)
     GENERATING = ("generating", 1)
     VALIDATING = ("validating", 2)
-    AWAITING_REVIEW = ("awaiting_review", 3)
     PUBLISHING = ("publishing", 4)
     SUCCEEDED = ("succeeded", 5)
     FAILED = ("failed", 6)
     CANCELLED = ("cancelled", 7)
-    REJECTED = ("rejected", 8)
     DRAINING = ("draining", 9)
     CANCELLING = ("cancelling", 10)
     WAITING_DEPENDENCY = ("waiting_dependency", 11)
-    AWAITING_HUMAN = ("awaiting_human", 12)
 
 
-TERMINAL_LLM_STATES = frozenset({LlmState.SUCCEEDED, LlmState.FAILED, LlmState.CANCELLED, LlmState.REJECTED})
+TERMINAL_LLM_STATES = frozenset({LlmState.SUCCEEDED, LlmState.CANCELLED})
+STOPPED_LLM_STATES = TERMINAL_LLM_STATES | {LlmState.FAILED}
 
 
 class LlmJobState(CodedStrEnum):
@@ -95,7 +93,6 @@ class LlmJobState(CodedStrEnum):
 class LlmJobPhase(CodedStrEnum):
     DISCOVERY = ("discovery", 0)
     AUTHORING = ("authoring", 1)
-    REVIEW = ("review", 2)
 
 
 TERMINAL_LLM_JOB_STATES = frozenset({LlmJobState.SUCCEEDED, LlmJobState.FAILED, LlmJobState.CANCELLED})

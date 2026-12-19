@@ -169,7 +169,7 @@ def test_topic_review_llm_batch_requires_an_injected_provider_and_preserves_curs
     app.state.resources.topic_page_label_provider = provider
     observed_after = []
     counters = {
-        "persisted_count": 1, "abstained_count": 2, "human_label_kept_count": 3,
+        "persisted_count": 1, "abstained_count": 2, "cancelled_count": 1, "failed_count": 0, "human_label_kept_count": 3,
         "skipped_no_evidence_count": 4, "skipped_input_limit_count": 5, "skipped_evidence_changed_count": 6,
     }
 
@@ -296,4 +296,15 @@ def _label_record() -> dict[str, object]:
         "id": 5, "url_id": 11, "label": "strong", "discovery": "unknown",
         "capture_id": "123", "target": 1.0, "source": "human", "provider": "operator-ui",
         "model": None, "prompt_version": "page-label-rubric-v3", "created_at": 1000,
+    }
+
+
+def test_review_queue_only_scores_when_requested(client, monkeypatch):
+    result = {"items": [], "has_more": False, "next_cursor": None}
+    queue = MagicMock(return_value=result)
+    resources = app.state.resources
+    monkeypatch.setattr(resources.topic_review, "review_queue", queue)
+    assert client.get("/api/topic-review/queue?predictions=true&limit=5").json() == result
+    assert queue.call_args.kwargs == {
+        "limit": 5, "after": None, "predictor": resources.learning, "vocabulary": _VOCABULARY,
     }

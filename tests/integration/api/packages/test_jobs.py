@@ -1,23 +1,23 @@
 from __future__ import annotations
 
-from tests.helpers.authoring import job_with_conversation
-from tests.helpers.routing import route
-
 import json
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
-
 from sqlalchemy.orm import Session
 
-from aichiver.api.pagination import encode_cursor
-
 from aichiver.api.deps import db_session
-
-from aichiver.db.models import ApexDomain, AuthoringWorkflow, SiteAiPackage
-
-from aichiver.packages.console.contracts import MAX_CONTENT_PAGE_BYTES, MAX_FILE_LIST_PAGE
+from aichiver.api.pagination import encode_cursor
+from aichiver.authoring.store import AuthoringJobRepository
+from aichiver.db.models import ApexDomain, AuthoringWorkflow
+from aichiver.packages.console.contracts import (
+    MAX_CONTENT_PAGE_BYTES,
+    MAX_FILE_LIST_PAGE,
+)
 from aichiver.packages.console.service import SiteAiConsoleService
+from tests.helpers.authoring import job_with_conversation
+from tests.helpers.routing import route
 
 FileSpec = tuple[str, int, bytes]
 
@@ -183,7 +183,7 @@ def test_jobs_polling_pages_omit_diagnostics_but_detail_retains_them(api) -> Non
     for row in listed:
         assert "runtime_error" not in row
         detail = client.get(f"/api/site-ai/jobs/{row['job_id']}").json()
-        assert detail == {**row, "runtime_error": evidence, "review_evidence": {"submission": None, "validation": None}}
+        assert detail == {**row, "runtime_error": evidence, "candidate_evidence": {"submission": None, "validation": None}}
     db.expire_all()
     assert all(json.loads(db.get(AuthoringWorkflow, row.id).runtime_error) == evidence for row in rows)
 
@@ -229,131 +229,7 @@ def test_candidate_page_shape_is_rejected_before_source_lookup(api, suffix, para
     assert db.query(AuthoringWorkflow).count() == 0
 
 
-def test_review_compare_and_swap_rejects_a_stale_commit(api) -> None:
-    client, db, console = api
-    job, commit_oid = _committed_job(
-        db,
-        console,
-        operation="reuse",
-        claim_epoch=3,
-        files=(("router.py", 0o644, b"candidate revision\n"),),
-    )
-    package = db.get(SiteAiPackage, 1)
-    stale_commit_oid = package.current_commit_oid
-    assert stale_commit_oid is not None
-    assert stale_commit_oid != commit_oid
-
-    stale = client.post(
-        f"/api/site-ai/jobs/{job.id}/review",
-        json={
-            "action": "accept",
-            "expected_review_epoch": 3,
-            "expected_candidate_commit_oid": stale_commit_oid,
-        },
-    )
-    modified = client.post(
-        f"/api/site-ai/jobs/{job.id}/review",
-        json={
-            "action": "modify",
-            "expected_review_epoch": 3,
-            "expected_candidate_commit_oid": commit_oid,
-            "instruction": "Handle the alternate layout",
-        },
-    )
-
-    assert stale.status_code == 409
-    assert modified.status_code == 202
-    assert modified.json()["state"] == "generating"
-    db.refresh(job)
-    assert job.candidate_commit_oid == commit_oid
-    assert job.review_instruction == "Handle the alternate layout"
-    assert db.get(ApexDomain, 1).site_ai_package_id == 0
-    retained_base = client.get(
-        f"/api/site-ai/jobs/{job.id}/candidate/files",
-        params={"candidate_commit_oid": commit_oid},
-    )
-    assert retained_base.status_code == 200
-    assert retained_base.json()["candidate_commit_oid"] == commit_oid
-    assert [item["path"] for item in retained_base.json()["items"]] == ["router.py"]
-
-
-def test_non_modify_review_rejects_an_ignored_instruction(api) -> None:
-    client, db, console = api
-    job, commit_oid = _committed_job(
-        db,
-        console,
-        operation="reuse",
-        files=(("router.py", 0o644, b"candidate revision\n"),),
-    )
-
-    response = client.post(
-        f"/api/site-ai/jobs/{job.id}/review",
-        json={
-            "action": "accept",
-            "expected_review_epoch": 1,
-            "expected_candidate_commit_oid": commit_oid,
-            "instruction": "this must not be ignored",
-        },
-    )
-
-    assert response.status_code == 422
-    assert response.json()["detail"][0]["msg"] == "Value error, an instruction is required for, and only for, modify"
-    db.refresh(job)
-    assert job.state == "awaiting_review"
-    assert job.candidate_commit_oid == commit_oid
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        {
-            "action": "accept",
-            "expected_candidate_commit_oid": "opaque-commit",
-        },
-        {
-            "action": "accept",
-            "expected_review_epoch": True,
-            "expected_candidate_commit_oid": "opaque-commit",
-        },
-        {
-            "action": "approve",
-            "expected_review_epoch": 1,
-            "expected_candidate_commit_oid": "opaque-commit",
-        },
-        {
-            "action": "modify",
-            "expected_review_epoch": 1,
-            "expected_candidate_commit_oid": "opaque-commit",
-        },
-        {
-            "action": "modify",
-            "expected_review_epoch": 1,
-            "expected_candidate_commit_oid": "opaque-commit",
-            "instruction": "   ",
-        },
-        {
-            "action": "modify",
-            "expected_review_epoch": 1,
-            "instruction": "🙂" * 4097,
-        },
-        {
-            "action": "modify",
-            "expected_review_epoch": 1,
-            "instruction": "Refine it",
-            "trial_count": 3,
-        },
-    ],
-)
-def test_review_rejects_stale_or_malformed_request_shapes(api, payload) -> None:
-    client, db, _console = api
-
-    response = client.post("/api/site-ai/jobs/1/review", json=payload)
-
-    assert response.status_code == 422
-    assert db.query(AuthoringWorkflow).count() == 0
-
-
-def test_awaiting_review_payload_uses_job_commit_and_epoch(api) -> None:
+def test_publishing_payload_uses_job_commit_and_epoch(api) -> None:
     client, db, console = api
     job, commit_oid = _committed_job(
         db,
@@ -364,33 +240,65 @@ def test_awaiting_review_payload_uses_job_commit_and_epoch(api) -> None:
 
     payload = client.get(f"/api/site-ai/jobs/{job.id}").json()
 
-    assert payload["state"] == "awaiting_review"
+    assert payload["state"] == "publishing"
     assert payload["candidate_commit_oid"] == commit_oid
     assert payload["claim_epoch"] == 1
-    assert payload["allowed_actions"] == ["accept", "cancel", "modify", "reject"]
-    assert payload["review_owner"] == "human" and payload["resumable"] is False
+    assert payload["allowed_actions"] == []
+    assert "review_owner" not in payload and payload["resumable"] is False
     listing = client.get("/api/site-ai/jobs").json()["items"][0]
     assert "runtime_error" not in listing
-    assert payload == {**listing, "runtime_error": None, "review_evidence": {"submission": None, "validation": None}}
+    assert payload == {**listing, "runtime_error": None, "candidate_evidence": {"submission": None, "validation": None}}
     assert "review" not in payload
 
 
-def test_failed_job_has_no_review_or_cancel_actions(api) -> None:
-    client, db, _console = api
-    job = job_with_conversation(db,
-        apex_domain_id=1,
-        target_package_id=1,
-        operation="repair",
-        state="failed",
-        claim_epoch=2,
-    )
-    db.add(job)
+def _failed_repair(db, console):
+    def unavailable(request):
+        raise ConnectionError("provider unavailable")
+
+    workflow = console.workflow
+    workflow.generator.generation_conversation = lambda *a, **kw: nullcontext()
+    workflow.generator.generate = unavailable
+    job = AuthoringJobRepository(db).begin_repair(None, 1)
     db.commit()
+    with pytest.raises(ConnectionError, match="provider unavailable"):
+        workflow.run_once(job.job_id)
+    db.expire_all()
+    assert workflow.get_workflow_run(job.job_id).state == "failed"
+    return job.job_id
 
-    response = client.get(f"/api/site-ai/jobs/{job.id}")
 
+def test_failed_job_offers_restart_and_cancel(api) -> None:
+    client, db, console = api
+    job_id = _failed_repair(db, console)
+    response = client.get(f"/api/site-ai/jobs/{job_id}")
     assert response.status_code == 200
-    assert response.json()["allowed_actions"] == []
+    assert response.json()["allowed_actions"] == ["cancel", "resume"]
+    cancelled = client.post(f"/api/site-ai/jobs/{job_id}/cancel")
+    assert cancelled.status_code == 202 and cancelled.json()["state"] == "cancelled"
+    assert console.workflow.get_workflow_run(job_id).state == "cancelled"
+    assert client.post(f"/api/site-ai/jobs/{job_id}/resume").status_code == 409
+
+
+def test_only_a_committed_replacement_cancels_the_failed_package_writer(api):
+    client, db, console = api
+    job_id = _failed_repair(db, console)
+    store = AuthoringJobRepository(db)
+    workspaces = console.workflow.workspaces
+    workspaces.mark_recovery(job_id)
+
+    with db.begin_nested():
+        store.begin_repair(None, 1)
+        assert store.get_job(job_id).state == "cancelled"
+    db.rollback()
+    assert store.get_job(job_id).state == "failed"
+    assert workspaces.recovery_available(job_id)
+
+    store.begin_repair(None, 1)
+    db.commit()
+    assert store.get_job(job_id).state == "cancelled"
+    assert store.get_job(job_id).resolution == "ConnectionError: provider unavailable"
+    assert not workspaces.recovery_available(job_id)
+    assert client.post(f"/api/site-ai/jobs/{job_id}/resume").status_code == 409
 
 
 def test_validating_job_retains_candidate_without_review_actions(
@@ -433,36 +341,6 @@ def test_cancel_route_uses_workflow_owned_transaction(api) -> None:
     assert opened == 0
 
 
-def test_review_route_uses_workflow_owned_transaction(api) -> None:
-    client, db, console = api
-    job, commit_oid = _committed_job(
-        db,
-        console,
-        operation="reuse",
-        files=(("router.py", 0o644, b"candidate revision\n"),),
-    )
-    opened = 0
-
-    def forbidden_session():
-        nonlocal opened
-        opened += 1
-        raise AssertionError("review route opened an unused request Session")
-
-    client.app.dependency_overrides[db_session] = forbidden_session
-    response = client.post(
-        f"/api/site-ai/jobs/{job.id}/review",
-        json={
-            "action": "modify",
-            "expected_review_epoch": 1,
-            "expected_candidate_commit_oid": commit_oid,
-            "instruction": "Refine the candidate",
-        },
-    )
-
-    assert response.status_code == 202
-    assert opened == 0
-
-
 def _committed_job(
     db: Session,
     console: SiteAiConsoleService,
@@ -494,7 +372,7 @@ def _committed_job(
         claim_epoch=claim_epoch,
         base_commit=None,
     )
-    job.state = "awaiting_review"
+    job.state = "publishing"
     job.candidate_commit_oid = committed
     db.commit()
     return job, committed

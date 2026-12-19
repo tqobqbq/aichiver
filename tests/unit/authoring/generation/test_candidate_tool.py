@@ -156,6 +156,55 @@ def test_candidate_tool_checks_entry_files_without_executing_package_code(tmp_pa
     assert json.loads(_run(candidate).stdout)["site_notes"] is True
 
 
+def test_static_check_reports_direct_sdk_argument_errors_before_import(tmp_path):
+    (tmp_path / "router.py").write_text("raise RuntimeError('must not run')\n")
+    (tmp_path / "lifecycle.py").write_text("")
+    (tmp_path / "periodic.py").write_text(
+        "from site_package_sdk.results import PeriodicResult as Result\n"
+        "def refresh():\n    return Result.deferred('quota', 60)\n"
+    )
+    result = _run(tmp_path, "--check", package_id=0)
+    assert result.returncode == 1 and not result.stderr
+    error = json.loads(result.stdout)["error"]
+    assert error["type"] == "PackageContractError"
+    assert "periodic.py:3" in error["message"] and "too many positional arguments" in error["message"]
+    assert "Result.deferred(" in error["message"] and "*, retry_after_seconds:" in error["message"]
+
+
+@pytest.mark.parametrize("source", [
+    "import site_package_sdk as sdk\nsdk.db.execute(sql='select 1')",
+    "from site_package_sdk.aio import http as web\nweb.get('https://example.test', 30)",
+    "from site_package_sdk.http import get as fetch\nfetch()",
+    "from site_package_sdk import UrlCandidate\nUrlCandidate('https://example.test', topic_score=1)",
+])
+def test_sdk_check_binds_real_sdk_and_rpc_signatures(tmp_path, source):
+    from aichiver.packages.contracts import PackageContractError
+    from aichiver.packages.sdk_checks import check_sdk_calls
+
+    (tmp_path / "api.py").write_text(source)
+    with pytest.raises(PackageContractError, match="api.py:2"):
+        check_sdk_calls(tmp_path)
+
+
+def test_sdk_check_skips_unpacking_shadowed_names_and_runtime_values(tmp_path):
+    from aichiver.packages.sdk_checks import check_sdk_calls
+
+    (tmp_path / "api.py").write_text("""
+from site_package_sdk import ProcessUrlResult, PeriodicResult, aio, db, http
+from . import other
+def check(http, delay, *args, **kwargs):
+    http.get('example', timeout=1)
+    other.PeriodicResult.deferred(20)
+    db.execute(*args)
+    aio.http.get(**kwargs)
+    aio.db.execute('select 1')
+    ProcessUrlResult.deferred('quota', retry_after_seconds=delay)
+PeriodicResult = other.Result
+PeriodicResult.deferred(20)
+""")
+    check_sdk_calls(tmp_path)
+
+
 @pytest.mark.parametrize(
     ("filename", "source"),
     [
@@ -220,6 +269,28 @@ def test_api_can_query_multiple_topics_without_a_candidate_or_target(tmp_path: P
     assert payload["not_covered"] == []
 
 
+def test_api_collapses_shared_records_and_expands_only_requested_details(tmp_path: Path):
+    def query(*topics):
+        response = _run(tmp_path, "--api", *topics, package_id=None)
+        assert response.returncode == 0, response.stdout
+        return json.loads(response.stdout)
+
+    brief = query("http", "archive", "http")
+    full = query("http", "archive", "--detail")
+    focused = query("http.get")
+    assert brief["interfaces"] == full["interfaces"]
+    assert brief["references"] == full["references"]
+    assert len(brief["references"]) == 2
+    assert brief["http_defaults"] == full["http_defaults"] == focused["http_defaults"]
+    assert full["http_defaults"]["headers"]["User-Agent"].startswith("Aichiver/")
+    assert json.dumps(full["details"]).count("from aisolver import Solver") == 1
+    assert "types.FetchedResponse" in brief["interfaces"]
+    assert "http.get" not in brief.get("details", {})
+    assert focused["details"]["http.get"] == full["details"]["http.get"]
+    assert "http.post" not in focused["details"]
+    assert len(json.dumps(brief)) < len(json.dumps(full))
+
+
 def test_checks_require_the_host_bound_target(tmp_path: Path) -> None:
     result = _run(tmp_path, package_id=None)
     assert result.returncode == 1
@@ -231,7 +302,11 @@ def test_checks_require_the_host_bound_target(tmp_path: Path) -> None:
 @pytest.mark.parametrize("failed", [False, True])
 def test_validate_uses_bound_target_and_shared_report(tmp_path: Path, monkeypatch, capsys, failed) -> None:
     from aichiver.authoring import candidate_validation
-    from aichiver.packages.contracts import PackageCallFailed, ValidationError, ValidationReport
+    from aichiver.packages.contracts import (
+        PackageCallFailed,
+        ValidationError,
+        ValidationReport,
+    )
     from scripts import site_ai_authoring_candidate_tool as tool
 
     (tmp_path / "router.py").write_text("def select(*args): return None\n")

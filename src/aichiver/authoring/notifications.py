@@ -11,6 +11,7 @@ from sqlalchemy import event, inspect
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from aichiver.db.enums import LlmState
 from aichiver.db.models import (
     ApexDomain, AuthoringWorkflow, LlmExecutionPolicy, LlmJob, RuntimeFailureEvent, SiteAiPackage,
 )
@@ -19,6 +20,7 @@ from aichiver.db.models import (
 @dataclass
 class AuthoringChanges:
     workflows: set[int] = field(default_factory=set)
+    cancelled_failures: set[int] = field(default_factory=set)
     jobs: set[int] = field(default_factory=set)
     apexes: set[int] = field(default_factory=set)
     packages: set[int] = field(default_factory=set)
@@ -29,7 +31,7 @@ class AuthoringChanges:
         return bool(self.workflows or self.jobs or self.apexes or self.packages or self.policy or self.failures)
 
     def merge(self, other: AuthoringChanges) -> None:
-        for name in ("workflows", "jobs", "apexes", "packages"):
+        for name in ("workflows", "cancelled_failures", "jobs", "apexes", "packages"):
             getattr(self, name).update(getattr(other, name))
         self.policy |= other.policy
         self.failures |= other.failures
@@ -66,6 +68,8 @@ def _collect(db: Session, _context: object) -> None:
     for row in db.new | db.dirty | db.deleted:
         if isinstance(row, AuthoringWorkflow):
             changes.workflows.add(row.id)
+            if row.state == LlmState.CANCELLED and LlmState.FAILED in inspect(row).attrs.state.history.deleted:
+                changes.cancelled_failures.add(row.id)
         elif isinstance(row, LlmJob):
             changes.jobs.add(row.id)
             changes.workflows.add(row.workflow_id)

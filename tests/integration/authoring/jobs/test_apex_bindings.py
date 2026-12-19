@@ -1,4 +1,4 @@
-"""Activation applies a reviewed job's additional apex bindings in its own transaction."""
+"""Activation applies a validated job's additional apex bindings in its own transaction."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import select, update
 
-from aichiver.authoring.state import STATE_CANCELLED, STATE_SUCCEEDED
+from aichiver.authoring.state import STATE_CANCELLED, STATE_SUCCEEDED, WorkflowConflict
 from aichiver.authoring.store import AuthoringJobRepository
 from aichiver.db.models import ApexDomain, CrawlPlan, AuthoringWorkflow, SiteAiPackage
 
@@ -42,8 +42,8 @@ def sessions(postgres_session_factory):
     return postgres_session_factory
 
 
-def _accepted(sessions, hostnames):
-    """A reuse job for main-site.net, reviewed and claimed for publication."""
+def _publishing(sessions, hostnames):
+    """A reuse job for main-site.net, validated and claimed for publication."""
     with sessions() as db:
         store = AuthoringJobRepository(db)
         job = store.begin_apex_workflow(1)
@@ -52,13 +52,11 @@ def _accepted(sessions, hostnames):
         store.select_existing_target(token, TARGET, "same works as package 1")
         job = store.begin_update(token)
         store.mark_validating(token, CANDIDATE, store.apex_binding_plan(job, hostnames))
-        review = store.mark_awaiting_review(token, CANDIDATE)
+        candidate = store.mark_publishing(token, CANDIDATE)
         db.commit()
     with sessions() as db:
         store = AuthoringJobRepository(db)
-        store.review(review.job_id, action="accept", expected_commit_oid=CANDIDATE,
-                     expected_review_epoch=review.claim_epoch)
-        token, job = store.take_claim(review.job_id)
+        token, job = store.take_claim(candidate.job_id)
         db.commit()
     return job, token
 
@@ -82,11 +80,30 @@ def _plans(sessions) -> dict[str, tuple[bool, int]]:
             select(CrawlPlan.task_name, CrawlPlan.enabled, CrawlPlan.schedule_version))}
 
 
+@pytest.mark.parametrize("change", ["version", "main_apex"])
+def test_publication_cannot_overwrite_a_changed_baseline(sessions, change):
+    job, token = _publishing(sessions, ["api-host.net"])
+    with sessions.begin() as db:
+        if change == "version":
+            db.get(SiteAiPackage, TARGET).current_commit_oid = "b" * 40
+        else:
+            db.get(ApexDomain, 1).site_ai_package_id = OTHER
+    routes = _routes(sessions)
+    plans = _plans(sessions)
+    with pytest.raises(WorkflowConflict, match="activation baseline changed"):
+        _activate(sessions, job, token)
+    assert _routes(sessions) == routes
+    assert _plans(sessions) == plans
+    with sessions() as db:
+        assert db.get(SiteAiPackage, TARGET).current_commit_oid == ("b" if change == "version" else "1") * 40
+        assert db.get(AuthoringWorkflow, job.job_id).state == "publishing"
+
+
 def test_activation_binds_planned_apexes_and_skips_the_ones_whose_routing_changed(sessions):
     with sessions() as db:
         discovery = AuthoringJobRepository(db).begin_apex_workflow(2)
         db.commit()
-    job, token = _accepted(sessions, ["img.media-host.net", "new-host.net", "api-host.net", "contested-host.net"])
+    job, token = _publishing(sessions, ["img.media-host.net", "new-host.net", "api-host.net", "contested-host.net"])
     with sessions() as db:
         new_apex = db.scalar(select(ApexDomain).where(ApexDomain.apex_hostname == "new-host.net"))
         assert new_apex.site_ai_package_id == 0
@@ -97,7 +114,7 @@ def test_activation_binds_planned_apexes_and_skips_the_ones_whose_routing_change
         {"apex_domain_id": 2, "from_package_id": 0},
         {"apex_domain_id": new_id, "from_package_id": 0},
     ], key=lambda entry: entry["apex_domain_id"])
-    with sessions.begin() as db:  # Another workflow takes this apex after the review.
+    with sessions.begin() as db:  # Another workflow takes this apex after validation.
         db.execute(update(ApexDomain).where(ApexDomain.id == 4).values(site_ai_package_id=OTHER))
 
     _activate(sessions, job, token)
@@ -115,21 +132,21 @@ def test_activation_binds_planned_apexes_and_skips_the_ones_whose_routing_change
     assert finished.state == STATE_SUCCEEDED
     assert finished.resolution == (
         "Discovery: same works as package 1\n"
-        "Skipped apex bindings: contested-host.net routing changed after review"
+        "Skipped apex bindings: contested-host.net routing changed after validation"
     )
     assert settled.state == STATE_CANCELLED
     assert settled.resolution == f"Bound to package {TARGET} by job {job.job_id}."
 
 
 def test_a_package_left_without_apexes_stops_its_package_wide_plans(sessions):
-    job, token = _accepted(sessions, ["api-host.net"])
+    job, token = _publishing(sessions, ["api-host.net"])
     _activate(sessions, job, token)
     assert _routes(sessions)["api-host.net"] == TARGET
     assert _plans(sessions) == {"api": (False, 1), "all": (False, 1)}
 
 
 def test_bindings_roll_back_with_the_activation_transaction(sessions):
-    job, token = _accepted(sessions, ["new-host.net", "media-host.net"])
+    job, token = _publishing(sessions, ["new-host.net", "media-host.net"])
     before = _routes(sessions)
     with sessions() as db:
         AuthoringJobRepository(db).activate(

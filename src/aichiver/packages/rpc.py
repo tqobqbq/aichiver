@@ -60,7 +60,7 @@ def _delegate(name: str, implementation: Callable, *, owner: str | None = None) 
 
 
 for _owner, (_implementation, _methods) in {
-    "http": (DirectHttpClient, ("get", "post", "get_cookies", "set_cookies")),
+    "http": (DirectHttpClient, ("request", "get", "post", "get_cookies", "set_cookies")),
     "auth": (DirectAuth, ("list_accounts", "get_credentials", "set_credentials", "get_cookies", "set_cookies", "delete_account")),
     "browser": (DirectBrowserClient, ("fetch",)),
     "archive": (DirectArchive, ("store", "read", "store_artifact", "read_artifact", "stage_failure")),

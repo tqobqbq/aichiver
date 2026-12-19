@@ -11,13 +11,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from aichiver.authoring.state import (
-    STATE_AWAITING_REVIEW,
     STATE_DRAINING,
+    STATE_FAILED,
     STATE_GENERATING,
     STATE_QUEUED,
     STATE_VALIDATING,
     STATE_WAITING_DEPENDENCY,
-    allowed_review_actions,
 )
 from aichiver.packages.layout import is_canonical_relative_path
 from aichiver.packages.source.repository import PackageRepository
@@ -26,7 +25,9 @@ if TYPE_CHECKING:
     from aichiver.db.models.console import AuthoringWorkflow
     from aichiver.packages.console.queries import PackageRecord
 
-_CANCELABLE_STATES = frozenset({STATE_GENERATING, STATE_DRAINING, STATE_QUEUED, STATE_VALIDATING, STATE_AWAITING_REVIEW, STATE_WAITING_DEPENDENCY})
+_CANCELABLE_STATES = frozenset({
+    STATE_GENERATING, STATE_DRAINING, STATE_QUEUED, STATE_VALIDATING, STATE_WAITING_DEPENDENCY, STATE_FAILED,
+})
 
 
 def package_payload(record: PackageRecord) -> dict[str, object]:
@@ -43,10 +44,10 @@ def package_payload(record: PackageRecord) -> dict[str, object]:
 
 
 def job_payload(
-    row: AuthoringWorkflow, *, automatic_review: bool, resumable: bool,
+    row: AuthoringWorkflow, *, resumable: bool,
     apex_names: Mapping[int, str],
 ) -> dict[str, object]:
-    actions = set() if automatic_review else set(allowed_review_actions(row.operation, row.state, row.candidate_commit_oid))
+    actions = set()
     if row.state in _CANCELABLE_STATES:
         actions.add("cancel")
     if resumable:
@@ -61,15 +62,12 @@ def job_payload(
         "wait_for_apex_id": row.wait_for_apex_id,
         "operation": row.operation,
         "state": row.state,
-        "review_instruction": row.review_instruction,
+        "instruction": row.instruction,
         "resolution": row.resolution,
         "candidate_commit_oid": row.candidate_commit_oid,
         "base_commit_oid": row.base_commit_oid,
         "claim_epoch": row.claim_epoch,
         "generation_scene": row.generation_scene,
-        "review_rounds": row.review_rounds,
-        "manual_review_required": row.manual_review_required,
-        "review_owner": ("automatic" if automatic_review else "human") if row.state == STATE_AWAITING_REVIEW else None,
         "resumable": resumable,
         "apex_bindings": [
             {**entry, "apex_hostname": apex_names[entry["apex_domain_id"]]}
@@ -80,11 +78,11 @@ def job_payload(
 
 
 def job_detail_payload(
-    row: AuthoringWorkflow, *, automatic_review: bool, resumable: bool,
+    row: AuthoringWorkflow, *, resumable: bool,
     apex_names: Mapping[int, str],
 ) -> dict[str, object]:
     return {
-        **job_payload(row, automatic_review=automatic_review, resumable=resumable, apex_names=apex_names),
+        **job_payload(row, resumable=resumable, apex_names=apex_names),
         "runtime_error": None if row.runtime_error is None else json.loads(row.runtime_error),
     }
 

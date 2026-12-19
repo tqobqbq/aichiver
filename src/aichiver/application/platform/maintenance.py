@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from aichiver.authoring.state import TERMINAL_JOB_STATES
+from aichiver.authoring.state import STATE_FAILED, TERMINAL_JOB_STATES
 from aichiver.db.models import AuthoringWorkflow, SiteAiPackage
 from aichiver.packages.frontend.storage import FrontendReleaseStorage
 from aichiver.packages.layout import default_package_layout
@@ -55,14 +55,16 @@ class PackageStoreMaintenance:
             if package_zero is not None and package_zero.current_commit_oid is None:
                 frontends[0] = PACKAGE_ZERO_REVISION
             jobs = db.execute(
-                select(AuthoringWorkflow.id, AuthoringWorkflow.claim_epoch, AuthoringWorkflow.candidate_commit_oid).where(
+                select(AuthoringWorkflow.id, AuthoringWorkflow.claim_epoch,
+                       AuthoringWorkflow.candidate_commit_oid, AuthoringWorkflow.state).where(
                     AuthoringWorkflow.state.not_in(TERMINAL_JOB_STATES)
                 )
             ).all()
-            unfinished = {job_id: epoch for job_id, epoch, _ in jobs}
-            candidates = {commit for _, _, commit in jobs if commit is not None}
+            unfinished = {job_id: epoch for job_id, epoch, _, state in jobs if state != STATE_FAILED}
+            failed = {job_id for job_id, _, _, state in jobs if state == STATE_FAILED}
+            candidates = {commit for _, _, commit, _ in jobs if commit is not None}
         required = set(current.values()) | candidates
-        self._reclaim_workspaces(unfinished)
+        self._reclaim_workspaces(unfinished, failed)
         self._reclaim_job_refs(unfinished, required)
         self._reclaim_exports(required)
         self._reclaim_frontends(frontends)
@@ -74,7 +76,7 @@ class PackageStoreMaintenance:
             "failed": self._failed,
         }
 
-    def _reclaim_workspaces(self, unfinished: dict[int, int]) -> None:
+    def _reclaim_workspaces(self, unfinished: dict[int, int], failed: set[int]) -> None:
         for job_id in self._workspaces.job_ids():
             with self._step(f"claim workspace of job {job_id}"):
                 if job_id in unfinished:
@@ -82,7 +84,7 @@ class PackageStoreMaintenance:
                         job_id, keep_claim_epoch=unfinished[job_id]
                     ):
                         self._cleaned.append(f"claim index of workflow {job_id} epoch {epoch}")
-                elif not self._workspaces.recovery_available(job_id):
+                elif job_id not in failed or not self._workspaces.recovery_available(job_id):
                     self._workspaces.discard_job(job_id)
                     self._cleaned.append(f"claim workspace of job {job_id}")
 

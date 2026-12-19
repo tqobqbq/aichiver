@@ -10,6 +10,7 @@ import pytest
 
 from site_package_sdk import LearningPrediction
 
+from aichiver.authoring.llm import AuthoringProcessCancelled
 from aichiver.crawl.learning import label_sampler as module
 from aichiver.crawl.learning.label_sampler import LabelSampler
 from aichiver.db.enums import LabelArm
@@ -187,7 +188,8 @@ def test_stale_capture_is_not_marked_or_queued(sampler_factory, monkeypatch) -> 
     assert sampler.status_snapshot()["pending_labels"] == 0
 
 
-def test_a_failed_warm_label_returns_its_warm_up_slot(sampler_factory, tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize(("error", "outcome"), [(RuntimeError, "failed"), (AuthoringProcessCancelled, "cancelled")])
+def test_unsettled_warm_label_returns_its_warm_up_slot(sampler_factory, tmp_path, monkeypatch, error, outcome) -> None:
     state = SimpleNamespace(response_kind=None, learning_capture_id=None)
     monkeypatch.setattr(module, "lock_get_url_state_and_latest_capture", lambda _db, url_id: (state, url_id * 10))
 
@@ -196,7 +198,7 @@ def test_a_failed_warm_label_returns_its_warm_up_slot(sampler_factory, tmp_path,
         yield SimpleNamespace(commit=lambda: None)
 
     def unavailable(_request):
-        raise RuntimeError("provider down")
+        raise error("label interrupted")
 
     sampler = sampler_factory(_policy(warm_labels=2), sessions=sessions)
     sampler.offer(1, 10, PAGE, LearningPrediction.unavailable())
@@ -205,7 +207,8 @@ def test_a_failed_warm_label_returns_its_warm_up_slot(sampler_factory, tmp_path,
     sampler.provider = SimpleNamespace(label=unavailable)
     sampler._label(pending)
     status = sampler.status_snapshot()
-    assert status["warm_selected"] == 0 and status["counts"]["outcome_failed"] == 1
+    assert status["warm_selected"] == 0 and status["counts"][f"outcome_{outcome}"] == 1
+    assert status["counts"].get("label_failures", 0) == int(outcome == "failed")
     assert not (tmp_path / "sampling.json").exists()
 
 
@@ -228,6 +231,18 @@ def test_stratified_warm_up_reserves_half_budget_for_high_signal_pages(sampler_f
     for url_id in (10, 11, 12):
         sampler.offer(url_id, url_id * 10, PAGE, high)
     assert sampler.status_snapshot()["warm_selected"] == 4
+
+
+def test_warm_signal_uses_direct_probability_percentile_and_keywords_only(sampler_factory) -> None:
+    sampler = sampler_factory(_policy(warm_labels=8, random=0.0, value=0.9))
+    low = LearningPrediction(0.01, 0.2, discovery=0.99)
+    assert sampler._choose_with_strata(low) == (LabelArm.WARM, 1.0, True)
+    for prediction, keyword_score in (
+        (low, 1.0),
+        (LearningPrediction(0.05, 0.2), 0.0),
+        (LearningPrediction(0.01, 0.85), 0.0),
+    ):
+        assert sampler._choose_with_strata(prediction, keyword_score=keyword_score) == (LabelArm.WARM, 1.0, False)
 
 
 def test_priority_queue_protects_random_and_evicts_lower_priority_when_full(sampler_factory, monkeypatch) -> None:
@@ -269,3 +284,16 @@ def test_disagreement_wake_does_not_poison_normal_value_selection_or_cliff_rate(
         for i in range(20)
     ]
     assert LabelArm.VALUE in chosen
+
+
+def test_log_preserves_prelabel_scores_and_discovery_only_outcome(sampler_factory) -> None:
+    logged = []
+    learner = SimpleNamespace(append_log=lambda name, entry: logged.append((name, entry)))
+    sampler = sampler_factory(_policy(), learning=learner)
+    prediction = LearningPrediction(0.1, strong=0.01, discovery=0.9)
+    pending = module._Pending(1, 2, PAGE, prediction, LabelArm.RANDOM, 0.02)
+    sampler._finish(pending, "abstain", persisted=True, discovery="useful")
+    name, entry = logged[0]
+    assert name == "label-decisions.jsonl"
+    assert (entry["value"], entry["strong"], entry["discovery"]) == (0.1, 0.01, 0.9)
+    assert (entry["outcome"], entry["discovery_outcome"]) == ("abstain", "useful")

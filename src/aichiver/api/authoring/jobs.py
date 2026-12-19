@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from aichiver.api.deps import db_session
 from aichiver.api.packages.dependencies import console_errors, console_service
-from aichiver.api.packages.schemas import JobId, ReviewRequest, StartJobRequest
+from aichiver.api.packages.schemas import JobId, StartJobRequest
 from aichiver.api.pagination import cursor_int, decode_cursor, encode_cursor
 from aichiver.authoring.conversations import ConversationAudit
 from aichiver.config import get_settings
@@ -26,7 +26,7 @@ def list_jobs(
     offset: int = Query(default=0, ge=0, le=2147483647),
     q: str = Query(default="", max_length=255),
     match: SearchMode = "exact",
-    search_by: Literal["job", "apex", "package", "conversation"] = "job",
+    search_by: Literal["job", "apex", "package"] = "job",
     db: Session = Depends(db_session),
     service: SiteAiConsoleService = Depends(console_service),
 ) -> dict[str, object]:
@@ -66,23 +66,7 @@ def get_job(
     with console_errors():
         result = service.job(db, job_id)
         return {**result, "execution_paused": get_settings().console_only,
-                "review_evidence": ConversationAudit(service.audit_root).candidate_evidence(job_id, result["candidate_commit_oid"])}
-
-
-@router.post("/jobs/{job_id}/review", status_code=202)
-def review_job(
-    job_id: JobId,
-    request: ReviewRequest,
-    service: SiteAiConsoleService = Depends(console_service),
-) -> dict[str, object]:
-    with console_errors():
-        return service.review_job(
-            job_id=job_id,
-            action=request.action,
-            expected_commit_oid=request.expected_candidate_commit_oid,
-            expected_review_epoch=request.expected_review_epoch,
-            instruction=request.instruction,
-        )
+                "candidate_evidence": ConversationAudit(service.audit_root).candidate_evidence(job_id, result["candidate_commit_oid"])}
 
 
 @router.post("/jobs/{job_id}/cancel", status_code=202)

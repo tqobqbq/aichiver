@@ -57,11 +57,16 @@ def review_queue(
     request: Request,
     cursor: str | None = None,
     limit: int = Query(default=25, ge=1, le=100),
+    predictions: bool = False,
     db: Session = Depends(db_session),
 ) -> dict[str, object]:
     resources = app_resources(request)
     after = _review_cursor(decode_cursor(cursor, "topic-review-queue")) if cursor else None
-    result = resources.topic_review.review_queue(db, limit=limit, after=after)
+    scoring = {
+        "predictor": resources.learning,
+        "vocabulary": _vocabulary(resources.keyword_matcher),
+    } if predictions else {}
+    result = resources.topic_review.review_queue(db, limit=limit, after=after, **scoring)
     next_key = result["next_cursor"]
     return {
         **result,

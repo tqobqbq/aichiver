@@ -1,4 +1,4 @@
-# Site-AI Package 审核、激活与删除
+# Site-AI Package 验证、激活与删除
 
 本文说明当前 package lifecycle；运行与事务合同见[Package Runtime 合同](site-ai-package-runtime-contract.md)，
 作者入口见[作者指南](script-authoring.md)。项目采用 fresh schema，不保留旧 workflow 或删除流程。
@@ -6,7 +6,7 @@
 ## Current 与工作流事实
 
 Package 的当前源码由 `current_commit_oid` 决定。Package 0 尚未发布修复版本时使用部署源码 `deployment`，
-允许通过同一审核流程原位修复，但不可删除。Git refs 保持版本可达，导出、验证和 Runtime 共用 `RuntimeSnapshot`。
+允许通过同一发布流程原位修复，但不可删除。Git refs 保持版本可达，导出、验证和 Runtime 共用 `RuntimeSnapshot`。
 Frontend registration 与 current 在同一事务更新，静态文件仅保留当前版本。
 
 apex 只保存当前 package 绑定；package 保存当前版本及未解决故障 `runtime_paused`；job 保存目标包和执行阶段。
@@ -21,16 +21,14 @@ repair 属于 package，apex 只是可选错误上下文；独立 Discovery 不�
 | `draining` | 已占有目标 writer，等待已经开始的业务调用结束 |
 | `generating` | SELECT 选择目标，或修改已选目标 candidate |
 | `validating` | 验证 exact candidate commit |
-| `awaiting_review` | 等待审核已验证 commit |
-| `publishing` | 对已接受 commit 执行正式 prepare 和激活 |
+| `publishing` | 对已验证 commit 执行正式 prepare 和激活 |
 | `cancelling` | 已取消，等待生成进程退出及清理 |
 | `succeeded` | 激活或原版继续决定已提交 |
-| `failed` | 工作流失败并完成终态结算 |
+| `failed` | 本次执行失败并释放占用，可重启或取消 |
 | `cancelled` | 取消已结算 |
-| `rejected` | 审核拒绝候选 |
 
 Selection 可以选择不建立 package、create 或 reuse；针对已有 package 的 change/repair 使用同一流程。
-删除是独立同步操作，不是 job operation。终态 job 行保留，临时 refs 和 candidate workspace 在结算后清理。
+删除以独立同步操作执行。成功和取消后清理临时 refs 和候选工作区，保留任务与执行记录。可续接的失败保留工作区。
 
 ## Candidate 与验证
 
@@ -40,15 +38,9 @@ job ref 按 `job_id/claim_epoch` 隔离，每个 claim 只有一条 current ref�
 
 提交前只做轻量结构检查；Python 语法由验证时的实际导入检查，完整 `--validate` 按需用于定位 import/lifecycle 问题。
 提交后的静态检查、动态验证和人工文件浏览都读取 exact commit export，后续 workspace 修改不会改变已验证对象。
-验证在一次性 Cell 内导入所有存在的固定入口，并在一个 root transaction 中执行：
-
-```text
-exact commit → prepare() → trial() → ROLLBACK
-```
-
-只有两个函数正常返回并完成 rollback 才算验证成功；Cell 或结果丢失时，下一次完整验证仍从 prepare 开始。
-验证使用正常 package resource 目录。额外数据库连接、HTTP、文件、对象存储、subprocess 和 sequence effect 不随 root
-transaction 回滚。Authoring LLM 是受信代码，拥有正式数据库完整 SQL；人工 Accept 不是这些外部 effect 的提交门。
+最终验证在[独立可写快照](writable-snapshots.md)内导入所有固定入口并执行 `prepare → trial`。
+业务 SQL 只提交到副本。作者工具的 `--validate` 使用回滚事务，不能替代最终验证。
+HTTP 等外部效果可能在发布前发生。
 
 ## 更新与共享 drain
 
@@ -56,26 +48,22 @@ transaction 回滚。Authoring LLM 是受信代码，拥有正式数据库完整
 排队的 process_url 退回调用端；仅已经开始的调用继续。waiting 时 admission/render 可用旧版本，
 modifying 时 admission 默认允许，render 由调用端返回维护响应。process_url 和定时任务在这两个阶段都不开始新执行。
 
-生成、验证和审核期间由 job 阶段派生 modifying，服务重启后仍可恢复阻塞。
+生成、验证和发布期间由 job 阶段派生 modifying，服务重启后仍可恢复阻塞。
 取消先进入 cancelling，进程退出后才写 cancelled、清理 workspace 并释放 drain。
 原 package 的运行故障暂停仅由成功修复发布或明确 resume 解除；拒绝、失败、取消都不清除此事实。
 
-## 人工动作
+## 自动发布与取消
 
-审核请求同时绑定 `awaiting_review`、`expected_candidate_commit_oid` 和 `expected_review_epoch`；review epoch
-使用当前 claim epoch。即使两个审核轮复用相同 commit，旧请求也不能命中新一轮。
-
-| 动作 | 结果 |
-|---|---|
-| Request changes | 保存修改意见并回到 generating；新候选须重新完整验证和审核，drain 保留 |
-| Reject | job 进入 rejected；已有 current 保留，未解决运行故障继续等待，无 current 的新包不可用 |
-| Accept | 进入 publishing，冻结原 current/apex binding，按已审核 commit 激活 |
-| Cancel | 停止当前生成并等待退出，再结算取消和释放 drain；publishing 阶段拒绝取消 |
+验证成功后，宿主核对 claim epoch、候选 commit 和任务阶段，冻结当前版本和主域归属，直接进入 `publishing`。
+后台使用独立发布名额执行正式 `prepare`。发布事务提交后新版本才生效。
+附加主域可从其他包迁入。发布时逐项复核，跳过已变更或不可绑定的项并记录原因。
+发布前可取消正在执行的任务。进入 `publishing` 后拒绝取消。取消失败任务会清理工作区并保留历次失败记录。同包或同主域的新任务取得写入权后也会自动取消旧失败任务。
+恢复和发布均要核对原始版本，避免过期候选覆盖新版本。详见[任务与业务结果](llm-job-scheduling.md#任务与业务结果)。
 
 失败与取消也保留原 current，结束对应 writer，但不解除 `runtime_paused`。
-运行故障只有已审核修复 activation 或 LLM 明确的原版继续决定才能解除，见[运行错误处置](site-ai-package-runtime-contract.md#运行错误处置)。
+运行故障只有修复版本发布成功 或 LLM 明确的原版继续决定才能解除，见[运行错误处置](site-ai-package-runtime-contract.md#运行错误处置)。
 新建但未激活的 package 行保持 unavailable，之后按引用检查删除；
-ID 不复用。GLOBAL_NOTES 的 AUTO/MANUAL 更新独立于以上审核，见[运维指南](operator-console.md)。
+ID 不复用。GLOBAL_NOTES 的 AUTO/MANUAL 更新独立于脚本发布，见[运维指南](operator-console.md)。
 
 ## Prompt 与请求审计
 
@@ -93,7 +81,7 @@ Authoring 会话目录区分恢复输入和真正交给适配器的请求：
 
 ## 激活事务
 
-Accept 后依次完成：
+后台领取发布任务后执行以下步骤。
 
 1. 保持 shared drain，准备 exact commit 的 revision ref 和源码 export。
 2. 读取可选 `frontend.json` 中必需的字符串 `name/static_root`，准备该 revision 的静态文件；不在激活时运行 build。
@@ -106,7 +94,7 @@ Accept 后依次完成：
 普通 live 调用采用 package COMMIT 后再由调用处结算 processing/schedule 的两个事务；上述 activation 是明确的原子发布例外。
 
 若 activation 的提交确认丢失，先等一次性进程退出，再锁定并读取该 job 的具体事实：已是同 commit 的 succeeded 时只清理，
-不重跑 prepare；仍是本轮 publishing 且可确认未提交时回到 generating，修复后重新验证和审核。无法读取或事实冲突时报告
+不重跑 prepare；仍是本轮 publishing 且可确认未提交时回到 generating，修复后重新验证并自动发布。无法读取或事实冲突时报告
 不确定结果，不能从文件存在性推断成功，也不建立通用 operation ledger。
 
 准备新 frontend 文件时仍保留原 current 文件，直到读取到确定的激活结果。明确回滚后清理未发布文件；确认成功后只保留
@@ -145,7 +133,7 @@ python3 -m aichiver maintain
 1. 读取权威数据库事实：非零 package 的 current commit、frontend registration，以及未结束 job 的 claim epoch 与 candidate commit。
 2. 清理已结束工作流的 workspace、失效 claim index 与其 job ref、崩溃遗留的 staging、确认不可达的源码导出和 frontend 文件。
    源码导出保留 current 和未完成 candidate；frontend 只保留仍有 registration 的 current，包括更新期间暂停执行的原 current，
-   以便 reject/cancel 后恢复。Package 0 的 deployment 文件由应用启动负责替换，维护命令跳过。
+   以便 失败或取消 后恢复。Package 0 的 deployment 文件由应用启动负责替换，维护命令跳过。
 3. 执行带 14 天 grace 的 cruft GC；current 与未完成 candidate 由 revision/job ref 保持可达。
 4. 打印 `status` 与 `cleaned` / `failed` 明细。存在 failed 时以 1 退出。
 

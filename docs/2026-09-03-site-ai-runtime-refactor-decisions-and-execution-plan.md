@@ -1698,7 +1698,7 @@ readiness 的未完成任务数量也已排除保留的四种终态。
 | frontend `npm run build` | TypeScript 与 Vite production build 通过 |
 | `python3 -m compileall -q src tests`、`git diff --check`、旧 symbol 搜索 | 通过；旧实现 symbol 和 Cell 内 ThreadPoolExecutor 零命中 |
 
-测试通过 `rtk proxy` 执行；PostgreSQL URL 只从 `.env.local` 载入，不写入报告。集成 fixture 创建并清理独立
+PostgreSQL URL 只从 `.env.local` 载入，不写入报告。集成 fixture 创建并清理独立
 `wa_test_<uuid>` 数据库。unit 和 integration 使用不同的 `/dev/shm` 临时根，真实 PostgreSQL 持久化路径未替换。
 四个 skip 均为固定要求 Codex CLI 0.148 的 native sandbox canary，与本机 CLI 版本不匹配；不计为通过。
 日志和 JUnit 分别位于 `/tmp/aichiver-refactor-behavior-{unit,integration}.{log,xml}`。
@@ -1756,7 +1756,7 @@ mean/p50/p95 为 **0.119/0.111/0.159 ms**，router 只 import 一次，PID、Cel
 `/tmp/aichiver-runtime-measurement-final.json`；以下是当时的复跑命令，临时脚本不保证仍存在：
 
 ```bash
-rtk proxy python3 /tmp/aichiver-runtime-measurement-final.py \
+python3 /tmp/aichiver-runtime-measurement-final.py \
   --project-root /root/python_project/aichiver \
   --output /tmp/aichiver-runtime-measurement-final.json
 ```
@@ -1785,7 +1785,7 @@ GLOBAL_NOTES）尚未产出。历史 disposable-worker 的可比性能基线、p
 加载 `.env.local` 中的测试数据库配置后执行：
 
 ```bash
-rtk proxy python3 -m pytest -q -ra --tb=short -o addopts= tests/integration/authoring/agents/codex/test_permission_profile.py
+python3 -m pytest -q -ra --tb=short -o addopts= tests/integration/authoring/agents/codex/test_permission_profile.py
 ```
 
 结果为 **4 passed，0 failed，0 skipped，3.43 秒**。覆盖真实 cgroup preflight、完整 DDL/DML 与 packfile range、
@@ -1819,8 +1819,8 @@ API app factory 支持显式注入 `Settings`，使离线 source snapshot 能读
 
 | 检查 | 结果 |
 |---|---|
-| `rtk proxy python3 -m pytest -ra --tb=short tests/unit tests/contract local_experiments/site_ai` | **2766 passed，0 failed，0 skipped，200.28 秒** |
-| `rtk proxy python3 -m pytest -ra --tb=short -m integration tests/integration` | **375 passed，0 failed，0 skipped，137.32 秒** |
+| `python3 -m pytest -ra --tb=short tests/unit tests/contract local_experiments/site_ai` | **2766 passed，0 failed，0 skipped，200.28 秒** |
+| `python3 -m pytest -ra --tb=short -m integration tests/integration` | **375 passed，0 failed，0 skipped，137.32 秒** |
 | 本轮相关 frontend 测试与 production build | 7 passed；TypeScript/Vite build 通过 |
 | Python compile、活动文档路径与 `git diff --check` | 通过；40 份变更 Markdown 的 144 个本地路径链接有效 |
 
@@ -1935,8 +1935,8 @@ Unicode 原文候选发现。公开 tokenizer 的四条编码对照及 Sudachi �
 完整门通过带 `__main__` 入口保护的本机脚本执行，以支持真实 forkserver 子进程；集成配置仅载入测试进程，不输出凭据：
 
 ```bash
-rtk proxy python3 /tmp/aichiver-term-stream-check.py unit
-rtk proxy python3 /tmp/aichiver-term-stream-check.py integration
+python3 /tmp/aichiver-term-stream-check.py unit
+python3 /tmp/aichiver-term-stream-check.py integration
 ```
 
 PostgreSQL 使用真实隔离 `wa_test_<uuid>` fixture，包含 fresh schema、并发、SAVEPOINT/根事务、过期和审核路径。

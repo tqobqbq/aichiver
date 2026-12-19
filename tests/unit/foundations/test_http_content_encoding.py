@@ -14,7 +14,7 @@ from aichiver.http_content_type import (
     split_response_content_type_identity,
 )
 from site_package_sdk import (
-    DefaultSiteScript, FetchedResponse, ProcessUrlRequest, ProcessUrlResult,
+    DefaultSiteScript, FetchedResponse, HttpResult, ProcessUrlRequest, ProcessUrlResult,
 )
 from aichiver.crawl.analysis import process_page
 from tests.helpers.sdk_host import sdk_call
@@ -121,7 +121,7 @@ def test_invalid_encoding_preserves_raw_archive_and_stops_before_learning():
     from site_package_sdk import ArchiveStoreResult, CaptureRef
     receipts = []
     with sdk_call({
-        "http.get": lambda *args, **kwargs: response,
+        "http.request": lambda request: HttpResult(response),
         "urls.stage_fetch_observation": lambda value: None,
         "archive.store": lambda *args, **kwargs: ArchiveStoreResult(CaptureRef("get", 123), True),
         "archive.stage_failure": lambda request, **kwargs: receipts.append((request, kwargs)),
@@ -137,7 +137,7 @@ def test_invalid_encoding_preserves_raw_archive_and_stops_before_learning():
     assert evidence["response"] is response and response.body == b"<!DOCTYPE html>"
     assert evidence["error_kind"] == "content_decoding_error"
     assert "invalid HTTP gzip entity" in evidence["error_message"]
-    assert host.names() == ["http.get", "urls.stage_fetch_observation", "archive.store", "archive.stage_failure"]
+    assert host.names() == ["http.request", "urls.stage_fetch_observation", "archive.store", "archive.stage_failure"]
 
 
 def test_browser_or_synthetic_unencoded_body_ignores_server_encoding_header():

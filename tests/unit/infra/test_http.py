@@ -1,21 +1,20 @@
 from __future__ import annotations
 
+import gzip
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime
-import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
-from threading import Barrier, Event
-import time
+from threading import Barrier, Event, Thread
 from types import SimpleNamespace
 
-import httpx
 import brotli
+import httpx
 import pytest
 
 from aichiver.capture.politeness.contracts import RateLimitDeferred
-from aichiver.infra.http import DirectHttpClient
+from aichiver.infra.http import DirectHttpClient, request_delay_seconds
 from aichiver.packages.cell import RunCancellation
 from aichiver.packages.contracts import PackageCallCancelled
 
@@ -300,6 +299,106 @@ def quota_clock(monkeypatch):
     return clock
 
 
+@pytest.mark.parametrize(("fraction", "expected"), [(0, 15), (0.5, 6.2893), (1, 3)])
+def test_bounded_power_law_delay(monkeypatch, fraction, expected):
+    monkeypatch.setattr("aichiver.infra.http.random.uniform", lambda a, b: a + (b - a) * fraction)
+    delay = request_delay_seconds()
+    assert 3 <= delay <= 15
+    assert delay == pytest.approx(expected, abs=0.0001)
+
+
+def test_delay_precedes_every_reservation_and_preserves_package_headers(quota_clock):
+    sent, charged = [], []
+    gaps = iter((3, 5, 7))
+
+    def respond(request):
+        sent.append((quota_clock.now, request.headers, request.extensions["timeout"]["read"]))
+        quota_clock.now += 0.25
+        return httpx.Response(200, stream=httpx.ByteStream(b"ok"))
+
+    def reserve(url):
+        charged.append(quota_clock.now)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as raw:
+        client = DirectHttpClient(raw, request_delay=lambda: next(gaps))
+        with client.operation(None, reserve_request=reserve):
+            client.get("https://a.example.org/page")
+            client.get("https://b.example.org/page")
+        with client.operation(_cancellation(deadline=120), reserve_request=reserve, wait_for_quota=False):
+            response = client.post("https://b.example.org/post", body=b"data", headers={
+                "user-AGENT": "SiteArchive/2", "ACCEPT": "application/json",
+                "Accept-Language": "ja", "accept-Encoding": "identity",
+            })
+    assert charged == pytest.approx([103, 108.25, 115.5])
+    assert [row[0] for row in sent] == charged
+    assert sent[0][1]["user-agent"].startswith("Aichiver/")
+    assert "text/html" in sent[0][1]["accept"]
+    for key, value in [("user-agent", "SiteArchive/2"), ("accept", "application/json"),
+                       ("accept-language", "ja"), ("accept-encoding", "identity")]:
+        assert sent[2][1].get_list(key) == [value]
+    assert sent[2][2] == pytest.approx(4.5)
+    assert response.elapsed_ns == 250_000_000
+
+
+def test_per_call_delay_and_redirect_options_do_not_change_the_next_request(quota_clock):
+    sent, charged = [], []
+
+    def respond(request):
+        sent.append((request.url.host, request.headers.get("authorization")))
+        if request.url.host == "example.org":
+            return httpx.Response(302, headers={"Location": "https://other.example/file"},
+                                  stream=httpx.ByteStream(b""))
+        return httpx.Response(200, stream=httpx.ByteStream(b"ok"))
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(respond), follow_redirects=True) as raw,
+        DirectHttpClient(raw, request_delay=lambda: 5).operation(
+            None, reserve_request=lambda url: charged.append((url, quota_clock.now)),
+        ) as client,
+    ):
+        url = "https://example.org/"
+        first = client.request("HEAD", url, follow_redirects=False, delay_seconds=21)
+        second = client.get(url, auth=("user", "pwd"))
+    assert first.original.status_code == 302 and second.status_code == 200
+    assert charged == [(url, 121), (url, 126)]
+    assert [host for host, _ in sent] == ["example.org", "example.org", "other.example"]
+    assert sent[1][1].startswith("Basic ") and sent[2][1] is None
+
+
+@pytest.mark.parametrize("delay", [-1, float("inf"), float("nan")])
+def test_invalid_delay_cannot_send_or_charge(delay):
+    def forbidden(*args):
+        pytest.fail("invalid options must be rejected before reservation or send")
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(forbidden)) as raw,
+        DirectHttpClient(raw).operation(None, reserve_request=forbidden) as client,
+        pytest.raises(ValueError, match="delay_seconds"),
+    ):
+        client.request("GET", "https://example.org/", delay_seconds=delay)
+
+
+def test_cancel_or_defer_before_quota_reservation(quota_clock):
+    signal = Event()
+    sent, charged = [], []
+    with httpx.Client(transport=httpx.MockTransport(sent.append)) as raw:
+        client = DirectHttpClient(raw, request_delay=lambda: 7)
+        with (
+            client.operation(_cancellation(deadline=106), reserve_request=charged.append),
+            pytest.raises(RateLimitDeferred) as failure,
+        ):
+            client.get("https://example.org/1")
+        assert failure.value.retry_after_seconds == 7
+        assert quota_clock.now == 100
+        quota_clock.on_sleep = signal.set
+        with (
+            client.operation(_cancellation(signal=signal), reserve_request=charged.append),
+            pytest.raises(PackageCallCancelled),
+        ):
+            client.get("https://example.org/2")
+    assert not charged and not sent
+
+
 def test_transfer_timing_includes_redirect_and_stream_but_excludes_quota_wait(
     monkeypatch, quota_clock,
 ) -> None:
@@ -319,7 +418,8 @@ def test_transfer_timing_includes_redirect_and_stream_but_excludes_quota_wait(
         return httpx.Response(200, stream=Body())
 
     with httpx.Client(transport=httpx.MockTransport(respond), follow_redirects=True) as raw:
-        direct = DirectHttpClient(raw)
+        delays = iter([3.0])
+        direct = DirectHttpClient(raw, request_delay=lambda: next(delays))
         with direct.operation(
             _cancellation(deadline=120), reserve_request=lambda _url: next(reservations),
         ):
@@ -327,7 +427,7 @@ def test_transfer_timing_includes_redirect_and_stream_but_excludes_quota_wait(
 
     assert response.body == b"response"
     assert response.final_url == "https://example.com/final"
-    assert quota_clock.now == pytest.approx(106.0)
+    assert quota_clock.now == pytest.approx(109.0)
     assert response.finished_at == finished_at
     assert response.elapsed_ns == 1_000_000_000
 

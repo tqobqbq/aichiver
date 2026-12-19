@@ -122,6 +122,12 @@ class _TextViews:
         self.html_language: str | None = None
         self.metadata: dict[str, str] = {}
         self.region_counts = dict.fromkeys(_REGION_TAGS, 0)
+        self.main_depth = 0
+        self.nav_depth = 0
+        self.nav_marker_index: int | None = None
+        self.nav_stack: list[bool] = []
+        self.anchor_stack: list[bool] = []
+        self.anchor_parts: list[str] | None = None
 
     def enter(self, node: Node) -> None:
         tag = node.tag
@@ -143,10 +149,33 @@ class _TextViews:
                 self.noise_parts = []
             self.signal_skip_depth += 1
         if self.collect_text and not self.readable_skip_depth:
+            if tag in {"main", "article"}:
+                self.main_depth += 1
+            if tag in _LANDMARK_TAGS:
+                is_nav = tag != "header" or self.main_depth == 0
+                self.nav_stack.append(is_nav)
+                if is_nav:
+                    if self.nav_depth == 0:
+                        self.nav_marker_index = len(self.label_parts)
+                        self.label_parts.append("\n[NAV]\n")
+                    self.nav_depth += 1
             if tag in _LABEL_BLOCK_TAGS:
-                self.label_parts.append("\n")
-            if tag == "a" and _navigable_anchor(node):
-                self.label_parts.append("<a>")
+                if self.anchor_parts is not None:
+                    self.anchor_parts.append(" ")
+                else:
+                    self.label_parts.append("\n")
+            if tag == "a":
+                opened = _navigable_anchor(node) and self.anchor_parts is None
+                self.anchor_stack.append(opened)
+                if opened:
+                    self.anchor_parts = []
+            elif tag == "img":
+                alt = " ".join((node.attributes.get("alt") or "").split())
+                if alt:
+                    if self.anchor_parts is not None:
+                        self.anchor_parts.append(alt)
+                    else:
+                        self.label_parts.append(alt)
         if not self.signal_skip_depth:
             if tag in _HEADING_TAGS:
                 self.heading_stack.append([])
@@ -171,10 +200,25 @@ class _TextViews:
                     self.content_blocks.append(text)
                     self.paragraph_count += tag in _PARAGRAPH_TAGS
         if self.collect_text and not self.readable_skip_depth:
-            if tag == "a" and _navigable_anchor(node):
-                self.label_parts.append("</a>")
-            if tag in _LABEL_BLOCK_TAGS:
+            if tag == "a" and self.anchor_stack:
+                if self.anchor_stack.pop():
+                    anchor_text = _joined_text(self.anchor_parts or [])
+                    self.anchor_parts = None
+                    if anchor_text:
+                        self.label_parts.append(f"<a>{anchor_text}</a>")
+            if tag in _LABEL_BLOCK_TAGS and self.anchor_parts is None:
                 self.label_parts.append("\n")
+            if tag in _LANDMARK_TAGS and self.nav_stack:
+                if self.nav_stack.pop():
+                    self.nav_depth -= 1
+                    if self.nav_depth == 0 and self.nav_marker_index is not None:
+                        if any(part.strip() for part in self.label_parts[self.nav_marker_index + 1:]):
+                            self.label_parts.append("\n[/NAV]\n")
+                        else:
+                            del self.label_parts[self.nav_marker_index:]
+                        self.nav_marker_index = None
+            if tag in {"main", "article"} and self.main_depth > 0:
+                self.main_depth -= 1
         if tag in _SKIP_TAGS:
             self.readable_skip_depth -= 1
         if tag == "title":
@@ -188,7 +232,10 @@ class _TextViews:
             self.title_parts.append(text)
         if self.collect_text and not self.readable_skip_depth:
             self.readable_parts.append(text)
-            self.label_parts.append(text)
+            if self.anchor_parts is not None:
+                self.anchor_parts.append(text)
+            else:
+                self.label_parts.append(text)
         if self.signal_skip_depth:
             if self.noise_parts is not None:
                 self.noise_parts.append(text)
@@ -219,8 +266,15 @@ class _TextViews:
             line for part in " ".join(self.label_parts).splitlines()
             if (line := " ".join(part.split()))
         )
-        if self.collect_text and title:
-            label = f"Title: {title}\n{label}"
+        if self.collect_text:
+            header_lines: list[str] = []
+            if title:
+                header_lines.append(f"Title: {title}")
+            if description := self.metadata.get("description"):
+                header_lines.append(f"Description: {description}")
+            if header_lines:
+                prefix = "\n".join(header_lines)
+                label = f"{prefix}\n{label}" if label else prefix
         return _joined_text(self.readable_parts), label, signal
 
     def record_meta(self, attrs: dict[str, str | None]) -> None:

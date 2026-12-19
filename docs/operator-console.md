@@ -22,7 +22,7 @@
 | `/crawl` | Crawl | 手工抓取与回执、frontier retry/suppress、domain、黑名单解除和 crawl plan 管理 |
 | `/site-ai` | Site AI | Apex binding、jobs、candidate 审核、package files、authoring policy 与 GLOBAL_NOTES 审核 |
 | `/review` | Review | 页面主题审核、术语候选和 durable learning 状态 |
-| `/llm` | LLM 配置 | CLI 命令模板、可复用配置、各场景候选顺序与生成类场景的会话/审核策略 |
+| `/llm` | LLM 配置 | CLI 命令模板、可复用配置、各场景候选顺序与重试策略，以及 migagent 的 Agent 任务与尝试记录 |
 
 ## 读取、刷新与交互
 
@@ -46,7 +46,7 @@ Overview 的 runtime 来自唯一 AppResources；authoring preflight 不可用�
 Learning 面板显示实际模型状态、标注采样及首抓准入统计。模型参数由版本化 policy 加载。
 
 初次读取失败显示错误与 Retry。后台读取失败保留缓存内容和未保存草稿，同时明确提示正在显示旧数据；缓存为空也会显示失败提示。
-记录表格的 Retry 重读当前页；后台刷新失败保留该页缓存。源码和对话仍使用独立的 Load more，追加失败不会清空已加载条目。
+记录表格的 Retry 重读当前页；后台刷新失败保留该页缓存。源码仍使用独立的 Load more，追加失败不会清空已加载条目。
 422 校验数组显示字段路径和错误说明，不回显其中的提交值或校验上下文。错误通知保留到手动关闭，成功通知六秒后关闭。
 
 侧栏换页更新标题、回到页面顶部并将焦点移到 h1；初次加载、重定向和浏览器前进/后退不强制移动焦点。
@@ -94,7 +94,7 @@ Apex、Full domain、Frontier URL、归档 URL、Capture、Authoring job、Packa
 搜索提交到后端，默认 Exact match。ID 使用主键等值查询；完整域名按规范化 apex/subdomain 匹配；
 完整 URL 使用域名、scheme、path digest 与 path 匹配，复用现有唯一索引。Package 还支持已注册前端名。
 Contains 显式执行不区分大小写的字面子串匹配，`%`、`_` 不作为通配符；这种模式可能扫描更多行。
-Job 可按任务、apex、package 或 conversation 查找，并独立按状态筛选；查询范围涵盖服务端记录。
+Job 可按任务、apex 或 package 查找，并独立按状态筛选；查询范围涵盖服务端记录。
 
 连续翻页在上一页缓存可用时传递 next_cursor；直接跳页使用 `offset=(page-1)*limit`，数据库仅返回目标页及一条 lookahead。
 GET/POST 混合列表使用统一的 ID 与 kind 游标位置，跳页后的下一页也从该位置继续。
@@ -180,20 +180,20 @@ transport failure 才是 fetch error。成功事实写在 package root transacti
 deferred 或超时宽限期收到失败观察时只结算 fetch facts。请求校验、quota 失败或普通取消不会被推断为 transport failure。
 自建 HTTP client、其他 URL、POST 或 browser 调用不会自动产生同样的观察，详见[Runtime 合同](site-ai-package-runtime-contract.md)。
 
-## Site AI 与审核
+## Site AI 与自动发布
 
 `/llm` 嵌入 migagent 的面板，可编辑 provider profile、场景策略与调用点覆盖，预览有效模型和命令，并查询上游容量与运行记录。
-每个场景保存有序 profile、会话方式和重试策略。模型调用通过共享 Runner 执行，按当前策略处理回退、限流、超时和取消。审核场景另存自动返修上限及达到上限时的宿主动作。
-实验通过 `GET /api/site-ai/llm-config/api/config/export` 导出完整 `configuration` 和 `scene_extras`，将该 JSON 原样 `PUT /api/site-ai/llm-config/api/config`，然后再次导出核对。快照包含 profile、调用点覆盖、并发、上游、场景和宿主审核策略。
+aichiver 不再提供自己的 LLM 对话面板，也不接受人工提交调用点结果；继续对话只作为 migagent「Agent 任务与尝试」记录面板的内置功能存在。
+每个场景保存有序 profile 和重试策略。脚本和页面标注分别由 migagent Runner 执行，共享并发额度和运行记录。
+在任务记录中停止脚本调用会同时取消所属包工作流；停止一条页面标注只影响所选调用。脚本调用等待重试时，可以修改本次的 profile、模型或推理强度，也可以点击「立即重试」。操作会唤醒 PostgreSQL 业务队列，重新派发同一 run ID，继续应用当前并发额度和上游限流。失败的包任务从工作流入口恢复，已取消的任务不能恢复。
+站点选择通过提示词约定只读，保留 shell 证据工具，并采用 migagent 的默认 CLI 权限。页面标注使用 `tool_free`。
+实验通过 `GET /api/site-ai/llm-config/api/config/export` 导出完整 `configuration` 和 `scene_extras`，将该 JSON 原样 `PUT /api/site-ai/llm-config/api/config`，然后再次导出核对。快照包含 profile、调用点覆盖、并发、上游和场景策略。
 
-生成和修复场景分别配置新会话或 resume。初始生成续接站点选择；普通返修续接候选的生成会话；新建手动修复和运行诊断
-续接当前发布版本对应的最近生成/修复会话。会话选项只决定首次进入本流程时是否承接前一流程；本流程内的重试与候选切换统一优先续接当前会话。
-CLI 命令或其额外参数改变、跨 CLI 或没有历史时，新建会话并保留代码与任务上下文。
-每类生成/修复另选人工审核、LLM 审核或不审核。LLM 审核使用独立场景配置，只读审核已验证的 exact commit，
-输出 accept/modify/reject。modify 自动返修、重新验证并重审，整个自动循环沿用最初选择的审核场景规则。
-最多自动返修轮数及达到上限后转人工或停止均可配置；轮数持久化，重启不重置。
-不审核会在 exact-commit validation 通过后进入 publishing，activation prepare 继续执行。
-候选声明从其他生成包迁移主域时，任何场景都转人工审核。LLM 名额按严格优先级分配：运行故障修复（Package 0 最先）、
+所有场景（含各类修复）每次业务调用都新建 LLM 会话，不续接站点选择、之前生成或其他任务的会话；场景会话方式固定为 new，
+保存 resume 会被校验拒绝。同一次 migagent 调用被中断后的续跑由 migagent 自身的 run 检查点负责。
+所有业务场景都禁止使用 `human` profile。站点选择可跳过。
+生成与修复提交的候选通过最终验证后直接进入发布阶段，包括需要从其他生成包迁入主域的候选。
+LLM 名额按严格优先级分配：运行故障修复（Package 0 最先）、
 已有候选的返修与人工修复、Discovery、新生成；同级按任务 ID。
 
 页面显示 apex 当前绑定、由 job 派生的 pending/waiting，以及统一 route_state。Domain 列表直接提供
@@ -201,34 +201,21 @@ CLI 命令或其额外参数改变、跨 CLI 或没有历史时，新建会话�
 package 展示 ready / waiting / modifying / unavailable、runtime_paused、has_writer、current revision 与引用数。
 运行故障暂停属于整个包；有无域名参数的调度都读取相同状态。故障暂停且没有 writer 时仍允许人工发起修复。
 任务详情提供 runtime_error 和 resolution；Discovery 的选择理由、拒绝或失败原因在临时目录清理后仍可读取。
-候选声明附加主域绑定时，审核页逐项列出主域及其提交时所属的 package（新主域、package 0 或待迁移的生成包）；
+候选声明附加主域绑定时，任务详情逐项列出主域及其提交时所属的 package（新主域、package 0 或待迁移的生成包）；
 发布时逐项核对，归属已变的项跳过并写入 resolution。
-失败的 Discovery 可通过重新排队按钮继续。有目标 package 的可恢复 provider 错误或超时耗尽重试后保留候选工作区，
-通过 resume 继续同一任务；保留原始任务、会话与已计费用，使用最新配置的新调用时限。界面根据服务端的
-`allowed_actions`、`review_owner` 与 `resumable` 展示操作，不仅凭状态字符串猜测是否可审核或恢复。package 0 可以原位修复，不允许删除。
+失败的 Discovery 可以重新排队。其他失败任务可选择重启或取消。重启会复用保留的工作区或重新准备代码。
+验证或正式激活遇宿主故障时，重启会重新验证原候选提交。成功后仍由原发布流程切换版本和路由。
+取消会删除工作区，保留历次执行记录。同包或同主域的新任务成功接管时也会取消旧失败任务。
+界面根据服务端的 `allowed_actions` 和 `resumable` 展示操作。package 0 可以原位修复，不允许删除。
 
 排队等待与修改阶段见[发布流程](rollout.md)。只有已经开始的业务调用继续；排队调用退回，
 取消任务先等待生成进程退出再释放阻塞。重启按持久 job 阶段恢复，不依赖另一份 inactive 标志。
 
-`review_owner=automatic` 时由 LLM 独占审核，页面显示审核中且只提供 Cancel，不提供 Accept、Reject 或 Request changes；
-此时人工 review 请求立即返回 409。只有审核权转为 `human`（例如自动返修达到上限后按策略转人工）才开放人工审核。
-人工审核浏览同一个已验证 commit 的 diff、files 和结果，请求同时携带 candidate commit 与 review epoch。
-
-待审核任务的「候选前端与试运行」支持启动可交互的候选前端。宿主对包含 PostgreSQL、归档、
-package 资源和源码仓库的同一个 Btrfs 子卷创建原子可写快照，在独立 PostgreSQL 与运行进程中执行 `prepare → trial`。
-未变化的数据块共享，分支不再执行整库导出恢复或全量文件复制。正式环境的后续写入不自动同步到分支。
-部署与容量管理见 [writable-snapshots.md](writable-snapshots.md)。
-这次试运行的业务 SQL 提交到副本，页面可以查询和修改试运行结果；正式数据库、路由和学习状态不变。
-审核前的常规宿主验证仍然回滚业务 SQL，审核通过后的正式发布仍只执行 `prepare`。
-
-审核页显示本次试运行的阶段、SDK 调用、耗时、错误位置，并提供内嵌页面与新标签页入口。
-预览地址走现有控制台端口；候选脚本的前端 API 代理到该副本，页面采用独立浏览器 origin，不能调用正式控制台 API。
-预览不启动后台爬取、LLM 或定时任务，但 `trial` 与前端动作可以按脚本逻辑访问真实源站。
-候选 commit / 审核 epoch 变化或审核结束后，旧预览立即不可访问，后台至迟 30 秒回收；
-30 分钟无访问、手动停止或服务重启也会释放副本；异常终止后根据持久化记录清理进程与子卷。
-审核页显示创建耗时、引用量、独占量与独占上限，不通过遍历全部归档计算空间。
-试运行报告与进程日志保留在 authoring audit 的 `review-previews/` 中。
-这是一轮新的快照试运行，不能把其结果冒充提交时的历史验证；源站内容变化或外部请求失败会独立显示。
+任务详情提供精确候选 commit 的 diff、文件、提交理由和宿主验证报告。
+最终验证在[独立可写快照](writable-snapshots.md)内导入脚本并执行 `prepare → trial`。业务 SQL 只提交到副本。
+进程日志和验证状态保留在 authoring audit 的 `candidate-validation/` 中。
+`publishing` 表示验证通过，等待或正在执行正式发布。后台自动运行正式 `prepare`，事务提交后切换线上版本。
+正式准备因脚本错误回滚时，候选返修后再次验证。同一提交重复出现相同激活错误时停止返修。发布阶段不能取消。
 
 diff 比较 exact Git 源码，仅读取变化对象；符号链接展示目标路径，子模块引用展示 commit OID，不读取子仓库。
 源码文件浏览和运行仍使用该 commit 的导出目录，因此 `export-ignore` / `export-subst` 只影响导出结果，不改变 Git diff 的内容。
@@ -240,28 +227,21 @@ package 路径不接收请求 commit，仍须核对各页 revision，避免将�
 文本和 diff 的字节长度在收到新响应时检查一次，不重新编码旧页；仍检查页连续性、进度、边界、重复文件路径和 diff base 一致性。
 源码分页由 offset、总量及本页文件数或 content_bytes 推导后续位置，不重复传递 has_more / next_offset。
 发布包源码的 Retry 先刷新 package 元数据，若 revision 已变则读取新版本，不反复重试过时版本；追加页 Retry 仍只重试该页。
-活跃任务（含自动审核）的快速轮询由任务列表统一负责；相同结果不触发域名、package 或 GLOBAL_NOTES 的关联刷新。
-选中任务的详情请求只提供 `runtime_error` 诊断，不覆盖列表中的状态、审核权或操作；它没有独立轮询，也不参加顶栏计时器，
-只在选择、任务事实变化或手动 Refresh 时重读。任务切换会清空上一任务的修改指令；任务从列表移除后不残留旧选择或诊断。
+活跃任务的快速轮询由任务列表统一负责；相同结果不触发域名、package 或 GLOBAL_NOTES 的关联刷新。
+选中任务的详情请求提供运行诊断和候选证据，不覆盖列表中的状态或操作；它没有独立轮询，也不参加顶栏计时器，
+只在选择、任务事实变化或手动 Refresh 时重读。任务从列表移除后不残留旧选择或诊断。
 这属于运维控制台，不影响生成 package 的 frontend 或归档网页。
 
-- Request changes：继续修改并重新完整验证，保持 drain；
-- Reject：保留原 current，清理 pending/waiting；已有 current 仅在没有运行故障暂停时恢复 active；
-- Accept：允许尚未加载完整 diff 时确认接受，界面明确提示未加载内容；进入 publishing，从该 commit 正式 prepare，并在同一事务发布 current/binding/job/frontend/periodic facts；
-- Cancel：停止生成并等待退出后结算；publishing 时不能取消。
+源码文件只读。若候选已变化，过时的读取请求返回 409。文件读取失败可以单独重试，不影响后台自动发布。
+任务失败或取消时，无 current 的新 package 保持不可用。可恢复失败保留工作区，具体事务处理见[发布流程](rollout.md)。
 
-过时请求返回 409。源码文件只读；修改必须形成 candidate commit 并重新验证。失败、拒绝或取消的新 package 若没有 current，
-保持 inactive；终态 job 保留，临时 refs/workspace 清理。详细 COMMIT 确认丢失处理以发布流程为准。
-候选 diff、文件列表和当前选中文件正文的读取、后台重读、追加页或内容拼接校验只要仍有错误，就展示对应错误并禁用 Accept；
-缓存内容仍可查看，但不能凭旧内容越过错误门槛。允许尚未加载完整 diff 的确认不等于允许忽略错误，也不放宽服务端的 commit/epoch 绑定与发布验证。
-
-运行错误会立即暂停站点并交给 LLM 诊断，失败、拒绝或取消不解除故障暂停。LLM 可提交修复供审核，或在未提交候选时
+运行错误会立即暂停站点并交给 LLM 诊断，失败、拒绝或取消不解除故障暂停。LLM 可提交修复供验证和发布，或在未提交候选时
 明确给出原版继续的依据；后者只恢复原 current，不发布候选修改。Package 0 的未知错误先累计，首次待处理错误满一小时后
 按批次诊断；收集期间继续运行，诊断 writer 开始后共享 Package 0 会 drain，影响其全部绑定站点。修复原位发布到同一 Package 0，
-沿用候选验证、审核和激活流程，不因一次错误自动建立专用 package。
+沿用候选验证和激活流程，不因一次错误自动建立专用 package。
 
 模型按支持的 authoring 流程编辑 candidate，由宿主提交 Git 和激活。Authoring LLM 同时拥有正式数据库完整 SQL；
-它在生成期间直接提交的 DDL/DML 不会被 Reject、Cancel 或 validation rollback 自动撤销。
+它在生成期间直接提交的 DDL/DML 不会被 取消或验证回滚 自动撤销。
 
 删除是同步操作，共用 drain。Package 0、current/pending apex 引用、enabled plan 或未完成 job 都会阻止删除。
 必须先解除引用；删除不会自动选择 replacement，也不会删除或推测 package 业务表。
@@ -274,7 +254,7 @@ thresholds 在 API 和数据库中为严格递增的正 32 位整数数组，界
 阈值触发的自动失败或拒绝也不返还已消耗次数。
 
 正式 GLOBAL_NOTES 是独立的共享文件：AUTO 在每 turn 结束后直接原子更新，随后验证或 provider 失败不会撤销；
-MANUAL 展示独立 diff，由 Approve notes 或 Reject notes 决定。Package Accept 不隐式接受 notes。
+MANUAL 展示独立 diff，由 Approve notes 或 Reject notes 决定。脚本发布 不隐式接受 notes。
 不使用旧 proposal topic、manifest digest 或 promotion 流程。GLOBAL_NOTES 不另设无条件快速轮询；任务事实变化、顶栏刷新、
 审核操作和 revision 冲突会触发重读，Approve/Reject 保留 `expected_revision` 冲突检查。
 
@@ -288,7 +268,9 @@ MANUAL 展示独立 diff，由 Approve notes 或 Reject notes 决定。Package A
 
 同一 Review 页面内切换标签页保留 Blind、已审核 URL 集合、当前选择、batch cursor 与进行中的操作；
 非当前视图仍卸载，不把视图切换当作重新开始一轮审核。
-审核队列只返回每项的 `url_id` 与 `url`，不在列表中重复传输正文和预测。当前卡片通过
+默认审核队列只返回每项的 `url_id` 与 `url`。选择 Strongest first 或 Useful links first 后，
+队列用 `predictions=1` 请求当前窗口的强相关、发现概率，浏览器按选定概率对已加载候选降序排列。
+分页仍按持久化分数和 URL ID 前进。盲审关闭模型排序和预测显示。当前卡片通过
 `/api/topic-review/labels/{url_id}` 读取标签、capture 证据与预测，与 Current Label 共用同一详情缓存，只预取下一条。
 队列与详情不随顶栏的 30 秒计时器重读；手动 Refresh、Retry、标注、LLM batch 和 409 仍会刷新相应事实。
 人工保存成功后只更新提交时 URL 的标签缓存并立即释放按钮，关联队列在后台更新；刷新完成前其他条目可能短暂保留旧分数，
@@ -297,16 +279,23 @@ MANUAL 展示独立 diff，由 Approve notes 或 Reject notes 决定。Package A
 页面审核从最新完整 GET capture 的正文/DOM 生成有界 FeatureVector，浏览器不能替换训练 X。
 direct 的 `strong/weak/irrelevant` 与 discovery 判断按 URL 保存当前标签。队列卡片上的 `abstain + unknown` 是纯前端跳过：
 不发送标签 POST、不写标签或更新状态，但仍把该 URL 选入 Current Label。Current Label 中这个组合也是 no-op，保存按钮禁用。
-direct 为 abstain、discovery 已知时仍保存 discovery 标签，direct 不作为页面训练目标。训练特征在当次反馈中消费。
+手动与自动标注共用 `page-label-rubric-v7`。实质性内容算强相关。正文、评论、比较、目录、标签或推荐中仅提及作品名，
+或链接文字和上下文可明确指认作品，都算弱相关。排除全站通用导航，`[NAV]` 只提示区块位置。
+只有同名或宽泛类型词时应核实指向，证据不足可弃权。链接发现价值单独判断，通用菜单仍可能提供有用入口。
+direct 为 abstain 且 discovery 已知时仅训练发现目标。discovery 为 unknown 时仍学习有效的直接判断。
 每次标注的完整输入、模型配置、尝试、原始响应、结构化输出与用量由 migagent 保存，在 `/llm` 的运行记录中按 run ID 查看。
+在面板停止一条人工批量标注后，同批其余页面继续处理。批次响应的 `cancelled_count` 和页面上的 cancelled 数量显示本批已取消的页数。
 package store 的 `label-usage.jsonl` 记录 request、Capture、run ID、训练资格及最终处置，通过 `/api/topic-review/llm-labels/usage` 分页导出。
 在调用前跳过的页面，其 run ID 为 null。实验按 run ID 关联两份证据；标注重试使用新会话。
 截断文本不能证明全页不相关或无有用链接，相应负判断降为 abstain/unknown；保留原始判断但不把它当作训练真值。
 实验需在清空运行目录前把日志和关联 Capture 证据归档到该轮实验目录，历史审计不自动进入下一轮训练。
 当前 Capture 已有人工标签时，晚到或复用的 LLM 结果在锁内丢弃并记为 `human_label_current`，不能覆盖这次人工判断；
-新 Capture 的有效 LLM 标签仍可替换旧标签。有效分类随提交进入在线学习，不追溯撤销旧梯度。当前标签给 URL 的调度 score 使用 strong=1、weak=0.4、irrelevant=0；训练页面相关概率时 strong 和 weak 均作正例。仅 discovery 标签时保留既有 score。
+新 Capture 的有效 LLM 标签仍可替换旧标签。数据库提交后才更新模型。在模型保留的最近 4,000 个训练样本中，
+同一 Capture 的改标会替换原样本并重新拟合受影响的目标。新 Capture 单独计入训练。
+当前标签给 URL 的调度 score 使用 strong=1、weak=0.4、irrelevant=0。训练页面相关概率时 strong 和 weak 均作正例。仅 discovery 标签时保留既有 score。
 
-卡片提供 readable text、DOM evidence、关键词、页面预测和当前分数。Blind mode 保留原始内容证据，隐藏已有判断及预测提示。
+卡片预览标注文本的前 12,000 个字符，保留链接文字和可能的导航区块标记。没有标注文本时使用归一化正文。
+字符数、词数和关键词统计沿用模型的正文输入。Blind mode 保留文本与 DOM 证据，隐藏关键词分数、已有判断及预测提示。
 详情首次读取尚未完成或最近一次读取失败时，所有标注操作与快捷键禁用，即使仍可查看缓存也不例外；成功读取但证据不完整时，只允许队列上的本地 abstain 跳过。
 队列快捷键为 `1/S` strong、`2/W` weak、`3/I` irrelevant、`4/A` abstain；保存中、带修饰键或长按重复事件时不生效。
 焦点位于 input、textarea、contenteditable 或任何 select 时也不触发快捷键，避免原生下拉选择或 Current Label 编辑误写队列标签。
@@ -331,12 +320,13 @@ Learning Status 读取服务已加载的 policy、各 head 持久 checkpoint hea
 
 审核页的 Run LLM batch 手动调用 `/api/topic-review/llm-labels/batch`，每批最多检查 25 个尚无标签的候选。
 同一服务已有 batch 运行时，新 batch 请求返回 409；批内某页的 Capture 在模型返回前变化时只跳过该页，继续处理其他候选。
-页面分别显示六类结果：已保存、abstain、保留人工标签、缺少证据、超出输入上限、证据已变化。
+页面分别统计已保存、abstain、失败、主动取消、保留人工标签、缺少证据、超出输入上限和证据已变化。
 有后续候选时由 Continue LLM batch 携带 opaque cursor 继续，也可重置扫描。
 不会自动运行下一批。每个已保存标签独立提交，后续调用失败不撤销此前标签，页面会刷新已提交结果。
 
 AppResources 组装页面 provider，手动标注与自动标注分别读取对应场景的最新配置和候选顺序，复用同一 CLI 执行器与本机登录；
-没有可用 topic vocabulary 时不构造 provider，API 返回 503。模型失败或无效输出返回错误，不写成 irrelevant；
+没有可用 topic vocabulary 时不构造 provider，API 返回 503。手动批次和自动抽样都在场景重试耗尽后记录失败、取消该页任务并继续下一页。
+失败页不写训练标签，只计入失败数。主动取消单独计数。
 缺少证据时不调用模型。Term Candidates 主列表只显示有后续正负区分证据的词和人工决定；未达门槛的提案单独折叠。
 新词仅由有效正例标签提出，优先完整引用标题和完整词单元；发现当次不进入后续命中/曝光。
 自动候选要求后续正例命中至少2次，且提升度（后续正例命中率的Wilson下界除以参照样本命中率的Wilson上界）不低于100；无关标注不参与。
@@ -358,7 +348,7 @@ make local-readiness
 ```
 
 Frontend 未构建时先运行 build；replay iframe 失败时核对代理是否原样转发 Host、raw path 与 query；归档资源 404 时核对 Capture/Artifact。
-Site AI 审核 409 时刷新 job，核对审核权、candidate commit 与 review epoch 后重新决定；页面主题标注 409 时重新读取当前 Capture 证据，
+候选源码返回 409 时刷新任务并核对当前 commit。页面主题标注 409 时重新读取当前 Capture 证据，
 不能直接重放旧判断。Job 不推进时查看共享 coordinator/workflow 状态、authoring preflight、current commit、
 claim epoch 与 source export；不要依靠目录 mtime 猜测成功。
 

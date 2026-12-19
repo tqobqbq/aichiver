@@ -13,22 +13,15 @@ const PANEL_BASE_URL = '/api/site-ai/llm-config';
 
 export type { MigagentPanelHandle, MigagentPanelModule };
 
-export const conversationHref = (id?: number | null, packageId?: number | null) => {
-  const path = id == null ? '/llm/conversations' : `/llm/conversations/${id}`;
-  return packageId == null ? path : `${path}?package_id=${packageId}`;
-};
-
 export const defaultLoadLLMPanel = (baseUrl = PANEL_BASE_URL): Promise<MigagentPanelModule> =>
   import(/* @vite-ignore */ `${baseUrl}/panel.js`) as Promise<MigagentPanelModule>;
 
 export const LLMPage = ({
   baseUrl = PANEL_BASE_URL,
   loadPanel = defaultLoadLLMPanel,
-  loadConversationsPanel,
 }: {
   baseUrl?: string;
   loadPanel?: (baseUrl: string) => Promise<MigagentPanelModule>;
-  loadConversationsPanel?: (baseUrl: string) => Promise<MigagentPanelModule>;
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const handleRef = useRef<MigagentPanelHandle | null>(null);
@@ -57,7 +50,6 @@ export const LLMPage = ({
           ? mod.mount(element, {
               baseUrl,
               embedded: true,
-              initialTab: 'conversations',
               theme: themeRef.current,
               routeBase: '/llm',
               route: routeRef.current,
@@ -73,7 +65,6 @@ export const LLMPage = ({
                 void callbacksRef.current.queryClient.invalidateQueries({ queryKey: siteAiKeys.jobs });
                 void callbacksRef.current.queryClient.invalidateQueries({ queryKey: siteAiKeys.packages });
               },
-              ...(loadConversationsPanel ? { loadConversationsPanel } : {}),
             })
           : null,
       )
@@ -96,7 +87,7 @@ export const LLMPage = ({
       handleRef.current?.destroy?.();
       handleRef.current = null;
     };
-  }, [baseUrl, loadPanel, loadConversationsPanel]);
+  }, [baseUrl, loadPanel]);
 
   useEffect(() => {
     handleRef.current?.setRoute?.(route);

@@ -44,8 +44,8 @@ residual/mask 案例与修改前实现做差分：878 个返回值、322 个异�
 重跑函数探针（历史快照位于本机临时目录）：
 
 ```bash
-rtk proxy env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/tmp/aichiver-fifth-baseline/src timeout 30s python3 benchmarks/simplification_hot_paths.py --output /tmp/aichiver-fifth-before.json
-rtk proxy env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src timeout 30s python3 benchmarks/simplification_hot_paths.py --output /tmp/aichiver-fifth-after.json
+env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/tmp/aichiver-fifth-baseline/src timeout 30s python3 benchmarks/simplification_hot_paths.py --output /tmp/aichiver-fifth-before.json
+env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src timeout 30s python3 benchmarks/simplification_hot_paths.py --output /tmp/aichiver-fifth-after.json
 ```
 
 数据库收益通过 PostgreSQL 的真实执行验证：GET/POST 最新 Capture 均仅发出 **1 条 SQL**，
@@ -66,7 +66,7 @@ rtk proxy env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src timeout 30s python3 bench
 Python 完整回归命令：
 
 ```bash
-rtk proxy env -u PYTHONDONTWRITEBYTECODE PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 timeout 240s python3 -m pytest -o addopts='' --import-mode=importlib -q --tb=short -p no:cacheprovider tests/unit tests/contract
+env -u PYTHONDONTWRITEBYTECODE PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 timeout 240s python3 -m pytest -o addopts='' --import-mode=importlib -q --tb=short -p no:cacheprovider tests/unit tests/contract
 ```
 
 补充修复了实验冻结输入工具的既有导入错误：删除 `round_inputs.py` 对不存在的
@@ -78,7 +78,7 @@ Discovery 仍复用本轮绑定的 Prompt callable，模型、源码、数据与
 相关回归合计 **82 passed**（1.80 秒，包含前述 12 项）。两模块独立导入通过，没有调用真实模型或启动实际实验。
 
 ```bash
-rtk proxy env PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 timeout 90s python3 -m pytest -o addopts='' --import-mode=importlib -q --tb=short -p no:cacheprovider local_experiments/site_ai/test_round_inputs.py local_experiments/site_ai/test_server.py local_experiments/site_ai/pixiv/test_run_round.py tests/unit/authoring/test_service.py tests/unit/test_app.py tests/unit/packages/test_resources.py
+env PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 timeout 90s python3 -m pytest -o addopts='' --import-mode=importlib -q --tb=short -p no:cacheprovider local_experiments/site_ai/test_round_inputs.py local_experiments/site_ai/test_server.py local_experiments/site_ai/pixiv/test_run_round.py tests/unit/authoring/test_service.py tests/unit/test_app.py tests/unit/packages/test_resources.py
 ```
 
 ## 仍保留的机制和待决定项

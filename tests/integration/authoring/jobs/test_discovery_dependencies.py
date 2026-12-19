@@ -144,6 +144,48 @@ def test_catalog_lists_bound_hostnames_and_excludes_in_progress_or_paused_packag
     assert catalog.snapshot(1).packages == ()
 
 
+def test_keyword_search_joins_only_current_reusable_snapshot_sources(sessions, monkeypatch, tmp_path):
+    with sessions.begin() as db:
+        db.add_all(ApexDomain(id=n, apex_hostname=f"{n}published.test", site_ai_package_id=1)
+                   for n in range(10, 20))
+    export = tmp_path / "export"
+    export.mkdir()
+    exports = Mock()
+    exports.materialize.return_value = SimpleNamespace(source=export)
+    catalog = TargetCatalog(session_scope=sessions, exports=exports)
+    root = tmp_path / "snapshot"
+    root.mkdir()
+    catalog.materialize(root, job=SimpleNamespace(job_id=1, apex_domain_id=3), snapshot=catalog.snapshot(3))
+    monkeypatch.setenv("AICHIVER_DATABASE_URL", sessions.kw["bind"].url.render_as_string(hide_password=False))
+    monkeypatch.chdir(root)
+    monkeypatch.delenv("AICHIVER_DISCOVERY_ROOT", raising=False)
+
+    def search(**kwargs):
+        return tool._apexes_payload(query="PUBLISHED.test", limit=2, **kwargs)["items"]
+
+    # Authoring must ignore any catalog.json in its candidate.
+    assert "source" not in search()[0]
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AICHIVER_DISCOVERY_ROOT", str(root))
+    exact, related = search()
+    assert exact["apex_hostname"] == "published.test"
+    assert exact["source"] == related["source"] == "packages/1/"
+    assert exact["snapshot_binding_count"] == 11 and len(exact["snapshot_apexes"]) == 8
+    assert "snapshot_apexes" not in related
+    assert len(search(detail=True)[0]["snapshot_apexes"]) == 11
+    assert tool._apexes_payload(query="main", limit=1)["items"][0]["source"] is None
+
+    with sessions.begin() as db:
+        writer = AuthoringJobRepository(db).begin_repair(3, 1)
+    current = search()[0]
+    assert current["source"] is None and current["package_writer"]["job_id"] == writer.job_id
+    with sessions.begin() as db:
+        AuthoringJobRepository(db).finish(writer.job_id, state="cancelled")
+        db.get(SiteAiPackage, 1).current_commit_oid = "b" * 40
+    stale = search()[0]
+    assert stale["package_state"] == "ready" and stale["source"] is None
+
+
 def test_search_api_and_evidence_cli_expose_live_jobs_and_are_read_only(sessions, monkeypatch, capsys):
     with sessions() as db:
         store = AuthoringJobRepository(db)

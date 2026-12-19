@@ -29,7 +29,7 @@ from aichiver.url_identity import canonical_wire_url
 
 pytestmark = pytest.mark.integration
 
-FRONTIER = load_topic_learning_policy().frontier  # admit 0.998, trust 0.27, exploration 0.01
+FRONTIER = load_topic_learning_policy().frontier
 
 
 class _Registry:
@@ -332,6 +332,19 @@ def test_discovery_prunes_ordinary_parents_and_only_improves_rank_and_parent(dir
     assert urls.take_frontier_counts() == {"pruned": 2, "percentile": 1, "trusted": 1}
 
 
+def test_link_admission_uses_direct_probability_without_discovery_or_strength(direct_adapter_session: Session) -> None:
+    db = direct_adapter_session
+    _seed_default_package(db)
+    urls, _ = _direct_urls(db, learning=_Learning())
+    target = "https://example.com/child"
+    low = LearningPrediction(FRONTIER.trust_value / 2, 0.1, strong=0.0, discovery=1.0)
+    assert urls.submit_discovered((DiscoveredLinkReference(target, source=low),)).submissions[0].outcome == "rejected"
+    trusted = LearningPrediction(FRONTIER.trust_value, 0.1, strong=0.0, discovery=0.0)
+    assert trusted.expected_value < FRONTIER.trust_value
+    assert urls.submit_discovered((DiscoveredLinkReference(target, source=trusted),)).submissions[0].outcome == "inserted"
+    assert _state(db, target).frontier_rank == FRONTIER_RANK_TRUSTED
+
+
 def test_links_of_a_page_linked_from_a_trusted_page_get_one_free_hop(direct_adapter_session: Session) -> None:
     db = direct_adapter_session
     _seed_default_package(db)
@@ -383,8 +396,11 @@ def test_a_known_non_page_response_uses_its_own_bar(direct_adapter_session: Sess
     assert (state.admitted, state.best_parent_pct) == (False, 900)  # trusted, yet below the attachment bar
     urls.submit_discovered((_link("https://example.com/image", 0.01, 0.97),))
     db.refresh(state)
+    assert (state.admitted, state.best_parent_pct) == (False, 970)  # high percentile, untrusted parent
+    urls.submit_discovered((_link("https://example.com/image", 0.5, 0.97),))
+    db.refresh(state)
     assert (state.admitted, state.best_parent_pct) == (True, 970)
-    assert urls.take_frontier_counts() == {"non_page_rejected": 1, "non_page": 1}
+    assert urls.take_frontier_counts() == {"non_page_rejected": 2, "non_page": 1}
 
 
 def test_disabled_learning_admits_page_links_without_parent_evidence(direct_adapter_session: Session) -> None:

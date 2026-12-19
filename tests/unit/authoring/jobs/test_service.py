@@ -43,8 +43,7 @@ def test_blacklist_api_cancels_candidate_and_rebinds_without_altering_shared_pac
 
     env = workflow
     job = env.begin()
-    env.service.run_once(job.job_id)
-    assert env.job(job.job_id).state == "awaiting_review"
+    assert env.job(job.job_id).state == "queued"
     app = FastAPI()
     app.include_router(router)
     def session():
@@ -95,101 +94,59 @@ def test_refusal_reason_survives_cleanup_and_is_visible_in_console_payloads(work
         assert not route(db.get(ApexDomain, 1)).binding_pending
 
 
-def test_existing_authoring_drains_before_inactive_and_retains_boundary_until_reject(
+def test_existing_authoring_drains_before_inactive_and_retains_boundary_until_publication(
     workflow,
 ):
     env = workflow
     initial = env.begin()
     assert initial.state == "queued"
     env.service.run_once(initial.job_id)
-    review = env.job(initial.job_id)
-    assert review.state == "awaiting_review"
+    candidate = env.job(initial.job_id)
+    assert candidate.state == "publishing"
     assert env.runtime.events == [("drain", 1, "waiting")]
     assert env.runtime.blocked == {1}
-    assert env.lifecycle.validations[0].revision == review.candidate_commit_oid
+    assert env.lifecycle.validations[0].revision == candidate.candidate_commit_oid
     assert env.lifecycle.validations[0].source != env.generator.requests[0].workspace
-    result = env.service.reject(
-        review.job_id,
-        expected_commit_oid=review.candidate_commit_oid,
-        expected_review_epoch=review.claim_epoch,
-    )
-    assert result.state == "rejected"
+    env.service.run_once(initial.job_id)
+    assert env.job(initial.job_id).state == "succeeded"
     assert env.runtime.blocked == set()
     with env.sessions() as db:
         package = db.get(SiteAiPackage, 1)
-        assert (state(package) == "ready") and package.current_commit_oid == env.initial
+        assert (state(package) == "ready") and package.current_commit_oid == candidate.candidate_commit_oid
         apex = db.get(ApexDomain, 1)
         assert (
             not route(apex).binding_pending and route(apex).pending_package_id is None
         )
 
 
-def test_modify_reuses_drain_and_requires_new_exact_review(workflow):
-    env = workflow
-    job = env.begin()
-    env.service.run_once(job.job_id)
-    before = env.job(job.job_id)
-    env.service.modify(
-        job.job_id,
-        instruction="improve discovery",
-        expected_commit_oid=before.candidate_commit_oid,
-        expected_review_epoch=before.claim_epoch,
-    )
-    env.service.run_once(job.job_id)
-    after = env.job(job.job_id)
-    assert (
-        after.state == "awaiting_review"
-        and after.candidate_commit_oid != before.candidate_commit_oid
-    )
-    assert env.runtime.events == [("drain", 1, "waiting")]
-    with pytest.raises(WorkflowConflict, match="review identity"):
-        env.service.accept(
-            job.job_id,
-            expected_commit_oid=before.candidate_commit_oid,
-            expected_review_epoch=before.claim_epoch,
-        )
-    assert env.job(job.job_id).state == "awaiting_review"
-
-
-@pytest.mark.parametrize("acknowledgement_lost", [False, True])
-def test_activation_commits_exact_review_and_readback_recovers_lost_ack(
+@pytest.mark.parametrize("acknowledgement_lost", [True, False])
+def test_activation_commits_exact_candidate_and_readback_recovers_lost_ack(
     workflow, acknowledgement_lost
 ):
     env = workflow
     job = env.begin()
     env.service.run_once(job.job_id)
-    review = env.job(job.job_id)
+    candidate = env.job(job.job_id)
     env.lifecycle.acknowledgement_lost = acknowledgement_lost
-    env.service.accept(
-        job.job_id,
-        expected_commit_oid=review.candidate_commit_oid,
-        expected_review_epoch=review.claim_epoch,
-    )
     env.service.run_once(job.job_id)
     assert env.job(job.job_id).state == "succeeded"
-    assert env.lifecycle.prepares[0].revision == review.candidate_commit_oid
+    assert env.lifecycle.prepares[0].revision == candidate.candidate_commit_oid
     assert env.runtime.events == [("drain", 1, "waiting"), ("release", 1)]
     with env.sessions() as db:
         package = db.get(SiteAiPackage, 1)
         assert (
             (state(package) == "ready")
-            and package.current_commit_oid == review.candidate_commit_oid
+            and package.current_commit_oid == candidate.candidate_commit_oid
         )
         assert db.scalar(text("SELECT count(*) FROM lifecycle_effects")) == 1
 
 
-def test_prepare_rollback_keeps_old_source_inactive_for_revision_and_new_review(
+def test_prepare_rollback_keeps_old_source_inactive_for_revision_and_new_validation(
     workflow,
 ):
     env = workflow
     job = env.begin()
     env.service.run_once(job.job_id)
-    review = env.job(job.job_id)
-    env.service.accept(
-        job.job_id,
-        expected_commit_oid=review.candidate_commit_oid,
-        expected_review_epoch=review.claim_epoch,
-    )
     env.lifecycle.prepare_failure = True
     env.service.run_once(job.job_id)
     assert env.job(job.job_id).state == "generating"
@@ -210,19 +167,21 @@ def test_validation_feedback_is_returned_to_same_workspace(workflow):
     env.service.run_once(job.job_id, deadline_monotonic=deadline)
     first, second = env.generator.requests
     assert first.workspace == second.workspace
+    assert first.released_source == second.released_source
+    assert second.released_source != env.runtime.validations[0].source
+    assert "revision =" not in (second.released_source / "router.py").read_text()
     assert first.validation_feedback is None
     assert "candidate trial needs repair" in second.validation_feedback.message
     assert all(
         request.deadline_monotonic == deadline for request in env.generator.requests
     )
     assert env.generator.discovery == [(job.job_id, deadline)]
-    assert env.job(job.job_id).state == "awaiting_review"
+    assert env.job(job.job_id).state == "publishing"
 
 
 def test_repair_skips_discovery_and_cancel_restores_current_source(workflow):
     env = workflow
     job = env.begin(repair=True)
-    env.service.run_once(job.job_id)
     assert env.generator.discovery == []
     env.service.cancel(job.job_id)
     with env.sessions() as db:
@@ -235,11 +194,11 @@ def test_new_package_is_inactive_without_an_old_cell_to_drain(workflow):
     env.generator.target = DiscoveryEnvelope(action="create", package_id=None, apex_id=None, reason="new site")
     job = env.begin()
     env.service.run_once(job.job_id)
-    review = env.job(job.job_id)
-    assert review.operation == "create"
+    candidate = env.job(job.job_id)
+    assert candidate.operation == "create"
     assert env.runtime.events == []
     with env.sessions() as db:
-        assert not (state(db.get(SiteAiPackage, review.target_package_id)) == "ready")
+        assert not (state(db.get(SiteAiPackage, candidate.target_package_id)) == "ready")
         assert (state(db.get(SiteAiPackage, 1)) == "ready")
 
 
@@ -251,7 +210,7 @@ def test_shutdown_preserves_durable_inactive_update(workflow):
     assert env.runtime.blocked == set()
     with env.sessions() as db:
         assert not (state(db.get(SiteAiPackage, 1)) == "ready")
-    assert env.job(job.job_id).state == "awaiting_review"
+    assert env.job(job.job_id).state == "publishing"
 
 
 def test_automatic_authoring_and_counter_are_one_transaction(workflow):
@@ -427,7 +386,7 @@ def test_cancel_recovers_failed_worker_settlement(workflow, monkeypatch, failure
 
 
 @pytest.mark.parametrize("restore_drain", [False, True])
-def test_reconcile_only_rereads_review_when_restoring_its_drain(
+def test_reconcile_publishes_with_or_without_existing_drain(
     workflow, monkeypatch, restore_drain,
 ):
     env = workflow
@@ -435,31 +394,15 @@ def test_reconcile_only_rereads_review_when_restoring_its_drain(
     env.service.run_once(job.job_id)
     if restore_drain:
         env.service._release_drain(job.job_id)
-    events = len(env.runtime.events)
-
-    reads = []
-    get_job = AuthoringJobRepository.get_job
-
-    def read_job(store, job_id):
-        reads.append(job_id)
-        return get_job(store, job_id)
-
-    def unnecessary_run(*args, **kwargs):
-        pytest.fail("stable review does not use the synchronous runner")
-
-    monkeypatch.setattr(AuthoringJobRepository, "get_job", read_job)
-    monkeypatch.setattr(env.service, "run_once", unnecessary_run)
     env.reconcile()
-    env.reconcile()
-    assert env.runtime.blocked == {1}
-    assert len(env.runtime.events) == events + int(restore_drain)
-    assert reads == ([job.job_id] if restore_drain else [])
+    assert env.job(job.job_id).state == "succeeded"
+    assert not env.runtime.blocked
+    assert len(env.generator.requests) == len(env.runtime.prepares) == 1
 
 
 def test_reconcile_finishes_cancel_that_committed_before_process_exit(workflow):
     env = workflow
     job = env.begin()
-    env.service.run_once(job.job_id)
     with env.sessions() as db:
         AuthoringJobRepository(db).request_cancel(job.job_id)
         db.commit()
@@ -477,19 +420,14 @@ def test_reconcile_releases_a_drain_after_terminal_commit_acknowledgement_loss(
     env = workflow
     job = env.begin()
     env.service.run_once(job.job_id)
-    review = env.job(job.job_id)
-    # The review transaction committed, but the caller did not receive its ACK.
+    env.lifecycle.prepare_failure = True
+    env.service.run_once(job.job_id)
     with env.sessions() as db:
-        AuthoringJobRepository(db).review(
-            job.job_id,
-            action="reject",
-            expected_commit_oid=review.candidate_commit_oid,
-            expected_review_epoch=review.claim_epoch,
-        )
+        AuthoringJobRepository(db).finish(job.job_id, state="cancelled")
         db.commit()
     assert env.runtime.blocked == {1}
     env.reconcile()
-    assert env.job(job.job_id).state == "rejected"
+    assert env.job(job.job_id).state == "cancelled"
     assert not env.runtime.blocked
     with env.sessions() as db:
         assert (state(db.get(SiteAiPackage, 1)) == "ready")
@@ -522,25 +460,13 @@ def test_generator_stop_restores_package_after_conversation_exit(workflow, monke
     assert not env.runtime.blocked
 
 
-def test_terminal_stale_review_does_not_drain_current_package(workflow):
-    env = workflow
-    job = env.begin()
-    env.service.run_once(job.job_id)
-    review = env.job(job.job_id)
-    env.service.reject(
-        job.job_id,
-        expected_commit_oid=review.candidate_commit_oid,
-        expected_review_epoch=review.claim_epoch,
-    )
-    before = tuple(env.runtime.events)
-    with pytest.raises(WorkflowConflict, match="review identity"):
-        env.service.accept(
-            job.job_id,
-            expected_commit_oid=review.candidate_commit_oid,
-            expected_review_epoch=review.claim_epoch,
-        )
-    assert tuple(env.runtime.events) == before
-    assert not env.runtime.blocked
+def test_duplicate_publication_does_not_drain_current_package(workflow):
+    job = workflow.begin()
+    workflow.service.run_once(job.job_id)
+    workflow.service.run_once(job.job_id)
+    events = workflow.runtime.events.copy()
+    assert not workflow.service.run_once(job.job_id)
+    assert workflow.runtime.events == events
 
 
 def test_shutdown_signals_generation_and_leaves_job_resumable(workflow, monkeypatch):
@@ -648,19 +574,14 @@ def test_publication_reclaims_only_noncurrent_frontend_bytes(
     monkeypatch.setattr(env.generator, "generate", frontend_candidate)
     job = env.begin()
     env.service.run_once(job.job_id)
-    review = env.job(job.job_id)
-    env.service.accept(
-        job.job_id,
-        expected_commit_oid=review.candidate_commit_oid,
-        expected_review_epoch=review.claim_epoch,
-    )
+    candidate = env.job(job.job_id)
     env.lifecycle.prepare_failure = failure
     env.lifecycle.acknowledgement_lost = acknowledgement_lost
     env.service.run_once(job.job_id)
     expected = (
         [env.initial]
         if failure
-        else ([review.candidate_commit_oid] if registered else [])
+        else ([candidate.candidate_commit_oid] if registered else [])
     )
     assert env.service.frontend_storage.revisions(1) == expected
     assert env.job(job.job_id).state == ("generating" if failure else "succeeded")

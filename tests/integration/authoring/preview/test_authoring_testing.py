@@ -91,3 +91,18 @@ def trial():
     help_text = sdk_reference('testing.Sandbox.call')['details']['testing.Sandbox.call']
     assert "test.call('lifecycle', 'validate')" in help_text
     assert 'rollback' in help_text
+
+
+def test_published_sandbox_example_defers_then_replays_retained_responses(tmp_path, monkeypatch):
+    from aichiver.authoring.sdk_reference import _SANDBOX_EXAMPLE
+
+    monkeypatch.setenv("AICHIVER_CANDIDATE_ROOT", str(candidate(tmp_path / "candidate")))
+    monkeypatch.setenv("AICHIVER_TARGET_PACKAGE_ID", "1")
+    namespace = {}
+    exec(compile(_SANDBOX_EXAMPLE, "testing.sandbox", "exec"), namespace)
+    stats = namespace["verify"]({
+        f"https://example.com/{path}": (200, {"Content-Type": "text/plain"}, b"payload")
+        for path in ("parent", "child")
+    })
+    assert stats["http_calls"] == 2
+    assert stats["artifact_bytes"] == 7

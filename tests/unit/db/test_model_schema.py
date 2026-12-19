@@ -84,7 +84,6 @@ EXPECTED_SIGNED_INTEGER_COLUMNS = {
         "authoring_workflows.llm_job_id",
         "llm_jobs.id",
         "llm_jobs.workflow_id",
-        "authoring_workflows.review_rounds",
         "authoring_workflows.target_package_id",
         "authoring_workflows.wait_for_apex_id",
         "llm_conversations.id",

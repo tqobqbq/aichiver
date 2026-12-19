@@ -111,7 +111,7 @@ completed 且携带 page 的结果
 不进行深度 schema 漂移审计。生成 prompt 动态列出主项目表并禁止更改其结构，package 可管理自建业务表。
 
 普通 live 调用按 SDK 阶段提交，相关业务 SQL 由 `db.transaction()` 分组；异常只回滚未完成阶段。
-validation 使用一次性 Cell 执行 `prepare → trial`，根事务始终 ROLLBACK。activation 使用 exact reviewed commit
+最终验证在可写快照中执行并提交 `prepare → trial`。activation 使用通过验证的同一 commit
 执行 `prepare`，并在同一事务提交 current source、package/apex/job 和 frontend 发布事实。
 
 `db.apex_identity` 是主域文本到整数身份的唯一登记入口。新主域先在独立短事务中提交，账号、URL、限速策略与窗口
@@ -140,7 +140,7 @@ namespace。回放读取已存数据，package render 前验证 URL、Capture �
 
 Package 0 首次原位修复前使用 `scripts/site_packages/0/` 的部署源码与 `deployment` revision；修复发布后也使用 commit。
 生成和修复的 package source 保存在共享 bare
-`packages.git`；`site_ai_packages.current_commit_oid` 是 current revision 的唯一业务事实。candidate、review 和
+`packages.git`；`site_ai_packages.current_commit_oid` 是 current revision 的唯一业务事实。candidate、validation 和
 activation 绑定 exact commit，commit export 可由 Git 重建，Git refs 只维持对象可达性。导出、验证和 Runtime 共用
 `RuntimeSnapshot`。Frontend URL 直接使用 source revision，只保留 current 的物化文件；旧静态请求返回 410、旧 action
 返回 409。请求不自动补建缺失文件，Package 0 的文件在应用启动时重建。没有 release manifest 或保留期，见[发布流程](rollout.md)。
@@ -148,8 +148,8 @@ activation 绑定 exact commit，commit export 可由 Git 重建，Git refs 只�
 已有 package 的 authoring、activation 和删除共用 `runtime.drain(package_id)`：排队写调用退回调用端，等待已运行调用
 完成及清理，退役其 Cell，然后保持 blocked；等待写调用结束期间只读入口仍可使用旧 Cell。
 持久化的 job 阶段派生修改状态，重启后也维持该阻塞。
-普通更新的 reject/cancel 恢复旧 current；运行错误导致的 `runtime_paused` 保持暂停，直到 LLM 明确决定原版继续，
-或修复通过验证、审核和 activation。activation 切换新 current；退出 drain 后新调用才加载对应 revision。
+普通更新的 失败或取消 恢复旧 current；运行错误导致的 `runtime_paused` 保持暂停，直到 LLM 明确决定原版继续，
+或修复通过验证和 activation。activation 切换新 current；退出 drain 后新调用才加载对应 revision。
 
 运行错误诊断不等待自动生成阈值。非零 package 暂停其全部绑定站点；共享 Package 0 不暂停，未知错误按约一小时的批次
 原位修复共享默认实现，批次证据按错误签名聚合并限长。错误与调用上下文写入 `AuthoringWorkflow.runtime_error`；明确原版继续的依据写入
@@ -159,11 +159,11 @@ activation 绑定 exact commit，commit export 可由 Git 重建，Git refs 只�
 再清理 refs、缓存和 package resources。数据库删除已提交后，文件清理失败只留下待清理文件，不恢复 package，
 也不自动迁移或删除 package 自建业务表。
 
-Workflow 状态见[发布流程](rollout.md#current-与工作流事实)。`llm_execution_policy` 保存 CLI profiles 和各场景有序候选、session/review 策略，`/llm` 可实时编辑。
-`AuthoringService` 为每次生成、修复及审核提供工作目录、提示词、输出合同和执行上下文。migagent 根据数据库策略选择 provider 并处理会话、回退、取消、超时、结构化输出和计量。页面标注复用同一执行器。
+Workflow 状态见[发布流程](rollout.md#current-与工作流事实)。`llm_execution_policy` 保存 CLI profiles 和各场景有序候选、会话及重试策略，`/llm` 可实时编辑。
+`AuthoringService` 为每次生成和修复提供工作目录、提示词、输出合同和执行上下文。migagent 根据数据库策略选择 provider 并处理会话、回退、取消、超时、结构化输出和计量。页面标注复用同一执行器。
 `FileRunStore` 按 run ID 保存 `checkpoint.json`、`events.jsonl`、每次尝试的请求与提示词，以及宿主产生的 `artifacts/`。
-`authoring_workflows` 保存包所有权、候选、审核与依赖；`llm_jobs` 每行只代表一次 Discovery、生成/修复或 LLM 审核。
-完成的执行 ID 不再重新排队，后续阶段及显式重试创建新 ID。人工审核、依赖等待及发布不占 LLM 队列。
+`authoring_workflows` 保存包所有权、候选、发布阶段与依赖；`llm_jobs` 每行只代表一次 Discovery、生成或修复。
+完成的执行 ID 不再重新排队，后续阶段及显式重试创建新 ID。依赖等待及发布不占 LLM 队列。
 待执行候选使用内存优先级队列，默认容量 128、低水位 32；运行中的任务已出队。
 启动时按执行 ID 分批扫描待办，扫完后分配名额。低水位及新提交的工作唤醒后续扫描。
 入队时若满，只允许更高档任务替换最低档最早入队项；被淘汰者仍持久为 queued。
@@ -179,16 +179,16 @@ Discovery 输出 action、package_id、apex_id 与理由，理由交给随后的
 提交前宿主要求非 Package 0 候选有 `SITE_NOTES.md`，并把 `bind_apexes` 规划为仅含主域 ID 与原 package ID 的
 `authoring_workflows.apex_bindings`；缺失主域身份此时独立登记，API 在读取时关联域名展示。
 候选检查与精确提交验证复用静态资源物化检查；验证成功和失败共用报告，保留耗时、当前阶段、prepare/trial 各阶段 SDK 计数，
-失败附限长包内 traceback。任务上下文、提交理由和本轮证据目录按 job 与候选 commit 持久化，交给独立审核。
+失败附限长包内 traceback。任务上下文、提交理由和本轮证据目录按 job 与候选 commit 持久化，在任务详情中展示。
 activation 在同一事务中逐项核对并应用附加主域绑定，
-从其他生成包迁移主域只能经人工审核。
+可从其他生成包迁移主域。归属已变化的项跳过并记录原因。
 
 URL 状态继续采用热冷拆分，状态表按定长宽度排列并删除无调度消费者的 `last_processing_success_at`。
 当前标签直接以 URL ID 为主键；默认包失败事件不重复保存恒为 0 的 package ID，诊断汇总流式读取完整证据，
 每组仅保留两条摘要样本。Overview/Crawl 的 URL 规模读取 PostgreSQL 表统计估值，未知时返回 null；小型控制表仍精确计数。
 展示缓存不参与业务判断，`run-topic` 只返回本轮阶段结果，不在结束时扫描全库 URL/Capture 计算 totals。
-`authoring_workflows` 持久记录当前生成场景、自动审核循环来源/轮数和转人工标志。LLM 审核对 exact candidate commit 只读，
-modify 进入修复、重新验证和重审；轮数达到配置上限后转人工或停止。不审核仍保留 exact-commit validation 和 activation prepare。
+migagent 的脚本工作流依次执行站点选择、生成、验证、发布。修复从生成开始，验证和发布准备失败可回到生成。
+验证通过后后台自动领取发布任务，正式 `prepare` 与 current 切换在同一事务内提交。
 正式共享 GLOBAL_NOTES 的 AUTO 在 turn 后直接替换，MANUAL 只做独立的 approve/reject。实验 round 的冻结输入及跨轮
 notes 控制位于 `local_experiments/`；实验服务复用正式 lifespan，在 coordinator 启动前冻结配置。
 
@@ -196,7 +196,7 @@ notes 控制位于 `local_experiments/`；实验服务复用正式 lifespan，�
 
 协调器维护首抓和复抓两个内存队列，并跨队列排除已在途的 URL。首抓按分层 rank 与 URL ID 从持久事实重建；复抓保存固定 tail、策略、阈值和安全完成水位。两者都有工作时由 `recrawl_share` 分配复抓比例。默认发现一次提交规范化的整页链接，按来源页分位、关键词和抽样决定网页准入。
 
-应用进程拥有唯一页面模型及 checkpoint，Cell 的 SDK 通过 Pipe 查询预测与 lineage，每次调用复用首次取得的快照。有效分类在当前标签提交后训练，自动采样以有界 FIFO 派发，人工标注优先。详细调度、分层和故障恢复见 [G2](g2-topic-frontier-loop.md)；模型和标注参数见[运行合同](site-ai-package-runtime-contract.md#urldiscoverylearning-与-frontier)。
+应用进程拥有唯一页面模型及 checkpoint，Cell 的 SDK 通过 Pipe 查询预测与 lineage，每次调用复用首次取得的快照。标签提交后按有效结果分别学习相关、强弱及发现价值，自动采样以有界优先队列派发，人工标注优先。详细调度、分层和故障恢复见 [G2](g2-topic-frontier-loop.md)；模型和标注参数见[运行合同](site-ai-package-runtime-contract.md#urldiscoverylearning-与-frontier)。
 
 SDK 保留 HTML、JSON、text 处理、默认 hooks 与显式 archive/render。
 

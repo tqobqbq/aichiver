@@ -248,16 +248,15 @@ describe('shell refresh', () => {
 });
 
 describe('shell navigation', () => {
-  it('preserves LLM conversation deep-link routes and their package context', async () => {
-    window.history.replaceState(null, '', '/llm/conversations/42?package_id=7');
+  it('preserves migagent record deep-link routes under /llm', async () => {
+    window.history.replaceState(null, '', '/llm/tasks/job-42?attempt=2');
     setup();
     expect(await screen.findByText('LLM content')).toBeVisible();
-    expect(window.location.pathname).toBe('/llm/conversations/42');
-    expect(window.location.search).toBe('?package_id=7');
+    expect(window.location.pathname).toBe('/llm/tasks/job-42');
+    expect(window.location.search).toBe('?attempt=2');
     expect(screen.getByRole('link', { name: 'LLM' })).toHaveAttribute('aria-current', 'page');
-    act(() => navigate('/llm/conversations/new?package_id=7'));
-    expect(window.location.pathname).toBe('/llm/conversations/new');
-    expect(window.location.search).toBe('?package_id=7');
+    act(() => navigate('/llm/attempts'));
+    expect(window.location.pathname).toBe('/llm/attempts');
     expect(document.title).toBe('LLM · Aichiver');
   });
 

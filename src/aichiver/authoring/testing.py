@@ -296,7 +296,7 @@ def sandbox(*, apexes: Mapping[int, str], candidate: str | Path | None = None,
             package_id: int | None = None, seed_settings=None, trial: bool = False,
             candidate_commit_oid: str | None = None,
             snapshot_path: Path | None = None, data_root: Path | None = None,
-            retain_snapshot: bool = False, resume: bool = False,
+            retain_snapshot: bool = False,
             deadline_monotonic: float | None = None) -> Iterator[Sandbox]:
     """Prepare a clean disposable deployment of the current candidate.
 
@@ -309,19 +309,18 @@ def sandbox(*, apexes: Mapping[int, str], candidate: str | Path | None = None,
     All temporary resources are removed on context exit. Save observations separately
     in AICHIVER_EVIDENCE_DIR. Edit the candidate only between sandbox contexts.
 
-    Operator review supplies seed_settings and candidate_commit_oid to use the
+    Final validation supplies seed_settings and candidate_commit_oid to use the
     submitted Git revision in an atomic writable Btrfs snapshot. trial=True
     retains prepare + trial data in that branch. This
     runs in a dedicated worker process; its settings never replace the server's.
     data_root is a host test fixture's already-created empty subvolume; its caller
-    owns cleanup. snapshot_path is the host's persisted review branch identity.
-    retain_snapshot preserves that branch on exit. resume opens its already-validated
-    revision without any source import, apex rebinding, prepare or trial execution.
+    owns cleanup. snapshot_path is the host's persisted validation branch identity.
+    retain_snapshot preserves the branch until the workflow advances.
     """
     from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
     from aichiver.config import Settings, get_settings
     from aichiver.db.bootstrap import bootstrap_database
-    from aichiver.authoring.state import STATE_CANCELLED, UNFINISHED_JOB_STATES
+    from aichiver.authoring.state import STATE_CANCELLED, ACTIVE_JOB_STATES
     from aichiver.db.models import ApexDomain, SiteAiPackage, AuthoringWorkflow
     from sqlalchemy import update
     from aichiver.db.schema import create_schema
@@ -336,13 +335,9 @@ def sandbox(*, apexes: Mapping[int, str], candidate: str | Path | None = None,
     with ExitStack() as stack:
         storage_snapshot = None
         if seed_settings is not None:
-            from aichiver.authoring.review_snapshot import open_snapshot, writable_snapshot
-            if resume:
-                root = snapshot_path
-                url = stack.enter_context(open_snapshot(seed_settings, root))
-            else:
-                root, url, storage_snapshot = stack.enter_context(writable_snapshot(
-                    seed_settings, destination=snapshot_path, retain=retain_snapshot))
+            from aichiver.authoring.review_snapshot import writable_snapshot
+            root, url, storage_snapshot = stack.enter_context(writable_snapshot(
+                seed_settings, destination=snapshot_path, retain=retain_snapshot))
         else:
             root, url = stack.enter_context(_postgres(root=data_root))
         stack.enter_context(patch.dict(os.environ, {
@@ -361,24 +356,23 @@ def sandbox(*, apexes: Mapping[int, str], candidate: str | Path | None = None,
                 create_schema(connection)
         storage = LocalArtifactStorage(settings.local_artifact_root,
                                        packfile_max_bytes=settings.local_artifact_packfile_max_bytes)
-        if not resume:
-            with sessions() as session:
-                if seed_settings is None:
-                    bootstrap_database(session, storage=storage)
+        with sessions() as session:
+            if seed_settings is None:
+                bootstrap_database(session, storage=storage)
+            else:
+                # Release the copied package/apex writer claims for validation.
+                session.execute(update(AuthoringWorkflow).where(
+                    AuthoringWorkflow.state.in_(ACTIVE_JOB_STATES),
+                ).values(state=STATE_CANCELLED, wait_for_apex_id=None))
+            if session.get(SiteAiPackage, package_id) is None:
+                session.add(SiteAiPackage(id=package_id))
+            for ident, hostname in apexes.items():
+                row = session.get(ApexDomain, ident)
+                if row is None:
+                    session.add(ApexDomain(id=ident, apex_hostname=hostname, site_ai_package_id=package_id))
                 else:
-                    # Release the copied package/apex writer claims for preview routing.
-                    session.execute(update(AuthoringWorkflow).where(
-                        AuthoringWorkflow.state.in_(UNFINISHED_JOB_STATES),
-                    ).values(state=STATE_CANCELLED, wait_for_apex_id=None))
-                if session.get(SiteAiPackage, package_id) is None:
-                    session.add(SiteAiPackage(id=package_id))
-                for ident, hostname in apexes.items():
-                    row = session.get(ApexDomain, ident)
-                    if row is None:
-                        session.add(ApexDomain(id=ident, apex_hostname=hostname, site_ai_package_id=package_id))
-                    else:
-                        row.site_ai_package_id = package_id
-                session.commit()
+                    row.site_ai_package_id = package_id
+            session.commit()
         layout = default_package_layout(settings)
         layout.ensure_directories()
         repository = PackageRepository(layout)
@@ -401,17 +395,16 @@ def sandbox(*, apexes: Mapping[int, str], candidate: str | Path | None = None,
                            snapshot=snapshot, resources=resources, throttle=throttle)
         instance.storage_snapshot = storage_snapshot
         stack.callback(lambda: instance.runtime.close())
-        if not resume:
-            if trial:
-                instance.initialization_report = instance.runtime.validate(
-                    snapshot, retain=True, deadline_monotonic=deadline_monotonic)
-            else:
-                instance.runtime.prepare(snapshot, deadline_monotonic=deadline_monotonic)
-            with sessions() as session:
-                package = session.get(SiteAiPackage, package_id)
-                package.current_commit_oid = revision
-                package.runtime_paused = False
-                session.commit()
+        if trial:
+            instance.initialization_report = instance.runtime.validate(
+                snapshot, retain=True, deadline_monotonic=deadline_monotonic)
+        else:
+            instance.runtime.prepare(snapshot, deadline_monotonic=deadline_monotonic)
+        with sessions() as session:
+            package = session.get(SiteAiPackage, package_id)
+            package.current_commit_oid = revision
+            package.runtime_paused = False
+            session.commit()
         yield instance
 
 

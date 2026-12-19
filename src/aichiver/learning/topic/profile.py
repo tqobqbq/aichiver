@@ -50,6 +50,7 @@ class TopicProfile:
     negative_terms: tuple[Text, ...]
     seed_urls: Annotated[tuple[TopicSeedUrl, ...], Field(min_length=1)]
     approved_terms: tuple[Text, ...]
+    description: Annotated[Text, AfterValidator(_subject_term)] | None = None
 
 
 _PROFILE_ADAPTER = TypeAdapter(TopicProfile)

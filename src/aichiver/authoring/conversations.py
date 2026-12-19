@@ -10,7 +10,7 @@ from typing import Any
 
 from migagent import FileRunStore, RunMetrics, event_to_blocks, summarize_checkpoint
 
-_SESSION_NAME = re.compile(r"job-(-?\d+)-(discovery|authoring|review)-[\w-]+\Z")
+_SESSION_NAME = re.compile(r"job-(-?\d+)-(discovery|authoring)-[\w-]+\Z")
 
 
 def _message_text(value: str) -> str:
@@ -67,25 +67,11 @@ def event_blocks(event: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def _usage_summary(metrics: RunMetrics | None) -> dict[str, Any]:
-    if metrics is None:
-        return {
-            "input_tokens": 0,
-            "cached_input_tokens": 0,
-            "output_tokens": 0,
-            "reasoning_output_tokens": 0,
-            "tool_call_count": 0,
-            "elapsed_seconds": 0.0,
-            "usage_status": "unavailable",
-        }
-    return {
-        "input_tokens": metrics.input_tokens,
-        "cached_input_tokens": metrics.cached_input_tokens,
-        "output_tokens": metrics.output_tokens,
-        "reasoning_output_tokens": metrics.reasoning_output_tokens,
-        "tool_call_count": metrics.tool_call_count,
-        "elapsed_seconds": metrics.elapsed_seconds,
-        "usage_status": metrics.usage_status,
-    }
+    usage = metrics or RunMetrics(adapter="unknown")
+    return usage.model_dump(include={
+        "input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens",
+        "tool_call_count", "elapsed_seconds", "usage_status",
+    })
 
 
 def _structured_reason(checkpoint: Mapping[str, Any]) -> str | None:
@@ -118,7 +104,7 @@ class ConversationAudit:
         return session_id
 
     def candidate_evidence(self, job_id: int, commit: str | None) -> dict[str, object]:
-        """Only evidence bound to the exact reviewed revision may describe it."""
+        """Only evidence bound to the exact submitted revision may describe it."""
         result: dict[str, object] = {"submission": None, "validation": None}
         if commit is None:
             return result
@@ -158,9 +144,7 @@ class ConversationAudit:
                 meta = req.get("metadata") if isinstance(req, Mapping) else {}
                 meta = meta if isinstance(meta, Mapping) else {}
                 summary = summarize_checkpoint(checkpoint)
-                provider = summary.adapter or (
-                    "human" if isinstance(checkpoint.get("human_request"), Mapping) else None
-                )
+                provider = summary.adapter
                 started = summary.started_at or ""
                 updated = summary.updated_at or started
                 session: dict[str, object] = {

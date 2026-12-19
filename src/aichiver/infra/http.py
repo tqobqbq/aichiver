@@ -2,31 +2,54 @@
 
 from __future__ import annotations
 
+import math
+import random
+import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
-import math
 from threading import Lock
-import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self, get_args
 
+import aisolver
 import httpx
 
-from site_package_sdk import FetchError, FetchRequest, FetchedResponse, RedirectLimitError
-from aichiver.http_content_type import normalize_response_content_type_header
-from aichiver.infra.proxy_pool import resolve_proxy
-
+from aichiver import __version__
 from aichiver.capture.politeness.contracts import RateLimitDeferred
 from aichiver.capture.request_cost import request_cost_for_url
+from aichiver.db.enums import UrlKind
+from aichiver.http_content_type import (
+    HTML_MEDIA_TYPES,
+    mime_essence,
+    normalize_request_content_type_header,
+    normalize_response_content_type_header,
+)
+from aichiver.infra.proxy_pool import resolve_proxy
 from aichiver.url_identity import canonical_wire_url, extract_apex_domain
 from aichiver.url_kinds import MAX_SNIFF_BYTES, ResponseType, classify_response
-from aichiver.db.enums import UrlKind
+from site_package_sdk import (
+    FetchedResponse,
+    FetchError,
+    FetchRequest,
+    HttpResult,
+    RedirectLimitError,
+)
+from site_package_sdk.http import _buffered_response
+from site_package_sdk.state import HttpMethod
 
 if TYPE_CHECKING:
     from aichiver.packages.cell import RunCancellation
+
+
+DEFAULT_REQUEST_HEADERS = {
+    "User-Agent": f"Aichiver/{__version__}",
+    "Accept": "text/html, application/xhtml+xml, application/json, */*;q=0.8",
+    "Accept-Language": "*",
+    "Accept-Encoding": "gzip, deflate, br",
+}
 
 
 class _BorrowedTransport(httpx.BaseTransport):
@@ -63,6 +86,7 @@ class DirectHttpClient:
         *,
         timeout_seconds: float = 20.0,
         proxy_routes: Mapping[str, str] | None = None,
+        request_delay: Callable[[], float] | None = None,
     ) -> None:
         self._owned = client is None
         self._proxy_routes = dict(proxy_routes or {})
@@ -71,6 +95,7 @@ class DirectHttpClient:
             "http_operation", default=None
         )
         self._pool_lock = Lock()
+        self._request_delay = request_delay
         self._closed = False
         self._timeout_seconds = timeout_seconds
         self._client = client or httpx.Client(
@@ -98,6 +123,39 @@ class DirectHttpClient:
             self._operation.reset(token)
             for client in state.clients.values():
                 client.close()
+
+    def _admit(self, url: str, state: _Operation, delay_seconds: float | None) -> None:
+        """Wait once before the first reservation, then respect every quota denial."""
+        cancellation = state.cancellation
+
+        def wait(seconds: float, *, quota: bool = False) -> None:
+            if cancellation is not None:
+                cancellation.raise_if_cancelled()
+            remaining = None if cancellation is None else cancellation.remaining_seconds()
+            cannot_retry = quota and (
+                not state.wait_for_quota or seconds <= 0 or remaining is None or not math.isfinite(remaining)
+            )
+            if cannot_retry or (remaining is not None and seconds >= remaining):
+                raise RateLimitDeferred(extract_apex_domain(url), seconds, request_cost_for_url(url))
+            wake_at = time.monotonic() + seconds
+            while (delay := wake_at - time.monotonic()) > 0:
+                if cancellation is not None:
+                    cancellation.raise_if_cancelled()
+                time.sleep(min(delay, 0.05))
+
+        if delay_seconds is None and self._request_delay is not None:
+            delay_seconds = self._request_delay()
+        if delay_seconds is not None:
+            if not math.isfinite(delay_seconds) or delay_seconds < 0:
+                raise ValueError("delay_seconds must be finite and nonnegative")
+            wait(delay_seconds)
+        while state.reserve_request is not None:
+            if cancellation is not None:
+                cancellation.raise_if_cancelled()
+            retry_after = state.reserve_request(url)
+            if retry_after is None:
+                return
+            wait(retry_after, quota=True)
 
     def _bound_timeout(self, request: httpx.Request) -> None:
         state = self._operation.get()
@@ -186,133 +244,104 @@ class DirectHttpClient:
         client.cookies.jar = replacement.jar
 
     def get(
-        self,
-        url: str,
-        *,
-        headers: Mapping[str, str] | None = None,
-        cookies: tuple[Mapping[str, object], ...] = (),
-        timeout_seconds: float | None = None,
-        proxy_url: str | None = None,
-        proxy_route: str | None = None,
-    ) -> FetchedResponse:
-        return self._request(
-            FetchRequest(
-                url=url,
-                method="GET",
-                headers={} if headers is None else headers,
-                cookies=cookies,
-                timeout_seconds=timeout_seconds,
-            ),
-            proxy_url=self._resolve_proxy(proxy_url, proxy_route),
-        )
+        self, url: str, *, timeout_seconds: float | None = None,
+        solver: aisolver.Solver | None = None, **kwargs,
+    ) -> FetchedResponse | HttpResult:
+        result = self.request("GET", url, timeout_seconds=timeout_seconds, solver=solver, **kwargs)
+        return result.original if solver is None else result
 
     def post(
-        self,
-        url: str,
-        *,
-        body: bytes,
-        content_type: str | None = None,
-        headers: Mapping[str, str] | None = None,
-        cookies: tuple[Mapping[str, object], ...] = (),
-        timeout_seconds: float | None = None,
-        proxy_url: str | None = None,
-        proxy_route: str | None = None,
-    ) -> FetchedResponse:
-        return self._request(
-            FetchRequest(
-                url=url,
-                method="POST",
-                body=body,
-                content_type=content_type,
-                headers={} if headers is None else headers,
-                cookies=cookies,
-                timeout_seconds=timeout_seconds,
-            ),
-            proxy_url=self._resolve_proxy(proxy_url, proxy_route),
-        )
+        self, url: str, *, timeout_seconds: float | None = None,
+        solver: aisolver.Solver | None = None, **kwargs,
+    ) -> FetchedResponse | HttpResult:
+        result = self.request("POST", url, timeout_seconds=timeout_seconds, solver=solver, **kwargs)
+        return result.original if solver is None else result
 
-    def _request(
-        self, fetch: FetchRequest, *, proxy_url: str | None
+    def request(
+        self, method: HttpMethod | FetchRequest, url: str | httpx.URL | None = None, *,
+        delay_seconds: float | Callable[[], float] | None = None,
+        solver: aisolver.Solver | None = None, **kwargs,
+    ) -> HttpResult:
+        """Send GET, POST, HEAD, OPTIONS, PUT, PATCH or DELETE through the host.
+
+        Call http.request("POST", url, json=payload) or http.request(fetch_request).
+        HTTPX builds params, headers, content, data, files, json and timeout. Select
+        proxy_route or proxy_url for this task. Each explicit request pays its PG
+        quota even with a custom delay. Only GET and POST allow archive.store.
+        Inspect result.original.challenge_provider and archive result.original.
+        result.response is the decoded requests.Response. Supply an explicit
+        aisolver.Solver({detector: [action]}) for local rules. Use SDK HTTP for
+        any additional requests. Async packages can await aio.http.request.
+        """
+        if isinstance(method, FetchRequest):
+            if url is not None:
+                raise TypeError("FetchRequest already includes a URL")
+            _apply_fetch_defaults(method, kwargs)
+            method, url = method.method, method.url
+        if url is None:
+            raise TypeError("request requires a URL")
+        method = method.upper()
+        if method not in get_args(HttpMethod):
+            raise ValueError(f"unsupported HTTP method: {method}")
+        if callable(delay_seconds):
+            delay_seconds = delay_seconds()
+        original = self._send(method, url, delay_seconds=delay_seconds, **kwargs)
+        result = HttpResult(original)
+        if solver is not None:
+            return HttpResult(original, solver.solve(result.response))
+        return result
+
+    def _send(
+        self, method: HttpMethod, url: str | httpx.URL, *, delay_seconds: float | None,
+        proxy_url: str | None = None, proxy_route: str | None = None,
+        body: bytes | None = None, content_type: str | None = None,
+        timeout_seconds: float | None = None, headers=None, cookies=(),
+        follow_redirects: bool | None = None, auth=None, **kwargs,
     ) -> FetchedResponse:
-        client = self._session(proxy_url)
+        client = self._session(self._resolve_proxy(proxy_url, proxy_route))
         state = self._operation.get()
         cancellation = state.cancellation
         if cancellation is not None:
             cancellation.raise_if_cancelled()
-        requested = canonical_wire_url(fetch.url)
-        request_headers = dict(fetch.headers)
-        if not any(name.casefold() == "accept-encoding" for name in request_headers):
-            # Keep negotiation stable across optional HTTPX decoder installs.
-            request_headers["Accept-Encoding"] = "gzip, deflate, br"
-        request_kwargs: dict[str, object] = {}
-        if fetch.method == "POST":
-            request_headers = {
-                name: value for name, value in request_headers.items()
-                if name.casefold() != "content-type"
-            }
-            if fetch.content_type is not None:
-                request_headers["Content-Type"] = fetch.content_type
-            request_kwargs["content"] = fetch.body
-        if fetch.timeout_seconds is not None:
-            request_kwargs["timeout"] = float(fetch.timeout_seconds)
-        request_cookies = _request_cookies(fetch.cookies, requested_url=requested)
-        request = client.build_request(
-            fetch.method,
-            requested,
-            headers=request_headers,
-            cookies=request_cookies,
-            **request_kwargs,
-        )
-        if "cookie" not in client.headers and not any(
-            name.casefold() == "cookie" for name in request_headers
+        requested = canonical_wire_url(str(url))
+        request_headers = httpx.Headers(DEFAULT_REQUEST_HEADERS)
+        if headers is not None:
+            request_headers.update(headers)
+        if content_type is not None:
+            request_headers["Content-Type"] = content_type
+        if body is not None:
+            if "content" in kwargs:
+                raise TypeError("use body or content, not both")
+            kwargs["content"] = body
+        if timeout_seconds is not None:
+            if "timeout" in kwargs:
+                raise TypeError("use timeout_seconds or timeout, not both")
+            kwargs["timeout"] = float(timeout_seconds)
+        if method in {"GET", "HEAD"} and (
+            content_type is not None or any(kwargs.get(k) is not None for k in ("content", "json", "data", "files"))
         ):
+            raise ValueError(f"{method} must not include a body")
+        if isinstance(cookies, Mapping):
+            cookies = tuple({"name": name, "value": value} for name, value in cookies.items())
+        request_cookies = _request_cookies(cookies or (), requested_url=requested)
+        request = client.build_request(method, requested, headers=request_headers, cookies=request_cookies, **kwargs)
+        if "cookie" not in client.headers and "cookie" not in request_headers:
             merged_cookies = _cookie_jar()
             merged_cookies.update(client.cookies)
             merged_cookies.update(request_cookies)
             _set_cookie_header(request, merged_cookies)
-        first_request = True
-        started_ns = 0
 
-        def before_send(outbound: httpx.Request) -> None:
-            nonlocal first_request, started_ns
-            self._bound_timeout(outbound)
-            if state.reserve_request is not None and first_request:
-                url = canonical_wire_url(str(outbound.url))
-                while True:
-                    self._bound_timeout(outbound)
-                    retry_after = state.reserve_request(url)
-                    # Reservation may have waited for the apex's database lock.
-                    self._bound_timeout(outbound)
-                    if retry_after is None:
-                        break
-                    remaining = None if cancellation is None else cancellation.remaining_seconds()
-                    if (
-                        not state.wait_for_quota
-                        or retry_after <= 0
-                        or remaining is None
-                        or not math.isfinite(remaining)
-                        or retry_after >= remaining
-                    ):
-                        raise RateLimitDeferred(
-                            extract_apex_domain(url), retry_after, request_cost_for_url(url),
-                        )
-                    # A denied reservation has already released its database
-                    # lock. Wait locally, then compete for admission again;
-                    # neither waiting nor denial starts a transport attempt.
-                    wake_at = time.monotonic() + float(retry_after)
-                    while True:
-                        cancellation.raise_if_cancelled()
-                        delay = wake_at - time.monotonic()
-                        if delay <= 0:
-                            break
-                        time.sleep(min(delay, 0.05))
-            if first_request:
-                # Quota waiting precedes the measured transfer; redirects share its clock.
-                started_ns = time.monotonic_ns()
-                first_request = False
-
-        hooks = client.event_hooks["request"]
-        hooks.append(before_send)
+        # Keep the encoded query, form or multipart bytes exactly as HTTPX sends them.
+        requested = canonical_wire_url(str(request.url))
+        request_body = request.read() if method not in {"GET", "HEAD"} else None
+        request_type = None
+        if request_body is not None:
+            request_type = normalize_request_content_type_header(request.headers.get("content-type"))
+        if follow_redirects is None:
+            follow_redirects = client.follow_redirects
+        self._admit(requested, state, delay_seconds)
+        # Waiting and acquiring the quota lock both consume the task's deadline.
+        self._bound_timeout(request)
         started_ns = time.monotonic_ns()
         response = None
         chunks: list[bytes] = []
@@ -324,9 +353,9 @@ class DirectHttpClient:
                 response,
                 body=b"".join(chunks),
                 requested_url=requested,
-                method=fetch.method,
-                request_body=fetch.body if fetch.method == "POST" else None,
-                request_content_type=fetch.content_type,
+                method=method,
+                request_body=request_body,
+                request_content_type=request_type,
                 finished_at=datetime.now(UTC),
                 elapsed_ns=time.monotonic_ns() - started_ns,
                 response_type=resolved_type,
@@ -347,17 +376,20 @@ class DirectHttpClient:
                 response = None
                 chunks = []
                 resolved_type = None
-                response = client.send(request, stream=True, follow_redirects=False)
+                response = client.send(request, stream=True, follow_redirects=False, auth=auth if not history else None)
                 response.history = list(history)
-                redirect = client.follow_redirects and response.next_request is not None
+                redirect = follow_redirects and response.next_request is not None
                 if redirect:
                     # Navigation does not need an intermediate response body.
                     response.close()
                     history.append(response)
                     request = response.next_request
+                    self._bound_timeout(request)
                     _set_cookie_header(request, client.cookies)
                     continue
-                first_header = lambda name: next(iter(response.headers.get_list(name)), "")
+                def first_header(name, headers=response.headers):
+                    return next(iter(headers.get_list(name)), "")
+
                 type_args = (
                     str(response.url), first_header("content-type"),
                     first_header("content-disposition"), first_header("x-content-type-options"),
@@ -409,6 +441,9 @@ class DirectHttpClient:
             if cancellation is not None:
                 cancellation.raise_if_cancelled()
             fetched = received_response()
+            provider = _challenge_provider(fetched)
+            if provider is not None:
+                fetched = replace(fetched, challenge_provider=provider)
             if state.on_response is not None:
                 state.on_response(fetched)
             return fetched
@@ -422,11 +457,10 @@ class DirectHttpClient:
                 partial_response=partial,
             )
             err.elapsed_ns = elapsed_ns
-            if state.on_failure is not None:
-                state.on_failure(fetch, err)
+            if state.on_failure is not None and method in {"GET", "POST"}:
+                state.on_failure(FetchRequest(requested, method, request_body or b"", request_type), err)
             raise err from failure
         finally:
-            hooks.remove(before_send)
             if response is not None:
                 response.close()
 
@@ -442,12 +476,62 @@ class DirectHttpClient:
         if self._owned:
             self._client.close()
 
-    def __enter__(self) -> DirectHttpClient:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc_info: object) -> None:
         del exc_info
         self.close()
+
+
+def _apply_fetch_defaults(fetch: FetchRequest, options: dict) -> None:
+    """Explicit HTTPX options replace the corresponding FetchRequest defaults."""
+    headers = httpx.Headers(fetch.headers)
+    if options.get("headers") is not None:
+        headers.update(options["headers"])
+    options["headers"] = headers
+    options.setdefault("cookies", fetch.cookies)
+    if "timeout" not in options:
+        options.setdefault("timeout_seconds", fetch.timeout_seconds)
+    if "proxy_route" not in options and "proxy_url" not in options:
+        options.update(proxy_route=fetch.proxy_route, proxy_url=fetch.proxy_url)
+    if fetch.method == "POST" and not options.keys() & {"body", "content", "json", "data", "files"}:
+        options["body"] = fetch.body
+        if "content-type" not in headers:
+            options.setdefault("content_type", fetch.content_type)
+
+
+def request_delay_seconds() -> float:
+    """Inverse-CDF sampling for a density proportional to t**-1.2 on [3, 15]."""
+    power = 1 - 1.2
+    sample = random.uniform(15 ** power, 3 ** power) ** (1 / power)
+    return min(15.0, max(3.0, sample))
+
+
+def _challenge_provider(response: FetchedResponse) -> str | None:
+    if "cf-mitigated" in response.headers:
+        challenge = aisolver.detect_challenge(_buffered_response(response, body=b""))
+        if challenge:
+            return challenge.provider
+    if mime_essence(response.effective_mime_type or response.content_type) not in HTML_MEDIA_TYPES:
+        return None
+
+    # aisolver only inspects the first 128 KiB. Decode in small feeds so a long
+    # compressed document need not be expanded in full just to inspect its title.
+    limit = 128 * 1024
+    if response.content_encoding:
+        encoding = response.content_encoding.lower().replace("x-gzip", "gzip")
+        wire = response.body
+        chunks = (wire[i:i + 4096] for i in range(0, len(wire), 4096))
+        local = httpx.Response(response.status_code, headers={"Content-Encoding": encoding}, content=chunks)
+        try:
+            sample = next(local.iter_bytes(chunk_size=limit), b"")
+        except httpx.DecodingError:
+            return None  # The original bytes remain available to the package.
+    else:
+        sample = response.body[:limit]
+    challenge = aisolver.detect_challenge(_buffered_response(response, body=sample))
+    return challenge.provider if challenge else None
 
 
 def _cookie_policy() -> DefaultCookiePolicy:
@@ -577,7 +661,7 @@ def _fetched_response(
     *,
     body: bytes,
     requested_url: str,
-    method: str,
+    method: HttpMethod,
     request_body: bytes | None,
     request_content_type: str | None,
     finished_at: datetime,
@@ -587,7 +671,7 @@ def _fetched_response(
     cookies = tuple(_response_cookie(cookie) for cookie in response.cookies.jar)
     return FetchedResponse(
         requested_url=requested_url,
-        request_method=method,  # type: ignore[arg-type]
+        request_method=method,
         request_body=request_body,
         request_content_type=request_content_type,
         body=body,
@@ -628,4 +712,4 @@ def _response_cookie(cookie: Cookie) -> dict[str, object]:
     return value
 
 
-__all__ = ["DirectHttpClient"]
+__all__ = ["DEFAULT_REQUEST_HEADERS", "DirectHttpClient", "request_delay_seconds"]

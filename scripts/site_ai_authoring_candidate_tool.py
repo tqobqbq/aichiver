@@ -34,24 +34,24 @@ def _payload(root: Path, package_id: int) -> dict[str, object]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group()
-    action.add_argument("--api", nargs="*", metavar="TOPIC", help="list SDK topics, or show one or more topics/functions/records; does not execute candidate code")
+    action.add_argument("--api", nargs="*", metavar="TOPIC", help="list topics, show signatures and contracts, or expand a qualified symbol such as http.get")
+    action.add_argument("--check", action="store_true", help="check files, direct SDK call signatures and frontend assets without importing package code (default)")
     action.add_argument("--validate", action="store_true", help="run actual prepare and trial with SQL rollback")
     action.add_argument("--init-ui", metavar="NAME", help="copy shared frontend assets and descriptor; NAME is a stable URL segment, e.g. site-archive; display title uses Frontend.title; no overwrite; see --api ui")
+    parser.add_argument("--detail", action="store_true", help="include full method and record documentation for --api topics")
     parser.add_argument("--static-root", default="web", help="package-relative asset directory for --init-ui (default: web)")
     args = parser.parse_args()
+    if args.detail and not args.api:
+        parser.error("--detail requires --api TOPIC")
     started = time.monotonic()
     phase = "api" if args.api is not None else "configuration"
     root = Path(os.environ.get("AICHIVER_CANDIDATE_ROOT") or Path.cwd()).resolve()
     try:
         returncode = 0
         if args.api is not None:
-            from aichiver.authoring.sdk_reference import sdk_reference
+            from aichiver.authoring.sdk_reference import sdk_help
 
-            topics = list(dict.fromkeys(args.api))
-            payload = (
-                {"references": [sdk_reference(topic) for topic in topics]} if len(topics) > 1
-                else sdk_reference(topics[0] if topics else None)
-            )
+            payload = sdk_help(args.api, detail=args.detail)
         elif args.init_ui is not None:
             from aichiver.package_ui import initialize
 

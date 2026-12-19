@@ -67,6 +67,29 @@ def test_unknown_status_stays_unknown_and_post_request_body_identity_is_exposed(
     assert "final_url" not in payload
 
 
+def test_capture_listing_paginates_and_shortens_only_optional_fields(monkeypatch, capsys):
+    from contextlib import nullcontext
+
+    def previous(db, *, capture_kind, apex_domain_id, max_capture_id, limit):
+        assert (capture_kind, apex_domain_id, max_capture_id, limit) == ("get", 9, 122, 8)
+        return [122, 121]
+
+    rows = [_selection(id=122), _selection(id=121, error_kind=GetUrlErrorKind.NETWORK_ERROR,
+                                          error_message="x" * 300, body_size=None)]
+    monkeypatch.setenv("AICHIVER_DATABASE_URL", "sqlite://")
+    monkeypatch.setattr(tool, "_session", lambda _: nullcontext())
+    monkeypatch.setattr(tool.capture_lookup, "domain_capture_ids", previous)
+    monkeypatch.setattr(tool.capture_lookup, "capture_selections", lambda db, **_: rows)
+    args = ["captures", "--apex-domain-id", "9", "--kind", "get", "--before-id", "123"]
+    assert tool.main(args) == 0
+    latest, failed = json.loads(capsys.readouterr().out)["captures"]
+    assert "request" not in latest and "error_message" not in latest["capture"]
+    assert failed["capture"]["error_message"] == "x" * 200 + "…"
+    assert tool.main([*args, "--detail"]) == 0
+    assert json.loads(capsys.readouterr().out)["captures"] == [tool._selection_payload(row) for row in rows]
+    assert tool._selection_payload(_selection(kind="post"), detail=False)["request"]["body_artifact_id"] == 27
+
+
 @pytest.mark.parametrize("body_size", [None, 0, 23])
 def test_failed_capture_preserves_error_and_distinguishes_absent_and_empty_body(body_size) -> None:
     payload = tool._selection_payload(_selection(
@@ -94,6 +117,7 @@ def test_apex_domain_id_argument_accepts_signed_int32(value: int) -> None:
         ["--apex-domain-id=1.0"],
         ["--apex-domain-id=1", "--limit=0"],
         ["--apex-domain-id=1", "--limit=33"],
+        ["--apex-domain-id=1", "--before-id=-1"],
     ],
 )
 def test_arguments_reject_values_outside_their_bounds(arguments: list[str]) -> None:

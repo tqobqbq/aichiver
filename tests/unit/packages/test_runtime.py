@@ -795,6 +795,25 @@ def test_validation_rejects_invalid_frontend_registration_before_starting_a_cell
         runtime.close()
 
 
+def test_sdk_signature_check_only_runs_during_candidate_validation(tmp_path):
+    snapshot = _package(tmp_path, 1)
+    (snapshot.source / "unused.py").write_text(
+        "from site_package_sdk import UrlCandidate\n"
+        "def make(url): return UrlCandidate(url, topic_score=1)\n"
+    )
+    runtime = _runtime({1: snapshot})
+    try:
+        for retain in (False, True):
+            with pytest.raises(PackageContractError, match="unused.py:2.*topic_score") as caught:
+                runtime.validate(snapshot, retain=retain)
+            assert caught.value.validation_report.phase == "structure"
+            assert caught.value.validation_report.sdk_calls == {}
+        runtime.prepare(snapshot)
+        assert _call(runtime, 1, "count")["count"] == 1
+    finally:
+        runtime.close()
+
+
 def test_prepare_callback_stays_in_the_host_and_runs_before_commit(tmp_path):
     snapshot = _package(tmp_path, 1)
     events = []

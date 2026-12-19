@@ -154,7 +154,7 @@ def test_codex_runs_via_migagent_with_cgroup_env_strip_proxy_exclusion_and_resum
         AgentRequest(
             cwd=tmp_path, prompt="repair", scene=Scene.INITIAL_GENERATION.value, timeout_seconds=60,
             scope_path=[Scene.INITIAL_GENERATION.scope], output_mode="json", output_schema=ControlEnvelope.model_json_schema(),
-            session_id=first.continuation, previous_profile=policy.configuration.profiles[0],
+            session_id=first.session_id, previous_profile=policy.configuration.profiles[0],
         ),
         ctx,
     )
@@ -170,20 +170,20 @@ def test_codex_runs_via_migagent_with_cgroup_env_strip_proxy_exclusion_and_resum
     assert calls[0]["package_id"] == 17
     assert calls[0]["cgroup_root"] == tmp_path / "cgroup"
     assert len(created) == len(settled) == 2
-    assert first.value.model_dump() == second.value.model_dump() == {"action": "submit", "reason": "ready", "bind_apexes": []}
-    assert first.continuation == second.continuation == "thread-1"
-    assert first.metrics.input_tokens == 40
-    assert first.metrics.cached_input_tokens == 30
-    assert first.metrics.output_tokens == 4
-    assert first.metrics.tool_call_count == 2
-    assert first.metrics.tool_name_counts == {"command_execution": 1, "web_search": 1}
-    assert first.metrics.model_invoked is True
-    assert first.metrics.usage_status == "complete"
+    assert first.validated_output.model_dump() == second.validated_output.model_dump() == {"action": "submit", "reason": "ready", "bind_apexes": []}
+    assert first.session_id == second.session_id == "thread-1"
+    assert first.metrics().input_tokens == 40
+    assert first.metrics().cached_input_tokens == 30
+    assert first.metrics().output_tokens == 4
+    assert first.metrics().tool_call_count == 2
+    assert first.metrics().tool_name_counts == {"command_execution": 1, "web_search": 1}
+    assert first.metrics().model_invoked is True
+    assert first.metrics().usage_status == "complete"
     finished = [event for event in events if event.get("event") == "attempt_finished"]
     assert len(finished) == 2 and finished[0]["session_id"] == "thread-1"
 
 
-def test_claude_runs_via_migagent_with_safe_mode_dedup_and_subagent_partial_usage(tmp_path, monkeypatch):
+def test_claude_uses_configured_permissions_and_deduplicates_subagent_usage(tmp_path, monkeypatch):
     calls, events = [], []
     child = {
         **_CLAUDE_ASSISTANT,
@@ -205,6 +205,7 @@ def test_claude_runs_via_migagent_with_safe_mode_dedup_and_subagent_partial_usag
     _mock_cli_process(monkeypatch, run)
     monkeypatch.setenv("AICHIVER_SECRET_LEAK", "strip-me")
     policy = _policy("claude", model="sonnet", effort="high")
+    policy.configuration.profiles[0].extra_args = ["--permission-mode", "acceptEdits", "--settings", '{"ultracode":true}']
     executor = SceneExecutor(lambda: policy)
     result = executor.run(
         ControlEnvelope,
@@ -216,16 +217,16 @@ def test_claude_runs_via_migagent_with_safe_mode_dedup_and_subagent_partial_usag
     )
     argv = calls[0]["argv"]
     assert argv[0] == "claude1"
-    assert "--safe-mode" in argv
-    assert json.loads(argv[argv.index("--settings") + 1]) == {"ultracode": False}
+    assert argv[argv.index("--permission-mode") + 1] == "acceptEdits"
+    assert json.loads(argv[argv.index("--settings") + 1]) == {"ultracode": True}
     assert "AICHIVER_SECRET_LEAK" not in calls[0]["env"]
-    assert result.continuation == "claude-session"
-    assert result.value.model_dump() == _CLAUDE_RESULT["structured_output"]
-    assert result.metrics.input_tokens == 45
-    assert result.metrics.cached_input_tokens == 30
-    assert result.metrics.output_tokens == 12
-    assert result.metrics.tool_name_counts == {"Bash": 1, "Read": 1}
-    assert result.metrics.usage_status == "partial"
+    assert result.session_id == "claude-session"
+    assert result.validated_output.model_dump() == _CLAUDE_RESULT["structured_output"]
+    assert result.metrics().input_tokens == 45
+    assert result.metrics().cached_input_tokens == 30
+    assert result.metrics().output_tokens == 12
+    assert result.metrics().tool_name_counts == {"Bash": 1, "Read": 1}
+    assert result.metrics().usage_status == "partial"
     finished = [event for event in events if event.get("event") == "attempt_finished"]
     assert finished[0]["raw_response"]["subtype"] == "success"
 
@@ -280,10 +281,10 @@ def test_antigravity_and_droid_cli_adapters_run_inside_host_cgroup(tmp_path, mon
         ),
         _context(tmp_path),
     )
-    assert res.value.action == "skip"
+    assert res.validated_output.action == "skip"
     assert calls[0]["cgroup_root"] == tmp_path / "cgroup"
-    assert res.metrics.adapter == adapter
-    assert res.metrics.input_tokens > 0
+    assert res.metrics().adapter == adapter
+    assert res.metrics().input_tokens > 0
 
 
 def test_http_adapter_runs_stateless_page_labeling_without_cgroup(tmp_path, monkeypatch):
@@ -331,11 +332,11 @@ def test_http_adapter_runs_stateless_page_labeling_without_cgroup(tmp_path, monk
         ),
         AdapterContext({}, authoring_cgroup_root=None, on_event=events.append),
     )
-    assert res.value.direct.value == "strong"
-    assert res.value.discovery.value == "useful"
-    assert res.metrics.adapter == "openai_responses"
-    assert res.metrics.input_tokens == 50
-    assert res.metrics.output_tokens == 8
+    assert res.validated_output.direct.value == "strong"
+    assert res.validated_output.discovery.value == "useful"
+    assert res.metrics().adapter == "openai_responses"
+    assert res.metrics().input_tokens == 50
+    assert res.metrics().output_tokens == 8
     finished = [event for event in events if event.get("event") == "attempt_finished"]
     assert finished[0]["raw_response"] == '{"direct":"strong","discovery":"useful"}'
 
@@ -385,7 +386,7 @@ def test_pydantic_validation_failure_records_raw_response_and_falls_back(tmp_pat
         _context(tmp_path, events=events),
     )
     assert len(calls) == 2
-    assert result.value.action == "submit"
+    assert result.validated_output.action == "submit"
     finished = [event for event in events if event.get("event") == "attempt_finished"]
     assert finished[0]["raw_response"] == bad
     assert finished[0]["error_category"] == "output_invalid"

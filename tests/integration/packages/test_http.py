@@ -11,12 +11,14 @@ from sqlalchemy.orm import sessionmaker
 
 from aichiver.capture.politeness.postgres import PostgresApexThrottle
 from aichiver.db.models import ApexDomain, ApexRateLimitWindow
-from aichiver.packages.factory import build_host_resources, production_environment_factory
+from aichiver.packages.factory import (
+    build_host_resources,
+    production_environment_factory,
+)
 from aichiver.packages.layout import PackageLayout
 from aichiver.packages.runtime import PackageRuntime
 from aichiver.packages.source.contracts import RuntimeSnapshot
 from site_package_sdk import ProcessUrlRequest, ProcessUrlResult
-
 
 _ROUTER = """
 from os import getpid
@@ -42,6 +44,13 @@ def test_calls_share_quota_and_http_pool_but_never_cookies(
     # This test observes our local connection pool, not an environment proxy's.
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    delays = []
+
+    def request_delay():
+        delays.append(0.01)
+        return delays[-1]
+
+    monkeypatch.setattr("aichiver.packages.factory.request_delay_seconds", request_delay)
     observed = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -110,6 +119,7 @@ def test_calls_share_quota_and_http_pool_but_never_cookies(
         # Persisted deadlines round up to the next whole ProjectSecond.
         assert 1 <= deferred.retry_after_seconds <= 61
         assert len(observed) == 2
+        assert len(delays) == 3
         with engine.connect() as connection:
             assert connection.scalar(
                 sa.select(ApexRateLimitWindow.used_cost).where(

@@ -7,6 +7,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -26,7 +27,7 @@ from aichiver.authoring.generation.terminal import (
     DiscoveryEnvelope,
     RuntimeRepairEnvelope,
 )
-from aichiver.authoring.global_notes import GlobalNotesMode, read_shared_global_notes
+from aichiver.authoring.global_notes import GlobalNotesConflict, GlobalNotesMode, read_shared_global_notes
 from aichiver.authoring.job_models import GenerationRequest
 from aichiver.authoring.llm import AuthoringProcessCancelled, LLMError
 from aichiver.authoring.service import AuthoringService
@@ -54,6 +55,8 @@ def _write_checkpoint(
         result = {"status": "succeeded", "structured_output": {"action": "submit", "reason": "ok", "bind_apexes": []}}
     elif result is None and state in {"cancelled", "failed"}:
         result = {"status": state, "error": {"category": "cancelled" if state == "cancelled" else "provider_unavailable", "message": state}}
+    if result is not None:
+        result.update(run_id=run_id, session_id=session_id)
     payload = {
         "run_id": run_id,
         "state": state,
@@ -65,7 +68,7 @@ def _write_checkpoint(
             "timeout_seconds": timeout_seconds,
             "metadata": {"job_id": job_id, "package_id": package_id, "phase": phase, "task_context": {}},
         },
-        "attempts": [{"number": 1, "profile": profile.model_dump(mode="json"), "elapsed_seconds": 0.1}],
+        "attempts": [{"number": 1, "profile": profile.model_dump(mode="json"), "state": state, "elapsed_seconds": 0.1}],
         "result": result,
     }
     (run / "checkpoint.json").write_text(json.dumps(payload), encoding="utf-8")
@@ -127,6 +130,7 @@ def authoring(tmp_path: Path):
     )
     database = Mock()
     database.get.return_value = SimpleNamespace(id=3, apex_hostname="example.test", current_commit_oid=None)
+    database.execute.return_value.all.return_value = []
     state = SimpleNamespace(
         mode=GlobalNotesMode.AUTO,
         calls=[],
@@ -211,7 +215,7 @@ def authoring(tmp_path: Path):
     state.job = JobSnapshot(
         job_id=1, apex_domain_id=3, target_package_id=2,
         operation=OP_CREATE, state=STATE_GENERATING,
-        review_instruction=None, candidate_commit_oid=None,
+        instruction=None, candidate_commit_oid=None,
         claim_epoch=1,
     )
     state.request = GenerationRequest(
@@ -236,37 +240,37 @@ def test_missing_subject_fails_before_catalog_or_provider(authoring, operation):
     assert not authoring.service._open_sessions
 
 
-def test_conversation_resumes_one_provider_session_with_repair_feedback(authoring):
+def test_every_turn_of_a_conversation_starts_a_new_provider_session_with_repair_feedback(authoring):
     service = authoring.service
     request = authoring.request
     with service.generation_conversation(authoring.job):
         assert service.generate(request) == ControlEnvelope.model_validate(authoring.result)
         feedback = replace(
             request,
-            job=replace(authoring.job, review_instruction="Preserve the media captions"),
+            job=replace(authoring.job, instruction="Preserve the media captions"),
             validation_feedback=ValidationFeedback("RuntimeError", "candidate needs repair"),
         )
         assert service.generate(feedback) == ControlEnvelope.model_validate(authoring.result)
 
     first, repair = authoring.calls
-    assert first.continuation is None
-    assert repair.continuation == "session-1"
+    assert first.continuation is None and repair.continuation is None
+    assert first.session_mode == repair.session_mode == "new"
     assert {call.workspace for call in authoring.calls} == {request.workspace}
     assert {(call.profile.model, call.profile.effort) for call in authoring.calls} == {("model", "high")}
     assert repair.schema == ControlEnvelope.model_json_schema()
     assert "validation_summary" in repair.prompt
     assert "Preserve the media captions" in repair.prompt
-    # The continued session already holds the matching system_prompt; the repair sends only its stage prompt.
+    # A new session always receives the full system prompt.
     principles = (authoring.knowledge / "script-design-principles.md").read_text()
     assert first.system_prompt is not None and first.system_prompt.count(principles) == 1
-    assert repair.system_prompt is None
+    assert repair.system_prompt is not None and repair.system_prompt.count(principles) == 1
     assert repair.prompt.count(principles) == 0
     assert "TARGET CONTEXT" in repair.prompt
     assert "Read AICHIVER_AUTHORING_QUICKSTART" not in repair.prompt
     assert not authoring.service._open_sessions
 
 
-def test_separate_workflow_steps_resume_authoring_session_without_repeating_system_prompt(authoring):
+def test_separate_workflow_steps_never_resume_the_previous_authoring_session(authoring):
     """Mirrors workflow_graph: each generate_step opens its own generation_conversation."""
     service = authoring.service
     request = authoring.request
@@ -282,8 +286,8 @@ def test_separate_workflow_steps_resume_authoring_session_without_repeating_syst
 
     first, repair = authoring.calls
     assert first.continuation is None and first.system_prompt is not None
-    assert repair.continuation == "session-1"
-    assert repair.system_prompt is None
+    assert repair.continuation is None and repair.session_mode == "new"
+    assert repair.system_prompt == first.system_prompt
     assert "validation_summary" in repair.prompt
 
 
@@ -291,7 +295,7 @@ def test_a_new_provider_session_always_receives_the_full_prompt(authoring):
     from aichiver.authoring.execution_policy import Scene, default_execution_policy
 
     policy = default_execution_policy(authoring.config)
-    policy.configuration.scenes[Scene.VALIDATION_REPAIR.value].session_mode = "new"
+    assert policy.configuration.scenes[Scene.VALIDATION_REPAIR.value].session_mode == "new"
     authoring.service.executor.policy = lambda: policy
     repair = replace(authoring.request, validation_feedback=ValidationFeedback("ValueError", "repair it"))
     principles = (authoring.knowledge / "script-design-principles.md").read_text()
@@ -300,6 +304,20 @@ def test_a_new_provider_session_always_receives_the_full_prompt(authoring):
         authoring.service.generate(repair)
     assert [(call.system_prompt or "").count(principles) for call in authoring.calls] == [1, 1]
     assert authoring.calls[1].continuation is None
+
+
+def test_replayed_discovery_checks_its_original_package_catalog(authoring):
+    from aichiver.authoring.generation.errors import AuthoringError
+
+    snapshot = Mock(return_value=TargetCatalogSnapshot("example.test", ()))
+    authoring.service._catalog.snapshot = snapshot
+    authoring.discovery_result.update(action="reuse", package_id=99)
+    selection = replace(authoring.job, operation=OP_SELECT, target_package_id=None, llm_job_id=17)
+    for _ in range(2):
+        with pytest.raises(AuthoringError, match="outside its catalog"):
+            authoring.service.select_target(selection)
+    snapshot.assert_called_once()
+    assert len(authoring.calls) == 1
 
 
 def test_generation_preserves_the_model_refusal_reason(authoring):
@@ -311,11 +329,11 @@ def test_generation_preserves_the_model_refusal_reason(authoring):
     )
 
 
-@pytest.mark.parametrize("scene", ["manual_repair", "review_revision"])
-def test_human_conversation_can_answer_without_submitting_a_candidate(authoring, scene):
+def test_human_conversation_can_answer_without_submitting_a_candidate(authoring):
+    scene = "manual_repair"
     authoring.result = {"action": "answer", "reason": "末页没有下一页链接，因此直接结束遍历。", "bind_apexes": []}
     job = replace(authoring.job, allow_answer=True, generation_scene=scene,
-                  review_instruction="解释为什么这样处理末页", conversation_id=7)
+                  instruction="解释为什么这样处理末页", conversation_id=7)
 
     result = authoring.service.generate(replace(authoring.request, job=job))
 
@@ -350,45 +368,25 @@ def test_automatic_work_cannot_finish_with_a_conversation_answer(authoring, case
     assert authoring.calls[0].schema != ConversationEnvelope.model_json_schema()
 
 
-def test_new_conversation_does_not_inherit_a_completed_provider_session(authoring):
-    from aichiver.authoring.execution_policy import Scene
-
-    authoring.policy.configuration.scenes[Scene.INITIAL_GENERATION.value].session_mode = "resume"
-    authoring.service.generate(authoring.request)
-    new_job = replace(authoring.job, conversation_id=8, conversation_mode="new")
-
-    authoring.service.generate(replace(authoring.request, job=new_job))
-
-    assert authoring.calls[1].continuation is None
-    assert authoring.calls[1].session_mode == "new"
-
-
-def test_continue_uses_the_selected_conversation_even_after_a_failed_job(authoring):
+def test_repair_never_resumes_a_previous_job_session(authoring):
     from aichiver.authoring.state import OP_REPAIR
 
-    with authoring.service._database() as db:
-        db.scalars.return_value = [90, 89]
-    for job_id, state in ((89, "succeeded"), (90, "failed")):
-        _write_checkpoint(
-            authoring.service.audit_root,
-            f"job-{job_id}-authoring-source",
-            job_id=job_id,
-            package_id=2,
-            profile=authoring.config,
-            state=state,
-            session_id=f"selected-session-{job_id}",
-        )
-    job = replace(authoring.job, job_id=91, operation=OP_REPAIR, conversation_id=7,
-                  conversation_mode="resume", generation_scene="manual_repair", allow_answer=True,
-                  review_instruction="继续说明上次的问题")
+    _write_checkpoint(
+        authoring.service.audit_root,
+        "job-89-authoring-source",
+        job_id=89,
+        package_id=2,
+        profile=authoring.config,
+        state="succeeded",
+        session_id="previous-session-89",
+    )
+    job = replace(authoring.job, job_id=91, operation=OP_REPAIR, generation_scene="manual_repair",
+                  instruction="继续说明上次的问题")
 
     authoring.service.generate(replace(authoring.request, job=job))
 
-    assert authoring.calls[0].continuation == "selected-session-90"
-    assert authoring.calls[0].session_mode == "resume"
-    assert "current workspace" in authoring.calls[0].prompt
-    query = db.scalars.call_args.args[0]
-    assert query.compile().params["conversation_id_1"] == 7
+    assert authoring.calls[0].continuation is None
+    assert authoring.calls[0].session_mode == "new"
 
 
 def test_runtime_diagnosis_receives_evidence_and_can_resume_unchanged(authoring):
@@ -427,6 +425,8 @@ def test_resume_is_unavailable_outside_initial_runtime_diagnosis(authoring, stag
 def test_auto_notes_publish_at_turn_end_even_when_the_provider_fails(authoring):
     def fail_after_notes(turn):
         turn.workspace.joinpath("GLOBAL_NOTES.md").write_text("useful notes\n")
+        evidence = Path(authoring.adapters[-1].context.environment["AICHIVER_EVIDENCE_DIR"])
+        (evidence / "global-notes.md").write_bytes("反例与取舍\r\n".encode())
         return AdapterResult(status="failed", error=ErrorInfo(category="process_error", message="provider interrupted"))
 
     authoring.callback = fail_after_notes
@@ -437,6 +437,51 @@ def test_auto_notes_publish_at_turn_end_even_when_the_provider_fails(authoring):
     assert not authoring.service.pending_global_notes_reviews
     # There is deliberately no valid candidate: notes never depend on validation.
     assert not authoring.request.workspace.joinpath("router.py").exists()
+    runner = authoring.service.executor.runner
+    run_id = runner.list_runs(prefix="job-1-authoring-")[0]["run_id"]
+    change = runner.read_json_artifact(run_id, "global-notes-change.json")
+    assert (change["job_id"], change["run_id"], change["turn_id"]) == (1, run_id, f"{run_id}-turn-1")
+    assert change["mode"] == "AUTO"
+    assert change["before"] == "baseline\n" and change["after"] == "useful notes\n"
+    assert change["before_sha256"] == sha256(b"baseline\n").hexdigest()
+    assert change["after_sha256"] == sha256(b"useful notes\n").hexdigest()
+    assert "-baseline\n+useful notes\n" in change["diff"]
+    assert change["evidence"] == {
+        "path": "evidence/global-notes.md", "sha256": sha256("反例与取舍\r\n".encode()).hexdigest(),
+    }
+    entry, = change["history"]
+    assert entry["action"] == "auto" and entry["changed"] and entry["shared_sha256"] == change["after_sha256"]
+
+
+def test_unchanged_shared_notes_only_retain_the_recovery_baseline(authoring):
+    authoring.service.generate(authoring.request)
+    runner = authoring.service.executor.runner
+    run_id = runner.list_runs(prefix="job-1-authoring-")[0]["run_id"]
+    assert runner.list_artifacts(run_id, "global-notes-*") == ["global-notes-baseline.json"]
+
+
+def test_notes_audit_keeps_failed_write_and_rejection_without_shared_file(authoring, monkeypatch):
+    authoring.mode = GlobalNotesMode.MANUAL
+    service = authoring.service
+    runner = service.executor.runner
+    with service.notes_turn(authoring.request.workspace, job_id=1, turn_id="one", run_id="run"):
+        (authoring.request.workspace / "GLOBAL_NOTES.md").write_text("proposal\n")
+        (runner.artifact_dir("run", "evidence") / "global-notes.md").symlink_to(
+            authoring.knowledge / "global-notes.md",
+        )
+
+    def fail(*args, **kwargs):
+        raise OSError("write failed")
+
+    monkeypatch.setattr("aichiver.authoring.global_notes.replace_shared_global_notes", fail)
+    with pytest.raises(OSError, match="write failed"):
+        service.decide_global_notes_review(1, "one", 0, approve=True)
+    (authoring.knowledge / "global-notes.md").unlink()
+    assert not service.decide_global_notes_review(1, "one", 0, approve=False)
+    change = runner.read_json_artifact("run", "global-notes-change.json")
+    assert change["evidence"] is None
+    assert [record["action"] for record in change["history"]] == ["pending", "write_failed", "rejected"]
+    assert change["history"][-1]["shared_sha256"] is None
 
 
 def test_notes_read_the_current_baseline_and_mode_for_every_turn(authoring):
@@ -461,6 +506,10 @@ def test_notes_read_the_current_baseline_and_mode_for_every_turn(authoring):
         assert "+revision-2" in review.diff
         service.decide_global_notes_review(*key, review.revision, approve=False)
         assert read_shared_global_notes(authoring.knowledge) == "operator update\n"
+        rejected = service.executor.runner.read_json_artifact(review.audit.run_id, "global-notes-change.json")
+        assert rejected["mode"] == "MANUAL" and rejected["evidence"] is None
+        assert [entry["action"] for entry in rejected["history"]] == ["pending", "rejected"]
+        assert rejected["history"][-1]["shared_sha256"] == rejected["before_sha256"]
         service.generate(authoring.request)
         key, review = next(iter(service.pending_global_notes_reviews.items()))
         service.decide_global_notes_review(*key, review.revision, approve=True)
@@ -481,7 +530,16 @@ def test_empty_catalog_runs_real_discovery_with_a_separate_session(authoring):
     assert all(turn.continuation is None for turn in authoring.calls)
     discovery, authoring_turn = (adapter.context.environment for adapter in authoring.adapters)
     assert "AICHIVER_CANDIDATE_ROOT" not in discovery
+    assert discovery["AICHIVER_DISCOVERY_ROOT"] == str(authoring.calls[0].workspace)
+    assert "AICHIVER_DISCOVERY_ROOT" not in authoring_turn
+    assert "AICHIVER_RELEASE_ROOT" not in discovery and "AICHIVER_RELEASE_ROOT" not in authoring_turn
     assert authoring_turn["AICHIVER_CANDIDATE_ROOT"] == str(authoring.request.workspace.resolve())
+
+
+def test_authoring_exposes_the_published_source_for_comparison(authoring, tmp_path):
+    release = tmp_path / "release"
+    authoring.service.generate(replace(authoring.request, released_source=release))
+    assert authoring.adapters[0].context.environment["AICHIVER_RELEASE_ROOT"] == str(release)
 
 
 def test_discovery_returns_blacklist_evidence_to_host_without_authoring(authoring):
@@ -507,69 +565,6 @@ def test_discovery_wait_returns_signed_apex_id_without_starting_authoring(author
     assert len(authoring.calls) == 1 and not authoring.service._open_sessions
 
 
-def test_review_projects_apex_binding_ids_without_changing_the_saved_plan(authoring, monkeypatch):
-    authoring.policy.configuration.scenes["review"].profiles = ["default"]
-    bindings = [{"apex_domain_id": 7, "from_package_id": 0}]
-    job = replace(authoring.job, candidate_commit_oid="a" * 40, apex_bindings=bindings)
-    authoring.result = {"action": "accept", "reason": "the related domain is covered"}
-
-    def names(db, identities):
-        assert list(identities) == [7]
-        return {7: "related.example"}
-
-    monkeypatch.setattr("aichiver.authoring.service.apex_hostnames", names)
-    authoring.service.review(job, source=authoring.request.workspace, base_source=None)
-    facts = json.loads(authoring.calls[-1].prompt)
-    assert facts["apex_bindings"] == [{
-        "apex_domain_id": 7, "from_package_id": 0, "apex_hostname": "related.example",
-    }]
-    assert job.apex_bindings == [{"apex_domain_id": 7, "from_package_id": 0}]
-
-
-def test_review_recovers_exact_submission_task_and_evidence_after_restart(authoring):
-    from aichiver.authoring.state import OP_REPAIR
-    from aichiver.packages.contracts import ValidationReport
-
-    authoring.policy.configuration.scenes["review"].profiles = ["default"]
-    service = authoring.service
-    failure = {"type": "ValueError", "message": "missing chapter", "package_id": 2}
-    job = replace(authoring.job, operation=OP_REPAIR, runtime_error=json.dumps(failure))
-    request = replace(authoring.request, job=job, discovery_reason="Novel pages and their media host")
-    validation = ValidationReport(0.5, {"db.scalar": 3}, stages={"prepare": {}, "trial": {"db.scalar": 3}})
-    with service.generation_conversation(job):
-        submission = service.generate(request)
-        service.record_submission("a" * 40, submission)
-        service.record_validation("a" * 40, validation.as_dict())
-        service.record_submission("b" * 40, ControlEnvelope(action="submit", reason="a different candidate", bind_apexes=[]))
-        service.record_validation("b" * 40, ValidationReport(2.5, {}).as_dict())
-    evidence = Path(authoring.adapters[-1].context.environment["AICHIVER_EVIDENCE_DIR"])
-    (evidence / "readback.json").write_text('{"chapter_count":3}')
-    assert authoring.adapters[-1].context.environment["AICHIVER_TARGET_PACKAGE_ID"] == "2"
-    service.close()
-    authoring.service = AuthoringService(**authoring.service_args)
-    authoring.result = {"action": "accept", "reason": "task and retained evidence agree"}
-
-    review_job = replace(job, candidate_commit_oid="a" * 40)
-    authoring.service.review(review_job, source=request.workspace, base_source=None)
-
-    review_turn = authoring.calls[-1]
-    principles = (authoring.knowledge / "script-design-principles.md").read_text()
-    assert "Script design principles:\n" + principles in (review_turn.system_prompt or "")
-    facts = json.loads(review_turn.prompt)
-    assert facts["subject_term"] == "subject"
-    assert facts["apex_domain"] == "example.test"
-    assert facts["operation"] == "repair"
-    assert facts["runtime_error"] == failure
-    assert facts["discovery_reason"] == request.discovery_reason
-    assert facts["submission_reason"] == submission.reason
-    assert facts["candidate_commit_oid"] == "a" * 40
-    assert facts["validation"] == validation.as_dict()
-    assert facts["evidence_directory"] == str(evidence)
-    environment = authoring.adapters[-1].context.environment
-    assert environment["AICHIVER_EVIDENCE_DIR"] == str(evidence)
-    assert "AICHIVER_CANDIDATE_ROOT" not in environment
-
-
 def test_generation_keeps_durable_discovery_resolution_without_live_decision(authoring):
     job = replace(authoring.job, resolution="Discovery: observed relevant serial chapters")
     authoring.service.generate(replace(authoring.request, job=job))
@@ -577,44 +572,22 @@ def test_generation_keeps_durable_discovery_resolution_without_live_decision(aut
     assert context["previous_resolution"] == job.resolution
 
 
-def test_initial_generation_can_resume_the_completed_discovery_session(authoring):
-    from aichiver.authoring.execution_policy import Scene, default_execution_policy
-
-    policy = default_execution_policy(authoring.config)
-    policy.configuration.scenes[Scene.INITIAL_GENERATION.value].session_mode = "resume"
-    authoring.service.executor.policy = lambda: policy
+def test_initial_generation_never_resumes_the_completed_discovery_session(authoring):
     authoring.service._catalog.snapshot = lambda _apex: TargetCatalogSnapshot("example.test", ())
     selection = replace(authoring.job, operation=OP_SELECT, target_package_id=None)
     authoring.service.select_target(selection)
     authoring.service.generate(authoring.request)
     assert authoring.calls[0].continuation is None
-    assert authoring.calls[1].continuation == "session-1"
+    assert authoring.calls[1].continuation is None
     assert authoring.calls[1].workspace == authoring.request.workspace
-    # Discovery and Authoring have different system prompts, so Authoring must still send its system_prompt!
     assert authoring.calls[1].system_prompt is not None
     assert "AICHIVER_CANDIDATE_ROOT" in authoring.calls[1].system_prompt
 
 
-def test_session_policy_edits_apply_to_the_next_repair_in_an_open_conversation(authoring):
-    from aichiver.authoring.execution_policy import Scene, default_execution_policy
-
-    policy = default_execution_policy(authoring.config)
-    authoring.service.executor.policy = lambda: policy
-    repair = replace(authoring.request, validation_feedback=ValidationFeedback("ValueError", "repair it"))
-    with authoring.service.generation_conversation(authoring.job):
-        authoring.service.generate(authoring.request)
-        policy.configuration.scenes[Scene.VALIDATION_REPAIR.value].session_mode = "new"
-        authoring.service.generate(repair)
-        policy.configuration.scenes[Scene.VALIDATION_REPAIR.value].session_mode = "resume"
-        authoring.service.generate(repair)
-    assert [turn.continuation for turn in authoring.calls] == [None, None, "session-2"]
-
-
-def test_manual_repair_resumes_the_session_for_the_current_published_commit(authoring, tmp_path):
+def test_manual_repair_does_not_resume_the_session_of_the_current_published_commit(authoring, tmp_path):
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
 
-    from aichiver.authoring.execution_policy import Scene, default_execution_policy
     from aichiver.authoring.state import OP_REPAIR, STATE_SUCCEEDED
     from aichiver.db.models import ApexDomain, AuthoringWorkflow, Base, SiteAiPackage
 
@@ -637,14 +610,12 @@ def test_manual_repair_resumes_the_session_for_the_current_published_commit(auth
                 session_id=f"source-session-{job_id}",
             )
         db.commit()
-    policy = default_execution_policy(authoring.config)
-    policy.configuration.scenes[Scene.MANUAL_REPAIR.value].session_mode = "resume"
-    authoring.service.executor.policy = lambda: policy
     authoring.service._database = sessions
     try:
         job = replace(authoring.job, operation=OP_REPAIR, generation_scene="manual_repair")
         authoring.service.generate(replace(authoring.request, job=job))
-        assert authoring.calls[0].continuation == "source-session-90"
+        assert authoring.calls[0].continuation is None
+        assert authoring.calls[0].session_mode == "new"
     finally:
         engine.dispose()
 
@@ -676,8 +647,7 @@ def test_authoring_audit_keeps_full_context_and_exact_requests(authoring, tmp_pa
         checkpoints.append(checkpoint)
         full_system = checkpoint["request"]["system_prompt"]
         assert (authoring.knowledge / "script-design-principles.md").read_text() in full_system
-        assert (turn.system_prompt == full_system) is (index == 1)
-        assert (turn.system_prompt is None) is (index == 2)
+        assert turn.system_prompt == full_system
         events = [json.loads(line) for line in run.joinpath("events.jsonl").read_text().splitlines()]
         assert any(e["event"] == "attempt_started" for e in events)
         assert events[-1]["event"] == "turn_completed"
@@ -716,17 +686,16 @@ def test_fallback_audits_each_final_request_before_invocation(authoring, tmp_pat
             checkpoint = runner.get_run(repair_run_id)
             assert checkpoint["session_id"] == turn.continuation
             assert checkpoint["attempts"][-1]["profile"] == saved["profile"]
+            assert turn.continuation is None
             if attempt == 1:
-                assert turn.continuation == "session-1"
                 return AdapterResult(
                     status="failed",
                     error=ErrorInfo(category="output_invalid", message="invalid output"),
                     elapsed_seconds=0.1,
                 )
-            assert turn.continuation is None
             full_context = checkpoint["request"]["prompt"]
-            assert turn.prompt.startswith(full_context)
-            assert "Earlier provider conversation history is unavailable" in turn.prompt[len(full_context):]
+            assert turn.prompt == full_context
+            assert "repair it" in turn.prompt
 
         authoring.callback = inspect_then_fail_once
         assert authoring.service.generate(repair) == ControlEnvelope.model_validate(authoring.result)
@@ -754,7 +723,9 @@ def test_checkpoint_recovers_without_provider_events_and_keeps_notes(authoring, 
     authoring.callback = capture_running_checkpoint
     authoring.service.generate(replace(request, deadline_monotonic=time.monotonic() + 42))
     assert saved["state"] == "running" and saved["result"] is None
-    # Restore the durable snapshot taken during the provider call, as on a process crash.
+    # Restore the durable snapshot taken during the provider call, as on a process crash,
+    # including a legacy removed key to verify resume never re-validates old checkpoints.
+    saved["request"]["resume_prompt"] = None
     runner.run_store.save_checkpoint(run_id, saved)
     if audit is not None:
         run.joinpath("events.jsonl").write_text(audit, encoding="utf-8")
@@ -822,12 +793,11 @@ def test_interrupted_repair_wins_over_prior_result_and_config_switch_keeps_work(
     if new_config is not None:
         authoring.policy = default_execution_policy(new_config, 60)
     authoring.callback = None
-    started = time.monotonic()
     service.generate(authoring.request)
     resumed = authoring.calls[-1]
-    assert resumed.continuation == (None if new_config is not None and new_config.adapter == "claude" else "session-1")
+    assert resumed.continuation is None
     assert "preserve this repair feedback" in resumed.prompt
-    assert resumed.deadline <= started + 60.1
+    assert 0 < resumed.profile.timeout_seconds <= 60
     assert workspace.joinpath("site.py").read_text() == "completed work"
     assert authoring.adapters[-1].name == (new_config or authoring.config).adapter
     succeeded = [
@@ -836,6 +806,35 @@ def test_interrupted_repair_wins_over_prior_result_and_config_switch_keeps_work(
     ]
     assert len(succeeded) == 2
     assert sum(a["usage"]["input_tokens"] for cp in succeeded for a in cp["attempts"]) == 40
+
+
+def test_waiting_run_keeps_prompt_and_new_execution_uses_current_prompt(authoring, monkeypatch):
+    from tests.helpers.llm import fake_retry_clock
+
+    executor = authoring.service.executor
+    clock, _ = fake_retry_clock(monkeypatch, executor=executor)
+    request = replace(authoring.request, job=replace(authoring.job, llm_job_id=21))
+    authoring.callback = lambda turn: AdapterResult(
+        status="failed", error=ErrorInfo(category="timeout", message="retry"),
+    )
+    with executor.runner.defer_waits(), pytest.raises(RunDeferred):
+        authoring.service.generate(request)
+
+    (authoring.knowledge / "script-design-principles.md").write_text("Updated operator principles")
+    clock[0] += 301
+    authoring.callback = lambda turn: AdapterResult(
+        status="failed", error=ErrorInfo(category="output_invalid", message="stop"), stop_fallback=True,
+    )
+    with pytest.raises(LLMError):
+        authoring.service.generate(request)
+    assert authoring.calls[-1].system_prompt == authoring.calls[0].system_prompt
+    assert "Updated operator principles" not in authoring.calls[-1].system_prompt
+
+    authoring.callback = None
+    authoring.policy = default_execution_policy(default_profile("codex", model="replacement", effort="high"), 60)
+    authoring.service.generate(replace(request, job=replace(request.job, llm_job_id=22)))
+    assert authoring.calls[-1].profile.model == "replacement"
+    assert "Updated operator principles" in authoring.calls[-1].system_prompt
 
 
 def test_deferred_turn_preserves_notes_baseline_and_reuses_run(authoring, monkeypatch):
@@ -854,6 +853,7 @@ def test_deferred_turn_preserves_notes_baseline_and_reuses_run(authoring, monkey
         authoring.service.generate(request)
     run_id = paused.value.run_id
     assert run_id == "job-1-authoring-21"
+    assert "global-notes-change.json" not in executor.runner.list_artifacts(run_id)
     assert read_shared_global_notes(authoring.knowledge) == "baseline\n"
     (authoring.knowledge / "global-notes.md").write_text("operator notes\n")
     clock[0] += 301
@@ -861,6 +861,18 @@ def test_deferred_turn_preserves_notes_baseline_and_reuses_run(authoring, monkey
     authoring.service.generate(request)
     assert read_shared_global_notes(authoring.knowledge) == "operator notes\n"
     assert authoring.service.global_notes_reviews()[0]["conflicted"]
+    key, review = next(iter(authoring.service.pending_global_notes_reviews.items()))
+    (authoring.knowledge / "global-notes.md").write_text("another update\n")
+    with pytest.raises(GlobalNotesConflict):
+        authoring.service.decide_global_notes_review(*key, 0, approve=True)
+    assert authoring.service.decide_global_notes_review(*key, review.revision, approve=True)
+    saved = executor.runner.read_json_artifact(run_id, "global-notes-change.json")
+    assert saved["before"] == "baseline\n" and "-baseline\n+model notes\n" in saved["diff"]
+    first, second, final = saved["history"]
+    assert (first["action"], first["revision"], first["shared"]) == ("conflict", 0, "operator notes\n")
+    assert (second["action"], second["revision"], second["shared"]) == ("conflict", 1, "another update\n")
+    assert final["action"] == "approved" and final["changed"] and final["shared_sha256"] == saved["after_sha256"]
+    assert read_shared_global_notes(authoring.knowledge) == saved["after"] == "model notes\n"
     checkpoints = executor.runner.list_runs(prefix=run_id)
     assert len(checkpoints) == 1 and len(checkpoints[0]["attempts"]) == 2
     assert not any(event["event"] == "turn_failed" for event in executor.runner.read_events(run_id)["events"])
@@ -887,7 +899,7 @@ def test_completed_newest_session_never_resurrects_an_older_interruption(authori
     assert authoring.service._resume_session(authoring.job, "authoring") is None
 
 
-def test_retryable_failure_resumes_with_partial_cost_and_original_task(authoring, monkeypatch):
+def test_retryable_failure_retries_the_original_task_in_a_new_session_with_partial_cost(authoring, monkeypatch):
     from tests.helpers.llm import fake_retry_clock
 
     now, _ = fake_retry_clock(monkeypatch, executor=authoring.service.executor)
@@ -908,7 +920,8 @@ def test_retryable_failure_resumes_with_partial_cost_and_original_task(authoring
     now[0] += 301
     authoring.callback = None
     authoring.service.generate(authoring.request)
-    assert authoring.calls[-1].continuation == "pending-session"
+    assert authoring.calls[-1].continuation is None
+    assert authoring.calls[-1].prompt == authoring.calls[0].prompt
     runs = sorted(
         (cp for cp in authoring.service.executor.runner.list_runs(limit=10, prefix="job-1-authoring-")),
         key=lambda cp: cp["run_id"],
@@ -918,7 +931,7 @@ def test_retryable_failure_resumes_with_partial_cost_and_original_task(authoring
 
 
 @pytest.mark.parametrize("timed_out", [False, True])
-def test_exhausted_transient_failure_retains_session_and_renews_resume_budget(authoring, monkeypatch, timed_out):
+def test_exhausted_transient_failure_retries_in_a_new_session_with_a_renewed_budget(authoring, monkeypatch, timed_out):
     from tests.helpers.llm import fake_retry_clock
 
     now, _ = fake_retry_clock(monkeypatch, executor=authoring.service.executor)
@@ -943,7 +956,7 @@ def test_exhausted_transient_failure_retains_session_and_renews_resume_budget(au
     authoring.callback = None
     started = time.monotonic()
     authoring.service.generate(authoring.request)
-    assert authoring.calls[-1].continuation == "pending-session"
+    assert authoring.calls[-1].continuation is None
     assert authoring.calls[-1].deadline >= started + 60
     runs = sorted(
         (cp for cp in authoring.service.executor.runner.list_runs(limit=10, prefix="job-1-authoring-")),
@@ -952,18 +965,18 @@ def test_exhausted_transient_failure_retains_session_and_renews_resume_budget(au
     assert [sum(a["usage"]["input_tokens"] for a in cp["attempts"]) for cp in runs] == [expected_attempts * 7, 20]
 
 
-def test_job_deadline_bounds_each_turn_and_expired_jobs_do_not_call_the_provider(authoring):
-    started = time.monotonic()
+def test_job_deadline_bounds_each_turn_and_expired_jobs_do_not_call_the_provider(authoring, monkeypatch):
+    now = time.monotonic()
+    monkeypatch.setattr("aichiver.authoring.service.time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(authoring.service.executor.runner, "clock", lambda: now)
     authoring.service.generate(authoring.request)
-    assert started + 60 <= authoring.calls[0].deadline <= time.monotonic() + 60
+    assert authoring.calls[0].profile.timeout_seconds == 60
 
-    deadline = time.monotonic() + 5
-    authoring.service.generate(replace(authoring.request, deadline_monotonic=deadline))
-    assert authoring.calls[1].deadline == pytest.approx(deadline, abs=0.5)
-    assert authoring.calls[1].profile.timeout_seconds <= 5.0
+    authoring.service.generate(replace(authoring.request, deadline_monotonic=now + 5))
+    assert authoring.calls[1].profile.timeout_seconds == 5
 
     with pytest.raises(TimeoutError, match="deadline"):
-        authoring.service.generate(replace(authoring.request, deadline_monotonic=time.monotonic() - 1))
+        authoring.service.generate(replace(authoring.request, deadline_monotonic=now - 1))
     assert len(authoring.calls) == 2
 
 

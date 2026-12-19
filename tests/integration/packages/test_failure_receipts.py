@@ -1,34 +1,61 @@
 from __future__ import annotations
 
-from contextlib import closing
 import gzip
+from contextlib import closing
 from types import SimpleNamespace
 
 import httpx
 import pytest
 from sqlalchemy import func, select, text
 
-from site_package_sdk import CaptureRef, FetchRequest, FetchedResponse, ProcessUrlRequest, ProcessUrlResult
 from aichiver.api.archive.history import _history_item
 from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
-from aichiver.archive.replay.capture_lookup import ReplayStorageError, capture_selection, read_selection_bytes
+from aichiver.archive.replay.capture_lookup import (
+    ReplayStorageError,
+    capture_selection,
+    read_selection_bytes,
+)
 from aichiver.artifact_identity import artifact_content_key
 from aichiver.capture.politeness.postgres import PostgresApexThrottle
 from aichiver.capture.request_cost import request_cost_for_url
 from aichiver.db.enums import GetUrlErrorKind
-from aichiver.db.models import ApexDomain, Artifact, ArtifactFile, GetCapture, GetUrlState, AuthoringWorkflow, PostCapture, SiteAiPackage
+from aichiver.db.models import (
+    ApexDomain,
+    ApexRateLimitWindow,
+    Artifact,
+    ArtifactFile,
+    AuthoringWorkflow,
+    GetCapture,
+    GetUrlState,
+    PostCapture,
+    SiteAiPackage,
+)
 from aichiver.db.url_persistence import get_or_create_url
 from aichiver.infra.browser import DirectBrowserClient
 from aichiver.infra.http import DirectHttpClient
 from aichiver.packages.cell import RunCancellation
 from aichiver.packages.contracts import (
-    CallObservations, HostProcessingError, Invocation, PackageCallFailed, PackageContractError, PackageSettlementFailed,
+    CallObservations,
+    HostProcessingError,
+    Invocation,
+    PackageCallFailed,
+    PackageContractError,
+    PackageSettlementFailed,
 )
 from aichiver.packages.environment import ProductionRunEnvironment
+from aichiver.packages.factory import apex_quota_reservation
 from aichiver.packages.layout import PackageLayout
 from aichiver.packages.runtime import PackageRuntime
 from aichiver.packages.source.contracts import RuntimeSnapshot
 from aichiver.url_identity import extract_apex_domain
+from site_package_sdk import (
+    CaptureRef,
+    FetchedResponse,
+    FetchRequest,
+    HttpResult,
+    ProcessUrlRequest,
+    ProcessUrlResult,
+)
 
 
 @pytest.fixture
@@ -295,9 +322,102 @@ def select(url, function_name, kwargs):
         assert db.scalar(text("SELECT count(*) FROM receipt_effects")) == 1
 
 
+@pytest.mark.parametrize("capacity", [10, 11])
+@pytest.mark.parametrize("method", ["GET", "PATCH"])
+def test_package_solver_actions_use_the_same_postgres_quota(flow, capacity, method):
+    snapshot = flow.environment.snapshot
+    (snapshot.source / "router.py").write_text("""
+from aisolver import Solver
+from site_package_sdk import ProcessUrlResult
+from site_package_sdk.aio import http
+
+async def select(url, function_name, kwargs):
+    async def has_next(response):
+        return response.content == b"first"
+
+    async def next_page(response):
+        method = kwargs["method"]
+        options = {"json": {"page": 2}} if method == "PATCH" else {}
+        return (await http.request(method, url + "/next.json", delay_seconds=lambda: 0, **options)).response
+
+    solver = Solver({has_next: [next_page]})
+    result = await http.request(kwargs["request"], solver=solver)
+    assert result.original.body == b"first" and result.response.content == b"second"
+    return ProcessUrlResult.completed()
+""")
+    flow.environment.reserve_http = apex_quota_reservation(
+        PostgresApexThrottle(engine=flow.sessions.kw["bind"], windows=((60, capacity),))
+    )
+    sent = []
+
+    def respond(request):
+        sent.append((request.method, request.url.path))
+        if request.method == "PATCH":
+            assert request.content == b'{"page":2}'
+        body = b"first" if len(sent) == 1 else b"second"
+        return httpx.Response(200, stream=httpx.ByteStream(body))
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as raw:
+        flow.environment.http = DirectHttpClient(raw, request_delay=lambda: 0.01)
+        with closing(PackageRuntime(
+            lambda package_id: snapshot, environment_factory=lambda source, runtime: flow.environment,
+        )) as runtime:
+            result = runtime.call(0, "router", "process_url", {"request": flow.request, "method": method},
+                                  url=flow.request.url)
+    if capacity == 10:
+        assert result.outcome == "deferred" and result.retry_after_seconds > 0
+        assert sent == [("GET", "/item")]
+    else:
+        assert result.outcome == "completed"
+        assert sent == [("GET", "/item"), (method, "/item/next.json")]
+    with flow.sessions() as db:
+        assert db.scalars(select(ApexRateLimitWindow.used_cost)).one() == capacity
+        assert db.scalar(select(func.count()).select_from(GetCapture)) == 0
+        assert db.scalar(select(func.count()).select_from(PostCapture)) == 0
+
+
+def test_verification_page_is_evidence_not_a_successful_page(flow):
+    snapshot = flow.environment.snapshot
+    (snapshot.source / "router.py").write_text("""
+from site_package_sdk import DefaultSiteScript
+
+def select(url, function_name, kwargs):
+    return DefaultSiteScript().process_url(kwargs["request"])
+""")
+    flow.environment.reserve_http = apex_quota_reservation(
+        PostgresApexThrottle(engine=flow.sessions.kw["bind"], windows=((60, 10),))
+    )
+    body = gzip.compress(b'<html><title>Verify you are human</title>'
+                         b'<div class="h-captcha" data-sitekey="test"></div></html>')
+
+    def respond(request):
+        return httpx.Response(200, headers={"Content-Type": "text/html", "Content-Encoding": "gzip"},
+                              stream=httpx.ByteStream(body))
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as raw:
+        flow.environment.http = DirectHttpClient(raw)
+        with closing(PackageRuntime(
+            lambda package_id: snapshot, environment_factory=lambda source, runtime: flow.environment,
+        )) as runtime:
+            result = runtime.call(0, "router", "process_url", {"request": flow.request}, url=flow.request.url)
+    assert (result.outcome, result.error_kind, result.reason_code) == (
+        "failed", "permission_denied", "human_verification",
+    )
+    with flow.sessions() as db:
+        state = db.get(GetUrlState, flow.request.url_id)
+        assert state.last_fetch_success_at is None
+        assert state.last_fetch_error_kind == GetUrlErrorKind.PERMISSION_DENIED
+        captured = db.scalars(select(GetCapture)).one()
+        assert captured.http_status == 200 and captured.error_kind == GetUrlErrorKind.PERMISSION_DENIED
+        assert "hcaptcha" in captured.error_message
+        selected = capture_selection(db, capture_kind="get", capture_id=captured.id)
+        assert read_selection_bytes(selected, storage=flow.storage) == body
+
+
 @pytest.mark.parametrize("method", ["GET", "POST"])
 def test_redirect_limit_settles_once_without_diagnosis_and_preserves_history_across_restart(flow, method):
     from dataclasses import replace
+
     from aichiver.crawl.processing import FETCH_FACTS, write_processing_facts
 
     request = replace(flow.request, method=method, body=b"query" if method == "POST" else b"",
@@ -402,7 +522,7 @@ def select(url, function_name, kwargs):
 
     monkeypatch.setattr("aichiver.crawl.analysis.discovery.parse_html", broken_parser)
     raw = gzip.compress(b'<html><a href="/next">Next</a></html>')
-    monkeypatch.setattr(flow.environment.http, "get", lambda *args, **kwargs: response(flow, raw))
+    monkeypatch.setattr(flow.environment.http, "request", lambda request: HttpResult(response(flow, raw)))
     observations = CallObservations()
     diagnostics = []
     with closing(PackageRuntime(
@@ -450,7 +570,7 @@ def select(url, function_name, kwargs):
     return DefaultSiteScript().process_url(kwargs["request"])
 ''')
     raw = gzip.compress(f'<html><{element}><{element}></html>'.encode())
-    monkeypatch.setattr(flow.environment.http, "get", lambda *args, **kwargs: response(flow, raw))
+    monkeypatch.setattr(flow.environment.http, "request", lambda request: HttpResult(response(flow, raw)))
     loop_name = "_discovered_references"
     original_loop = getattr(discovery, loop_name)
     original_identity = discovery.url_identity

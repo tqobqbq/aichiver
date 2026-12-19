@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import random
-import threading
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -12,22 +10,18 @@ from migagent import (
     AdapterOptions,
     AgentRequest,
     AttemptAdapter,
-    AttemptInfo,
     BaseHook,
     CapacityController,
     CapacityPool,
     CgroupContainment,
-    Configuration,
     FileRunStore,
     Hook,
     HostError,
     MemoryRunStore,
-    RunAwaitingHuman,
+    RunResult,
     Runner,
     RunStore,
-    SessionRef,
     StorageMode,
-    UpstreamPolicy,
 )
 from pydantic import BaseModel
 
@@ -37,7 +31,6 @@ from aichiver.authoring.llm import (
     AdapterContext,
     AuthoringProcessCancelled,
     LLMError,
-    LLMResult,
 )
 from aichiver.infra.process.resources import (
     authoring_cgroup_containment,
@@ -70,16 +63,6 @@ def aichiver_adapter_options() -> AdapterOptions:
     )
 
 
-class _AttemptHook(BaseHook):
-    name = "aichiver_attempt"
-    description = "Notifies the active turn before each provider attempt starts."
-
-    def before_attempt(self, attempt: AttemptInfo) -> None:
-        callback = (attempt.context or {}).get("on_attempt")
-        if callback is not None:
-            callback(attempt)
-
-
 class SceneExecutor:
     """Long-lived migagent Runner facade sharing one CapacityPool and durable FileRunStore."""
 
@@ -95,59 +78,26 @@ class SceneExecutor:
         hooks: Sequence[Hook | BaseHook] = (),
         capacity: CapacityController | None = None,
         capacity_root: str | Path | None = None,
-        upstream: UpstreamPolicy | None = None,
-        wait_retry: Callable[[threading.Event, float], Any] | None = None,
-        sleep: Callable[[threading.Event, float], Any] | None = None,
-        clock: Callable[[], float] | None = None,
-        rng: random.Random | None = None,
-    ):
-        if sleep is not None and wait_retry is not None:
-            raise ValueError("pass either wait_retry or sleep, not both")
+    ) -> None:
         self.policy = policy
-        self.adapter_options = adapter_options or aichiver_adapter_options()
         self._adapter_factory = adapter_factory
-        self._extra_hooks = tuple(hooks)
-        self._upstream = upstream
-        self._storage_mode: StorageMode = storage_mode
-
-        def read_config() -> Configuration:
-            cfg = self.policy().configuration
-            return cfg.model_copy(update={"upstream": upstream}) if upstream is not None else cfg
-
-        resolved_capacity = (
-            capacity
-            if capacity is not None
-            else (
-                CapacityPool(Path(capacity_root), clock=clock, rng=rng)
-                if capacity_root is not None
-                else None
-            )
+        self._adapter_options = adapter_options or aichiver_adapter_options()
+        self._storage_mode = storage_mode
+        if capacity is None and capacity_root is not None:
+            capacity = CapacityPool(Path(capacity_root))
+        if run_store is None and run_root is None:
+            run_store = MemoryRunStore(retain_finished=True, event_projector=event_blocks)
+        self.runner = Runner(
+            lambda: self.policy().configuration,
+            run_root=run_root,
+            run_store=run_store,
+            event_projector=event_blocks,
+            adapter_options=self._adapter_options,
+            adapter_factory=adapter_factory,
+            capacity=capacity,
+            storage_mode=storage_mode,
+            hooks=hooks,
         )
-        resolved_store: RunStore = (
-            run_store
-            if run_store is not None
-            else (
-                FileRunStore(run_root, event_projector=event_blocks, storage_mode=storage_mode)
-                if run_root is not None
-                else MemoryRunStore(retain_finished=True, max_retained=200, event_projector=event_blocks)
-            )
-        )
-        runner_kwargs: dict[str, Any] = {
-            "run_store": resolved_store,
-            "adapter_factory": adapter_factory,
-            "adapter_options": self.adapter_options,
-            "capacity": resolved_capacity,
-            "hooks": [_AttemptHook(), *hooks],
-            "storage_mode": storage_mode,
-        }
-        resolved_sleep = sleep if sleep is not None else wait_retry
-        if resolved_sleep is not None:
-            runner_kwargs["sleep"] = resolved_sleep
-        if clock is not None:
-            runner_kwargs["clock"] = clock
-        if rng is not None:
-            runner_kwargs["rng"] = rng
-        self.runner = Runner(read_config, **runner_kwargs)
         self.capacity = self.runner.capacity
 
     def bind_run_root(
@@ -174,13 +124,9 @@ class SceneExecutor:
             run_store=self.runner.run_store,
             storage_mode=self.runner.storage_mode,
             adapter_factory=self._adapter_factory,
-            adapter_options=self.adapter_options,
-            hooks=self._extra_hooks,
+            adapter_options=self._adapter_options,
+            hooks=self.runner.hooks,
             capacity=self.runner.capacity,
-            upstream=self._upstream,
-            sleep=None if self.runner.wait_retry is threading.Event.wait else self.runner.wait_retry,
-            clock=self.runner.clock,
-            rng=self.runner.rng,
         )
 
     def close(self, timeout: float | None = None, *, cancel_running: bool = False) -> bool:
@@ -193,16 +139,13 @@ class SceneExecutor:
         request: AgentRequest,
         context: AdapterContext,
         *,
-        on_attempt: Callable[[AttemptInfo], None] | None = None,
+        hooks: Sequence[Hook | BaseHook] = (),
         run_id: str | None = None,
-        session_ref: SessionRef | None = None,
-        fallback_to_new: bool | None = None,
-    ) -> LLMResult:
+    ) -> RunResult:
         if context.cancel_event.is_set():
             raise AuthoringProcessCancelled("LLM invocation was cancelled")
         runtime_context = {
             "adapter_context": context,
-            "on_attempt": on_attempt,
             "scene": request.scene,
             "package_id": context.package_id,
         }
@@ -214,26 +157,16 @@ class SceneExecutor:
                 on_event=context.on_event,
                 environment=context.environment,
                 context=runtime_context,
+                hooks=hooks,
                 response_model=response_model,
-                session_ref=session_ref,
-                fallback_to_new=fallback_to_new,
             )
-        except RunAwaitingHuman:
-            raise
         except HostError as exc:
             if exc.__cause__ is not None:
                 raise exc.__cause__
             raise LLMError(str(exc)) from exc
-        metrics = result.metrics()
         if result.status == "succeeded":
-            last_session_id = result.attempts[-1].session_id if result.attempts else None
-            return LLMResult(
-                value=result.validated_output,
-                metrics=metrics,
-                continuation=result.session_id or (last_session_id if request.ephemeral else None),
-                run_id=result.run_id,
-                session_ref=result.session_ref,
-            )
+            return result
+        metrics = result.metrics()
         if result.status == "cancelled":
             raise AuthoringProcessCancelled(
                 result.error.message if result.error else "LLM invocation cancelled",

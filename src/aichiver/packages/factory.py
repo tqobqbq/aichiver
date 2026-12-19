@@ -10,7 +10,7 @@ from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
 from aichiver.capture.politeness.postgres import PostgresApexThrottle
 from aichiver.capture.request_cost import request_cost_for_url
 from aichiver.infra.browser import DirectBrowserClient
-from aichiver.infra.http import DirectHttpClient
+from aichiver.infra.http import DirectHttpClient, request_delay_seconds
 from aichiver.infra.proxy_pool import parse_proxy_pool
 from aichiver.packages.environment import ProductionRunEnvironment
 from aichiver.packages.layout import PackageLayout
@@ -40,6 +40,7 @@ def build_host_resources(*, session_factory, layout, settings) -> HostResources:
         DirectHttpClient(
             timeout_seconds=timeout,
             proxy_routes=proxy_routes,
+            request_delay=request_delay_seconds,
         ),
         DirectBrowserClient(timeout_seconds=timeout, proxy_routes=proxy_routes),
         build_artifact_storage(settings),

@@ -170,7 +170,7 @@ Authoring 的 submit 可以声明附加 apex（`bind_apexes`），在该 job 激
 中断恢复，以及冻结输入和请求文件的归档。未运行真实 LLM 生成实验，未据此宣称生成质量或模型步数已经改善。
 
 ```bash
-rtk proxy pytest tests/unit/authoring tests/unit/site_package_sdk \
+pytest tests/unit/authoring tests/unit/site_package_sdk \
   local_experiments/site_ai/test_round_inputs.py local_experiments/site_ai/pixiv/test_run_round.py \
   -o addopts='-p no:nengo --strict-markers --import-mode=importlib' -q
 ```

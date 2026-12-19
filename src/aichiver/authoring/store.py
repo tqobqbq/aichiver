@@ -9,50 +9,55 @@ from __future__ import annotations
 
 import json
 from typing import Any, Iterable
+
 from sqlalchemy import or_, select, text, update
 from sqlalchemy.orm import Session
 
-from aichiver.authoring.policy import AuthoringPolicyRepository
 from aichiver.authoring.execution_jobs import LlmJobRepository
-from aichiver.db.enums import LlmJobPhase, LlmJobState, TERMINAL_LLM_JOB_STATES
-from aichiver.db.apex_identity import ensure_apex_ids
-from aichiver.db.models import (
-    ApexBlacklistEntry, ApexDomain, CrawlPlan, LlmConversation,
-    LlmConversationMessage, AuthoringWorkflow, LlmJob, SiteAiPackage,
-)
-from aichiver.packages.source.current import current_revision
-from aichiver.url_identity import registrable_apex
+from aichiver.authoring.policy import AuthoringPolicyRepository
 from aichiver.authoring.state import (
+    ACTIVE_JOB_STATES,
     CLAIMABLE_JOB_STATES,
-    TERMINAL_JOB_STATES,
-    UNFINISHED_JOB_STATES,
-    ClaimToken,
-    JobSnapshot,
-    OP_SELECT,
+    OP_CHANGE,
     OP_CREATE,
     OP_REPAIR,
     OP_REUSE,
-    OP_CHANGE,
-    STATE_QUEUED,
-    STATE_DRAINING,
-    STATE_CANCELLING,
-    STATE_GENERATING,
-    STATE_VALIDATING,
-    STATE_AWAITING_REVIEW,
-    STATE_AWAITING_HUMAN,
-    STATE_PUBLISHING,
-    STATE_SUCCEEDED,
-    STATE_FAILED,
+    OP_SELECT,
     STATE_CANCELLED,
-    STATE_REJECTED,
+    STATE_CANCELLING,
+    STATE_DRAINING,
+    STATE_FAILED,
+    STATE_GENERATING,
+    STATE_PUBLISHING,
+    STATE_QUEUED,
+    STATE_SUCCEEDED,
+    STATE_VALIDATING,
     STATE_WAITING_DEPENDENCY,
-    WorkflowConflict,
+    TERMINAL_JOB_STATES,
+    ClaimToken,
+    JobSnapshot,
     PackageWriterBusy,
+    WorkflowConflict,
     WorkflowInvariantError,
     WorkflowNotFound,
     job_snapshot,
-    normalize_review_instruction,
+    normalize_instruction,
 )
+from aichiver.authoring.workflow_store import AUTHORING_WORKFLOW, TASKS
+from aichiver.db.apex_identity import ensure_apex_ids
+from aichiver.db.enums import TERMINAL_LLM_JOB_STATES, LlmJobPhase, LlmJobState
+from aichiver.db.models import (
+    ApexBlacklistEntry,
+    ApexDomain,
+    AuthoringWorkflow,
+    CrawlPlan,
+    LlmConversation,
+    LlmConversationMessage,
+    LlmJob,
+    SiteAiPackage,
+)
+from aichiver.packages.source.current import current_revision
+from aichiver.url_identity import registrable_apex
 
 
 def _discovery(reason: str) -> str | None:
@@ -75,26 +80,9 @@ class AuthoringJobRepository:
     def lock_job(self, job_id: int) -> JobSnapshot:
         return job_snapshot(self._get(AuthoringWorkflow, job_id, "job", lock=True))
 
-    def schedule_llm(self, job_id: int, phase: LlmJobPhase) -> JobSnapshot:
-        workflow = self._get(AuthoringWorkflow, job_id, "workflow", lock=True)
-        if workflow.state in TERMINAL_JOB_STATES or workflow.state == STATE_WAITING_DEPENDENCY:
-            raise WorkflowConflict("workflow is not ready for LLM work")
-        LlmJobRepository(self.db).create(workflow, phase)
-        return job_snapshot(workflow)
-
-    def cancel_pending_review(self, job_id: int) -> JobSnapshot:
-        workflow = self._get(AuthoringWorkflow, job_id, "workflow", lock=True)
-        if workflow.llm_job_id is not None:
-            execution = self.db.get(LlmJob, workflow.llm_job_id)
-            if execution.phase == LlmJobPhase.REVIEW and execution.state == LlmJobState.QUEUED:
-                LlmJobRepository(self.db).finish(execution.id, LlmJobState.CANCELLED)
-                workflow.llm_job_id = None
-                self.db.flush()
-        return job_snapshot(workflow)
-
     def consume_llm(self, token: ClaimToken) -> None:
         """Commit the LLM outcome and its workflow transition in one transaction."""
-        workflow = self._claimed(token, states=UNFINISHED_JOB_STATES)
+        workflow = self._claimed(token, states=ACTIVE_JOB_STATES)
         if workflow.llm_job_id is not None:
             LlmJobRepository(self.db).finish(workflow.llm_job_id, LlmJobState.SUCCEEDED)
             workflow.llm_job_id = None
@@ -180,7 +168,7 @@ class AuthoringJobRepository:
 
     def begin_repair(
         self, apex_domain_id: int | None, package_id: int, *, instruction: str | None = None,
-        conversation_id: int | None = None, conversation_mode: str | None = None,
+        runtime_error: str | None = None,
     ) -> JobSnapshot:
         package = self._get(SiteAiPackage, package_id, "package", lock=True)
         apex = None if apex_domain_id is None else self._get(ApexDomain, apex_domain_id, "apex", lock=True)
@@ -192,39 +180,13 @@ class AuthoringJobRepository:
             raise WorkflowConflict("apex is blacklisted; remove it from the blacklist first")
         if self._unfinished(AuthoringWorkflow.target_package_id == package_id):
             raise PackageWriterBusy("package already has an unfinished writer")
+        if runtime_error and json.loads(runtime_error)["revision"] != current_revision(package_id, package.current_commit_oid):
+            raise WorkflowConflict("cannot rerun a diagnosis against a different release")
         # Queuing a repair does not stop its Cell. The service drains it before
         # beginning the first authoring turn.
         return self._create_job(
             apex, operation=OP_REPAIR, target=package_id, instruction=instruction,
-            scene="manual_repair", conversation_id=conversation_id,
-            conversation_mode=conversation_mode,
-        )
-
-    def continue_conversation(
-        self, conversation_id: int, *, instruction: str, expected_job_id: int,
-    ) -> JobSnapshot:
-        """Start one new execution, fencing stale tabs and concurrent sends."""
-        preliminary = self.get_job(expected_job_id)
-        if preliminary.conversation_id != conversation_id:
-            raise WorkflowConflict("conversation changed; reload before sending")
-        if preliminary.target_package_id is None:
-            raise WorkflowConflict("select a package before continuing this conversation")
-        # Package deletion takes this same order before removing conversation
-        # facts. Re-read the latest execution after both identities are locked.
-        self._get(SiteAiPackage, preliminary.target_package_id, "package", lock=True)
-        self._get(LlmConversation, conversation_id, "conversation", lock=True)
-        latest = self.db.scalar(select(AuthoringWorkflow).where(
-            AuthoringWorkflow.conversation_id == conversation_id,
-        ).order_by(AuthoringWorkflow.id.desc()).limit(1).execution_options(populate_existing=True))
-        if latest is None or latest.id != expected_job_id:
-            raise WorkflowConflict("conversation changed; reload before sending")
-        if latest.state not in TERMINAL_JOB_STATES:
-            raise WorkflowConflict("the current execution has not finished")
-        if latest.target_package_id is None:
-            raise WorkflowConflict("select a package before continuing this conversation")
-        return self.begin_repair(
-            None, latest.target_package_id, instruction=normalize_review_instruction(instruction),
-            conversation_id=conversation_id, conversation_mode="resume",
+            runtime_error=runtime_error,
         )
 
     def wait_for_apex(self, token: ClaimToken, apex_id: int, reason: str = "") -> JobSnapshot:
@@ -302,11 +264,11 @@ class AuthoringJobRepository:
         return awakened
 
     def _dependency_writer(self, apex: ApexDomain) -> AuthoringWorkflow | None:
-        scope = (AuthoringWorkflow.apex_domain_id == apex.id) & (AuthoringWorkflow.operation != OP_REPAIR)
+        scope = self._apex_scope(apex.id)
         if apex.site_ai_package_id != 0:
             scope = or_(scope, AuthoringWorkflow.target_package_id == apex.site_ai_package_id)
         return self.db.scalar(select(AuthoringWorkflow).where(
-            scope, AuthoringWorkflow.state.in_(UNFINISHED_JOB_STATES),
+            scope, AuthoringWorkflow.state.in_(ACTIVE_JOB_STATES),
         ).order_by(AuthoringWorkflow.id).limit(1))
 
     def runtime_failure(
@@ -321,21 +283,20 @@ class AuthoringJobRepository:
             package.runtime_paused = True
         job = self.db.scalar(select(AuthoringWorkflow).where(
             AuthoringWorkflow.target_package_id == package_id,
-            AuthoringWorkflow.state.in_(UNFINISHED_JOB_STATES),
+            AuthoringWorkflow.state.in_(ACTIVE_JOB_STATES),
         ).with_for_update())
-        if job is None:
-            apex = self.db.get(ApexDomain, apex_domain_id) if apex_domain_id is not None else None
-            created = self._create_job(
-                apex, operation=OP_REPAIR, target=package_id, instruction=None,
-                scene="runtime_diagnosis", automatic=True,
-            )
-            job = self._get(AuthoringWorkflow, created.job_id, "job", lock=True)
-        if job.runtime_error is None:
-            job.runtime_error = json.dumps(
-                {**context, "package_id": package_id, "revision": revision,
-                 "apex_domain_id": apex_domain_id},
+        if job is None or job.runtime_error is None:
+            error = json.dumps(
+                {**context, "package_id": package_id, "revision": revision, "apex_domain_id": apex_domain_id},
                 ensure_ascii=False, allow_nan=False,
             )
+            if job is None:
+                apex = self.db.get(ApexDomain, apex_domain_id) if apex_domain_id is not None else None
+                return self._create_job(
+                    apex, operation=OP_REPAIR, target=package_id, instruction=None,
+                    runtime_error=error, automatic=True,
+                )
+            job.runtime_error = error
             job.generation_scene = "runtime_diagnosis"
             job.allow_answer = False
         self.db.flush()
@@ -353,7 +314,7 @@ class AuthoringJobRepository:
             raise WorkflowConflict("failed release changed before the resume decision")
         self.consume_llm(token)
         package.runtime_paused = False
-        job.resolution = normalize_review_instruction(reason)
+        job.resolution = normalize_instruction(reason)
         self._finish(job, STATE_SUCCEEDED)
         self.db.flush()
         return job_snapshot(job)
@@ -365,40 +326,54 @@ class AuthoringJobRepository:
         operation: str,
         instruction: str | None,
         target: int | None = None,
-        scene: str = "initial_generation",
+        runtime_error: str | None = None,
         automatic: bool = False,
-        conversation_id: int | None = None,
-        conversation_mode: str | None = None,
     ) -> JobSnapshot:
-        instruction = None if instruction is None else normalize_review_instruction(instruction)
-        if conversation_id is None:
-            title = instruction or (
-                f"{apex.apex_hostname} · 选包与生成" if operation == OP_SELECT
-                else f"Package #{target} · {'运行故障修复' if automatic else '修改脚本'}"
-            )
-            conversation_id = LlmConversation.create(
-                self.db, title=title[:160], source="automatic" if automatic else "manual",
-            ).id
+        instruction = None if instruction is None else normalize_instruction(instruction)
+        if operation == OP_SELECT:
+            title = f"{apex.apex_hostname} · 选包与生成"
+            scene = "initial_generation"
+        else:
+            title = f"Package #{target} · {'运行故障修复' if runtime_error else '修改脚本'}"
+            scene = "runtime_diagnosis" if runtime_error else "manual_repair"
+        conversation_id = LlmConversation.create(
+            self.db, title=(instruction or title)[:160], source="automatic" if automatic else "manual",
+        ).id
         row = AuthoringWorkflow(
             conversation_id=conversation_id,
-            conversation_mode=conversation_mode,
-            allow_answer=conversation_mode is not None,
             apex_domain_id=None if apex is None else apex.id,
             target_package_id=target,
             operation=operation,
             state=STATE_QUEUED,
-            review_instruction=instruction,
+            instruction=instruction,
+            runtime_error=runtime_error,
             generation_scene=scene,
             base_commit_oid=None if target is None else self._get(SiteAiPackage, target, "package").current_commit_oid,
         )
         self.db.add(row)
         self.db.flush()
+        TASKS.attach(
+            row, AUTHORING_WORKFLOW, {"job_id": row.id, "conversation_id": conversation_id},
+            entry_step="discovery" if operation == OP_SELECT else "generate",
+            resource_key=f"apex:{apex.id}" if target is None else f"package:{target}",
+        )
         LlmJobRepository(self.db).create(
             row, LlmJobPhase.DISCOVERY if operation == OP_SELECT else LlmJobPhase.AUTHORING,
         )
         if instruction is not None and not automatic:
             self._record_message(row, instruction)
+        # A repair's apex is diagnostic context. Only an apex workflow owns its binding.
+        if target is not None:
+            self._supersede(row.id, AuthoringWorkflow.target_package_id == target)
+        else:
+            self._supersede(row.id, self._apex_scope(apex.id))
         return job_snapshot(row)
+
+    def _supersede(self, owner_id: int, scope) -> None:
+        TASKS.supersede(
+            self.db, scope & (AuthoringWorkflow.state == STATE_FAILED),
+            reason=f"Superseded by job {owner_id}", settle=lambda old: self._finish(old, STATE_CANCELLED),
+        )
 
     def _record_message(self, job: AuthoringWorkflow, instruction: str) -> None:
         LlmConversationMessage.append(self.db, conversation_id=job.conversation_id, job_id=job.id, content=instruction)
@@ -462,6 +437,7 @@ class AuthoringJobRepository:
         job.resolution = _discovery(reason)
         self.db.flush()
         LlmJobRepository(self.db).create(job, LlmJobPhase.AUTHORING)
+        self._supersede(job.id, AuthoringWorkflow.target_package_id == package_id)
         return job_snapshot(job)
 
     def begin_update(self, token: ClaimToken) -> JobSnapshot:
@@ -506,41 +482,13 @@ class AuthoringJobRepository:
         LlmJobRepository(self.db).create(job, LlmJobPhase.AUTHORING)
         return job_snapshot(job)
 
-    def require_manual_review(self, token: ClaimToken, resolution: str) -> JobSnapshot:
-        job = self._claimed(token, states=(STATE_AWAITING_REVIEW,))
-        self.consume_llm(token)
-        job.manual_review_required = True
-        job.resolution = resolution
-        self.db.flush()
-        return job_snapshot(job)
-
-    def mark_awaiting_human(self, token: ClaimToken, resolution: str) -> JobSnapshot:
-        job = self._claimed(token, states=(STATE_GENERATING, STATE_QUEUED))
-        self.consume_llm(token)
-        job.state = STATE_AWAITING_HUMAN
-        job.resolution = resolution
-        self.db.flush()
-        return job_snapshot(job)
-
-    def resume_from_human(self, job_id: int, *, phase: LlmJobPhase) -> JobSnapshot:
-        job = self._get(AuthoringWorkflow, job_id, "job", lock=True)
-        if job.state != STATE_AWAITING_HUMAN:
-            raise WorkflowConflict("workflow is not awaiting human input")
-        job.state = STATE_QUEUED
-        job.resolution = None
-        job.llm_job_id = None
-        self.db.flush()
-        LlmJobRepository(self.db).create(job, phase)
-        return job_snapshot(job)
-
-    def rollback_activation(self, token: ClaimToken, instruction: str) -> JobSnapshot:
+    def rollback_activation(self, token: ClaimToken, instruction: str, failure: list) -> JobSnapshot:
         job = self._claimed(token, states=(STATE_PUBLISHING,))
         job.state = STATE_GENERATING
-        job.review_instruction = instruction
+        job.instruction = instruction
         job.generation_scene = "activation_repair"
+        job.validation_failures = [*(job.validation_failures or ()), failure]
         job.allow_answer = False
-        job.review_scene = None
-        job.review_rounds = 0
         job.activation_expected_current_package_id = None
         job.activation_expected_current_commit_oid = None
         self.db.flush()
@@ -614,7 +562,7 @@ class AuthoringJobRepository:
             if apex.site_ai_package_id == job.target_package_id:
                 continue
             unchanged = apex.site_ai_package_id == entry["from_package_id"]
-            problem = "routing changed after review" if not unchanged else self._binding_problem(apex, job.id)
+            problem = "routing changed after validation" if not unchanged else self._binding_problem(apex, job.id)
             if problem is not None:
                 skipped.append(f"{apex.apex_hostname} {problem}")
                 continue
@@ -624,82 +572,31 @@ class AuthoringJobRepository:
 
     def _settle_discovery(self, apex: ApexDomain, binder: AuthoringWorkflow) -> None:
         """End the apex's queued or waiting Discovery: its package is now decided."""
+        self._supersede(binder.id, self._apex_scope(apex.id))
         for other in self.db.scalars(select(AuthoringWorkflow).where(
             AuthoringWorkflow.apex_domain_id == apex.id, AuthoringWorkflow.operation == OP_SELECT, AuthoringWorkflow.id != binder.id,
             AuthoringWorkflow.state.in_((STATE_QUEUED, STATE_WAITING_DEPENDENCY)),
         ).with_for_update()):
             other.resolution = f"Bound to package {binder.target_package_id} by job {binder.id}."
+            TASKS.cancel(other, other.resolution)
             self._finish(other, STATE_CANCELLED)
         self.db.flush()
 
-    def mark_awaiting_review(self, token: ClaimToken, commit_oid: str) -> JobSnapshot:
+    def mark_publishing(self, token: ClaimToken, commit_oid: str) -> JobSnapshot:
+        """Fence activation to the validated candidate and its current routing baseline."""
+        current = self.get_job(token.job_id)
+        package = self._get(SiteAiPackage, current.target_package_id, "package", lock=True)
+        apex = self._binding_apex(current)
+        if apex is not None and self.db.get(ApexBlacklistEntry, apex.id) is not None:
+            raise WorkflowConflict("apex is blacklisted; remove it from the blacklist first")
         job = self._claimed(token, states=(STATE_VALIDATING,))
         if job.candidate_commit_oid != commit_oid:
             raise WorkflowConflict("validated candidate changed")
-        job.state = STATE_AWAITING_REVIEW
-        self.db.flush()
-        return job_snapshot(job)
-
-    def review(
-        self,
-        job_id: int,
-        *,
-        action: str,
-        expected_commit_oid: str,
-        expected_review_epoch: int,
-        instruction: str | None = None,
-        automated: bool = False,
-        conversational: bool = False,
-    ) -> JobSnapshot:
-        preliminary = self.get_job(job_id)
-        package = self._get(
-            SiteAiPackage, preliminary.target_package_id, "package", lock=True
-        )
-        apex = self._binding_apex(preliminary)
-        if apex is not None and self.db.get(ApexBlacklistEntry, apex.id) is not None:
-            raise WorkflowConflict("apex is blacklisted; remove it from the blacklist first")
-        job = self._get(AuthoringWorkflow, job_id, "job", lock=True)
-        if (
-            job.state != STATE_AWAITING_REVIEW
-            or job.candidate_commit_oid != expected_commit_oid
-            or job.claim_epoch != expected_review_epoch
-        ):
-            raise WorkflowConflict("review identity is stale")
-        if automated:
-            self.consume_llm(ClaimToken(job.id, job.claim_epoch))
-        elif job.llm_job_id is not None:
-            LlmJobRepository(self.db).finish(job.llm_job_id, LlmJobState.CANCELLED)
-            job.llm_job_id = None
-        if action == "modify":
-            job.review_instruction = normalize_review_instruction(instruction)
-            job.state = STATE_GENERATING
-            job.generation_scene = "review_revision"
-            job.manual_review_required = False
-            job.allow_answer = conversational and not automated and job.runtime_error is None
-            if conversational:
-                job.conversation_mode = "resume"
-            if automated:
-                job.review_scene = job.review_scene or preliminary.generation_scene
-                job.review_rounds += 1
-            else:
-                job.review_scene = None
-                job.review_rounds = 0
-                self._record_message(job, job.review_instruction)
-            job.validation_feedback = None
-            job.validation_failures = None
-            job.llm_job_id = None
-            LlmJobRepository(self.db).create(job, LlmJobPhase.AUTHORING)
-        elif action == "accept":
-            job.state = STATE_PUBLISHING
-            job.manual_review_required = False
-            job.activation_expected_current_package_id = None if apex is None else apex.site_ai_package_id
-            job.activation_expected_current_commit_oid = package.current_commit_oid
-        elif action == "reject":
-            self._finish(job, STATE_REJECTED)
-        else:
-            raise WorkflowInvariantError("unknown review action")
-        if automated:
-            job.resolution = instruction
+        if package.current_commit_oid != job.base_commit_oid:
+            raise WorkflowConflict("package baseline changed since authoring started")
+        job.activation_expected_current_package_id = None if apex is None else apex.site_ai_package_id
+        job.activation_expected_current_commit_oid = package.current_commit_oid
+        job.state = STATE_PUBLISHING
         self.db.flush()
         return job_snapshot(job)
 
@@ -709,12 +606,8 @@ class AuthoringJobRepository:
         if not job.allow_answer or job.runtime_error is not None:
             raise WorkflowConflict("this execution must complete its authoring task")
         self.consume_llm(token)
-        job.resolution = normalize_review_instruction(reason)
-        if job.candidate_commit_oid is None:
-            self._finish(job, STATE_SUCCEEDED)
-        else:
-            job.state = STATE_AWAITING_REVIEW
-            job.manual_review_required = True
+        job.resolution = normalize_instruction(reason)
+        self._finish(job, STATE_SUCCEEDED)
         self.db.flush()
         return job_snapshot(job)
 
@@ -723,6 +616,9 @@ class AuthoringJobRepository:
         job = self._get(AuthoringWorkflow, job_id, "job", lock=True)
         if job.state in TERMINAL_JOB_STATES:
             return job_snapshot(job)
+        if job.state == STATE_FAILED:
+            TASKS.cancel(job, "Workflow cancelled")
+            return self.finish(job_id, state=STATE_CANCELLED)
         if job.state == STATE_PUBLISHING:
             raise WorkflowConflict("activation is already publishing")
         job.state = STATE_CANCELLING
@@ -730,8 +626,8 @@ class AuthoringJobRepository:
         self.db.flush()
         return job_snapshot(job)
 
-    def resume_failed(self, job_id: int) -> JobSnapshot:
-        """Explicitly retry discovery or resume a retained authoring workspace."""
+    def resume_failed(self, job_id: int, *, resume_validation: bool = False) -> JobSnapshot:
+        """Reacquire the original scope before requeuing generation or validation."""
 
         preliminary = self.get_job(job_id)
         if preliminary.state != STATE_FAILED:
@@ -746,11 +642,20 @@ class AuthoringJobRepository:
         job = self._get(AuthoringWorkflow, job_id, "job", lock=True)
         if job.state != STATE_FAILED:
             raise WorkflowConflict("failed job changed while resuming")
+        if package is not None and package.current_commit_oid != job.base_commit_oid:
+            raise WorkflowConflict("package baseline changed since authoring started")
+        if resume_validation:
+            if package is None or job.candidate_commit_oid is None:
+                raise WorkflowConflict("failed job has no submitted candidate to validate")
+            job.state = STATE_VALIDATING
+            job.resolution = None
+            job.llm_job_id = None
+            self.db.flush()
+            return job_snapshot(job)
         job.state = STATE_QUEUED
         job.resolution = None
         job.llm_job_id = None
         job.validation_failures = None
-        job.conversation_mode = "resume"
         self.db.flush()
         LlmJobRepository(self.db).create(
             job, LlmJobPhase.DISCOVERY if job.operation == OP_SELECT else LlmJobPhase.AUTHORING,
@@ -762,9 +667,9 @@ class AuthoringJobRepository:
         reason: str | None = None, llm_completed: bool = False,
     ) -> JobSnapshot:
         if state not in {STATE_FAILED, STATE_CANCELLED}:
-            raise WorkflowInvariantError("invalid terminal authoring state")
+            raise WorkflowInvariantError("invalid authoring outcome")
         job = self._get(AuthoringWorkflow, job_id, "job", lock=True)
-        if job.state in TERMINAL_JOB_STATES:
+        if job.state in TERMINAL_JOB_STATES or job.state == state:
             return job_snapshot(job)
         if token is not None:
             self._require_claim(job, token)
@@ -773,7 +678,7 @@ class AuthoringJobRepository:
         if llm_completed:
             self.consume_llm(token)
         if reason is not None:
-            job.resolution = normalize_review_instruction(reason)
+            job.resolution = normalize_instruction(reason)
         self._finish(job, state)
         self.db.flush()
         return job_snapshot(job)
@@ -794,7 +699,7 @@ class AuthoringJobRepository:
     def activate(
         self, job_id: int, claim_epoch: int, *, package_id: int, commit_oid: str,
         frontend_name: str | None,
-    ) -> SiteAiPackage:
+    ) -> JobSnapshot:
         """Called after prepare in its root transaction, before the one COMMIT."""
         token = ClaimToken(job_id, claim_epoch)
         package = self._get(SiteAiPackage, package_id, "package", lock=True)
@@ -805,7 +710,7 @@ class AuthoringJobRepository:
             job.target_package_id != package_id
             or job.candidate_commit_oid != commit_oid
         ):
-            raise WorkflowConflict("activation source differs from reviewed commit")
+            raise WorkflowConflict("activation source differs from validated commit")
         predecessor = package.current_commit_oid
         if (
             predecessor != job.activation_expected_current_commit_oid
@@ -822,7 +727,7 @@ class AuthoringJobRepository:
         if skipped:
             job.resolution = "\n".join(filter(None, (job.resolution, "Skipped apex bindings: " + "; ".join(skipped))))
         self.db.flush()
-        return package
+        return job_snapshot(job)
 
     def current_commit(self, package_id: int) -> str | None:
         return self._get(SiteAiPackage, package_id, "package").current_commit_oid
@@ -857,14 +762,18 @@ class AuthoringJobRepository:
             ApexDomain, job.apex_domain_id, "apex", lock=True,
         )
 
+    @staticmethod
+    def _apex_scope(apex_id: int):
+        return (AuthoringWorkflow.apex_domain_id == apex_id) & (AuthoringWorkflow.operation != OP_REPAIR)
+
     def _apex_workflow(self, apex_id: int) -> bool:
-        return self._unfinished((AuthoringWorkflow.apex_domain_id == apex_id) & (AuthoringWorkflow.operation != OP_REPAIR))
+        return self._unfinished(self._apex_scope(apex_id))
 
     def _unfinished(self, predicate: Any) -> bool:
         return (
             self.db.scalar(
                 select(AuthoringWorkflow.id)
-                .where(predicate, AuthoringWorkflow.state.in_(UNFINISHED_JOB_STATES))
+                .where(predicate, AuthoringWorkflow.state.in_(ACTIVE_JOB_STATES))
                 .limit(1)
             )
             is not None

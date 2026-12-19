@@ -86,18 +86,14 @@ def test_unsolved_runtime_failure_stays_paused(workflow, monkeypatch, decision):
         assert package.current_commit_oid == workflow.initial
 
 
-def test_runtime_repair_only_resumes_after_reviewed_activation(workflow):
+def test_runtime_repair_only_resumes_after_validated_activation(workflow):
     job = fail(workflow)
     workflow.service.run_once(job.job_id)
     candidate = workflow.job(job.job_id)
-    assert candidate.state == "awaiting_review"
+    assert candidate.state == "publishing"
     with workflow.sessions() as db:
         assert db.get(SiteAiPackage, 1).runtime_paused
         assert not (state(db.get(SiteAiPackage, 1)) == "ready")
-    workflow.service.accept(
-        job.job_id, expected_commit_oid=candidate.candidate_commit_oid,
-        expected_review_epoch=candidate.claim_epoch,
-    )
     workflow.service.run_once(job.job_id)
     with workflow.sessions() as db:
         package = db.get(SiteAiPackage, 1)
@@ -158,14 +154,12 @@ def test_package_zero_publishes_in_place_and_next_repair_uses_current_commit(wor
     job = zero_failure(workflow)
     workflow.service.run_once(job.job_id)
     candidate = workflow.job(job.job_id)
-    assert candidate.state == "awaiting_review"
+    assert candidate.state == "publishing"
     first_source = workflow.runtime.validations[-1].source
     assert first_source.joinpath("retained.txt").read_text() == "deployment baseline"
     with workflow.sessions() as db:
         package = db.get(SiteAiPackage, 0)
         assert package.current_commit_oid is None and package.runtime_paused
-    workflow.service.accept(job.job_id, expected_commit_oid=candidate.candidate_commit_oid,
-                            expected_review_epoch=candidate.claim_epoch)
     workflow.service.run_once(job.job_id)
     with workflow.sessions() as db:
         package = db.get(SiteAiPackage, 0)
@@ -182,19 +176,12 @@ def test_package_zero_publishes_in_place_and_next_repair_uses_current_commit(wor
     assert workflow.runtime.validations[-1].source.joinpath("retained.txt").read_text() == "deployment baseline"
 
 
-@pytest.mark.parametrize("resolution", ["cancel", "reject"])
-def test_manual_initial_zero_repair_returns_to_deployment(workflow, resolution):
+def test_cancel_manual_initial_zero_repair_returns_to_deployment(workflow):
     use_zero(workflow)
     with workflow.sessions() as db:
         job = AuthoringJobRepository(db).begin_repair(1, 0)
         db.commit()
-    workflow.service.run_once(job.job_id)
-    candidate = workflow.job(job.job_id)
-    if resolution == "cancel":
-        workflow.service.cancel(job.job_id)
-    else:
-        workflow.service.reject(job.job_id, expected_commit_oid=candidate.candidate_commit_oid,
-                                expected_review_epoch=candidate.claim_epoch)
+    workflow.service.cancel(job.job_id)
     with workflow.sessions() as db:
         package = db.get(SiteAiPackage, 0)
         assert package.current_commit_oid is None and (state(package) == "ready") and not package.runtime_paused
@@ -260,8 +247,6 @@ def test_package_repair_survives_blacklisting_context_apex_and_can_publish(workf
     assert workflow.job(job.job_id).state == "queued"
     workflow.service.run_once(job.job_id)
     candidate = workflow.job(job.job_id)
-    workflow.service.accept(job.job_id, expected_commit_oid=candidate.candidate_commit_oid,
-                            expected_review_epoch=candidate.claim_epoch)
     workflow.service.run_once(job.job_id)
     with workflow.sessions() as db:
         assert db.get(ApexDomain, 1).site_ai_package_id == 0
@@ -285,3 +270,60 @@ def test_host_stop_timeout_and_host_failure_never_create_script_repair(workflow,
     with workflow.sessions() as db:
         assert not db.scalars(select(AuthoringWorkflow)).all()
         assert not db.get(SiteAiPackage, package_id).runtime_paused
+
+def test_resuming_failed_diagnosis_releases_pause_only_at_publication(workflow):
+    job = fail(workflow)
+    workflow.generator.stop = True
+    workflow.service.run_once(job.job_id)
+    workflow.generator.stop = False
+    task = workflow.service.engine.resume(f"job-{job.job_id}")
+    assert task.state == "queued"
+    workflow.reconcile()
+    candidate = workflow.job(job.job_id)
+    assert candidate.state == "publishing" and candidate.runtime_error == job.runtime_error
+    with workflow.sessions() as db:
+        assert db.get(SiteAiPackage, 1).runtime_paused
+    workflow.reconcile()
+    assert workflow.job(job.job_id).state == "succeeded"
+    with workflow.sessions() as db:
+        package = db.get(SiteAiPackage, 1)
+        assert not package.runtime_paused and state(package) == "ready"
+        assert package.current_commit_oid == candidate.candidate_commit_oid
+        assert route(db.get(ApexDomain, 1)).state == "ready"
+    history = workflow.service.engine.get(task.id).history
+    assert [entry.status for entry in history] == ["failed", "succeeded", "succeeded", "succeeded"]
+
+
+@pytest.mark.parametrize("package_id", [0, 1])
+def test_rerun_with_new_profile_keeps_runtime_diagnosis(workflow, package_id):
+    if package_id == 0:
+        use_zero(workflow)
+        job = zero_failure(workflow)
+    else:
+        job = fail(workflow)
+    workflow.generator.stop = True
+    workflow.service.run_once(job.job_id)
+    workflow.generator.stop = False
+    task = workflow.service.engine.rerun(f"job-{job.job_id}", profile_id="replacement")
+    new = workflow.job(task.context["job_id"])
+    assert task.routing["profile_id"] == "replacement"
+    assert new.job_id != job.job_id and new.llm_job_id != job.llm_job_id
+    assert new.runtime_error == job.runtime_error
+    assert new.generation_scene == "runtime_diagnosis" and not new.allow_answer
+    assert new.target_package_id == package_id
+    workflow.service.run_once(new.job_id)
+    assert workflow.generator.requests[-1].job.runtime_error == job.runtime_error
+
+
+def test_rerun_does_not_apply_an_old_failure_to_a_new_release(workflow):
+    from migagent import TaskStateError
+
+    job = fail(workflow)
+    workflow.generator.stop = True
+    workflow.service.run_once(job.job_id)
+    with workflow.sessions() as db:
+        db.get(SiteAiPackage, 1).current_commit_oid = "0" * 40
+        db.commit()
+    with pytest.raises(TaskStateError, match="different release"):
+        workflow.service.engine.rerun(f"job-{job.job_id}", profile_id="replacement")
+    assert workflow.job(job.job_id).state == STATE_FAILED

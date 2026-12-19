@@ -52,12 +52,12 @@
 
 ```sh
 out=work/experiments/20261125-learning
-rtk env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=2 python3 -m benchmarks.learning_text > "$out/text.json"
-rtk python3 -m benchmarks.learning_background "$out/background.jsonl.gz"
-rtk python3 -m benchmarks.learning_keyword_replay --background "$out/background.jsonl.gz" --out "$out/keyword-stream.jsonl"
+env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=2 python3 -m benchmarks.learning_text > "$out/text.json"
+python3 -m benchmarks.learning_background "$out/background.jsonl.gz"
+python3 -m benchmarks.learning_keyword_replay --background "$out/background.jsonl.gz" --out "$out/keyword-stream.jsonl"
 old_code=$(mktemp -d)
-rtk git archive 2589482 src | rtk tar -x -C "$old_code"
-rtk env PYTHONPATH="$old_code/src" python3 -m benchmarks.learning_keyword_replay --background "$out/background.jsonl.gz" --out "$out/keyword-stream-2589482.jsonl"
+git archive 2589482 src | tar -x -C "$old_code"
+env PYTHONPATH="$old_code/src" python3 -m benchmarks.learning_keyword_replay --background "$out/background.jsonl.gz" --out "$out/keyword-stream-2589482.jsonl"
 ```
 
 [文本分类与排名明细](../work/experiments/20261125-learning/text.json) · [本次生产词典](../work/experiments/20261125-learning/keyword-stream.jsonl) · [2589482 生产词典](../work/experiments/20261125-learning/keyword-stream-2589482.jsonl)

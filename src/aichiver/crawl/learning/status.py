@@ -13,6 +13,10 @@ from aichiver.db.models import GetUrl
 def learning_status_snapshot(db: Session, *, learning: CoordinatorLearningRuntime) -> dict[str, object]:
     """Read durable facts without consulting the live model counters."""
     policy, failure, checkpoint = learning.policy, learning.failure, learning.checkpoint_path
+    state = "committed" if checkpoint.exists() else "missing"
+    if state == "missing" and learning.pretrained_path is not None and learning.pretrained_path.exists():
+        checkpoint = learning.pretrained_path
+        state = "pretrained"
     return {
         "policy": {
             "available": policy is not None,
@@ -21,8 +25,8 @@ def learning_status_snapshot(db: Session, *, learning: CoordinatorLearningRuntim
             "error": None if failure is None else str(failure)[:500],
         },
         "checkpoint": {
-            "state": "committed" if checkpoint.exists() else "missing",
-            "bytes": checkpoint.stat().st_size if checkpoint.exists() else None,
+            "state": state,
+            "bytes": checkpoint.stat().st_size if state != "missing" else None,
         },
         "sweep": _sweep_status(db),
     }

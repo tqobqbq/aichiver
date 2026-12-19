@@ -75,12 +75,8 @@ def test_restart_and_publication_rediscover_and_reuse_the_same_package(workflow)
         workflow.generator.target = DiscoveryEnvelope(action="create", package_id=None, apex_id=None, reason="new site")
         restarted.run_once(target.job_id)
         candidate = workflow.job(target.job_id)
-        assert candidate.state == "awaiting_review"
+        assert candidate.state == "publishing"
         assert restarted.run_once(source.job_id) is False
-        restarted.accept(
-            target.job_id, expected_commit_oid=candidate.candidate_commit_oid,
-            expected_review_epoch=candidate.claim_epoch,
-        )
         restarted.run_once(target.job_id)
         assert workflow.job(target.job_id).state == "succeeded"
         workflow.generator.target = DiscoveryEnvelope(action="reuse", package_id=candidate.target_package_id, apex_id=None, reason="same site")
@@ -91,46 +87,32 @@ def test_restart_and_publication_rediscover_and_reuse_the_same_package(workflow)
                 thread.join(timeout=5)
                 assert not thread.is_alive()
         updated = workflow.job(source.job_id)
-        assert updated.state == "awaiting_review" and updated.wait_for_apex_id is None
+        assert updated.state == "succeeded" and updated.wait_for_apex_id is None
         assert updated.operation == "reuse" and updated.target_package_id == candidate.target_package_id
         assert len([job for job, _ in workflow.generator.discovery if job == source.job_id]) == 2
-        restarted.accept(
-            source.job_id, expected_commit_oid=updated.candidate_commit_oid,
-            expected_review_epoch=updated.claim_epoch,
-        )
-        restarted.run_once(source.job_id)
         with workflow.sessions() as db:
             assert db.get(ApexDomain, 1).site_ai_package_id == db.get(ApexDomain, 2).site_ai_package_id
     finally:
         restarted.close()
 
 
-@pytest.mark.parametrize("outcome", ["failed", "cancelled", "rejected", "blacklisted", "deleted"])
+@pytest.mark.parametrize("outcome", ["failed", "cancelled", "blacklisted", "deleted"])
 def test_terminal_or_removed_target_wakes_waiters_without_repeating_wait(workflow, outcome):
     source, target = pair(workflow)
     wait(workflow, source)
-    if outcome == "rejected":
-        workflow.generator.target = DiscoveryEnvelope(action="create", package_id=None, apex_id=None, reason="new site")
-        workflow.service.run_once(target.job_id)
-        candidate = workflow.job(target.job_id)
-        workflow.service.reject(
-            target.job_id, expected_commit_oid=candidate.candidate_commit_oid,
-            expected_review_epoch=candidate.claim_epoch,
-        )
-    else:
-        with workflow.sessions() as db:
-            store = AuthoringJobRepository(db)
-            store.finish(target.job_id, state="failed" if outcome == "failed" else "cancelled")
-            if outcome == "blacklisted":
-                store.blacklist_apex(2)
-            elif outcome == "deleted":
-                db.delete(db.get(ApexDomain, 2))
-            db.commit()
+    with workflow.sessions() as db:
+        store = AuthoringJobRepository(db)
+        store.finish(target.job_id, state="failed" if outcome == "failed" else "cancelled")
+        if outcome == "blacklisted":
+            store.blacklist_apex(2)
+        elif outcome == "deleted":
+            db.delete(db.get(ApexDomain, 2))
+        db.commit()
     workflow.generator.target = DiscoveryEnvelope(action="skip", package_id=None, apex_id=None, reason="no relevant source")
     assert workflow.service.run_once(source.job_id)
     assert workflow.job(source.job_id).state == "cancelled"
     assert workflow.job(source.job_id).wait_for_apex_id is None
-    assert len(workflow.generator.discovery) == (3 if outcome == "rejected" else 2)
+    assert len(workflow.generator.discovery) == 2
 
 
 def test_target_settles_before_wait_registration_requeues_discovery(workflow):
@@ -176,7 +158,7 @@ def test_unavailable_cached_reuse_is_cleared_and_rediscovered(workflow, availabi
         action="create", package_id=None, apex_id=None, reason="use an independent package",
     )
     workflow.service.run_once(job.job_id)
-    assert workflow.job(job.job_id).state == "awaiting_review"
+    assert workflow.job(job.job_id).state == "publishing"
     assert workflow.job(job.job_id).operation == "create"
     assert len(workflow.generator.discovery) == 2
 

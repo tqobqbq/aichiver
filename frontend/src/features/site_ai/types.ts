@@ -46,18 +46,14 @@ export type SiteAiJobState =
   | 'cancelling'
   | 'generating'
   | 'validating'
-  | 'awaiting_review'
-  | 'awaiting_human'
   | 'publishing'
   | 'succeeded'
   | 'failed'
-  | 'cancelled'
-  | 'rejected';
+  | 'cancelled';
 export interface SiteAiDeleteReceipt {
   package_id: number;
 }
-export type SiteAiReviewAction = 'modify' | 'reject' | 'accept';
-type SiteAiJobAction = SiteAiReviewAction | 'cancel' | 'resume';
+type SiteAiJobAction = 'cancel' | 'resume';
 export interface SiteAiPackageSummary {
   id: number;
   frontend_name: string | null;
@@ -92,13 +88,10 @@ export interface SiteAiJob {
   wait_for_apex_id: number | null;
   operation: SiteAiWorkflowOperation;
   state: SiteAiJobState;
-  review_instruction: string | null;
+  instruction: string | null;
   candidate_commit_oid: string | null;
   claim_epoch: number;
   generation_scene: string;
-  review_rounds: number;
-  manual_review_required: boolean;
-  review_owner: 'human' | 'automatic' | null;
   resumable: boolean;
   apex_bindings: SiteAiApexBinding[];
   resolution: string | null;
@@ -106,34 +99,10 @@ export interface SiteAiJob {
 }
 export interface SiteAiJobDetail extends SiteAiJob {
   runtime_error: Record<string, unknown> | null;
-  review_evidence?: {
+  candidate_evidence?: {
     submission: { submission_reason?: string; task_context?: { apex_domain?: string; discovery_reason?: string } } | null;
     validation: { status: string; phase: string; validation_scope?: string; not_covered?: string[]; seconds?: number; sdk_calls?: Record<string, number>; error?: unknown } | null;
   };
-}
-export interface SiteAiCandidatePreview {
-  state: 'not_started' | 'validating' | 'validated' | 'opening' | 'ready' | 'failed' | 'discarded';
-  snapshot_id?: string;
-  validated_at?: string;
-  validation_origin?: 'submission' | 'revalidation';
-  candidate_commit_oid: string;
-  frontend_name?: string | null;
-  frontend_url?: string;
-  started_at?: string;
-  error?: string;
-  reason?: string;
-  snapshot?: {
-    backend: 'btrfs'; captured_at: string; creation_seconds: number;
-    referenced_bytes: number; exclusive_bytes: number; exclusive_limit_bytes: number;
-    measurement_error?: string;
-  };
-  trial?: {
-    status: string;
-    phase: string;
-    seconds: number;
-    stages: Record<string, Record<string, number>>;
-    error: { type: string; message: string; traceback: string } | null;
-  } | null;
 }
 export interface SiteAiJobsPayload {
   items: SiteAiJob[];

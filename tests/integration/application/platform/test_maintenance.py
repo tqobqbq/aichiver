@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from aichiver.application.platform.maintenance import PackageStoreMaintenance
 from aichiver.db.enums import LlmOperation, LlmState
-from aichiver.db.models import ApexDomain, AuthoringWorkflow, SiteAiPackage
+from aichiver.db.models import ApexDomain, SiteAiPackage
 from aichiver.packages.frontend.materialize import (
     FRONTEND_BASE_PLACEHOLDER,
     FrontendRegistrationIdentity,
@@ -87,7 +87,7 @@ def _seed_database(session_factory: sessionmaker[Session], store: _Store) -> Non
         db.add_all([
             job_with_conversation(db,
                 id=CURRENT_JOB_ID, apex_domain_id=apexes[0].id, target_package_id=PACKAGE_ID, claim_epoch=4,
-                operation=LlmOperation.CHANGE, state=LlmState.AWAITING_REVIEW, candidate_commit_oid=store.candidate,
+                operation=LlmOperation.CHANGE, state=LlmState.PUBLISHING, candidate_commit_oid=store.candidate,
             ),
             job_with_conversation(db,
                 id=FINISHED_JOB_ID, apex_domain_id=apexes[1].id, target_package_id=PACKAGE_ID, claim_epoch=1,

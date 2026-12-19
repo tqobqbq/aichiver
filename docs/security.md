@@ -10,14 +10,14 @@ package 可以取得应用 DSN，访问 source、SDK、内部 `aichiver.*`、第
 标准 SDK 模块 `db/http/browser/archive/urls` 是正确性与易用性接口，package 可以另开连接或使用底层库绕过。
 平台不提供 package 间数据库隔离、秘密保密或本机/公网隔离。
 
-candidate 在人工发布审核前会执行 dynamic validation；生成器及 candidate 作者同样处于受信任边界。
-人工审核是发布决策，不能把此前的代码执行或数据访问变成可撤销行为。
+candidate 在发布前会执行动态验证；生成器及 candidate 作者同样处于受信任边界。
+验证通过会自动发布。此前的代码执行和对外请求可能已产生不可撤销的影响。
 
 Authoring LLM 明确获得正式数据库完整 SQL、原 packfile、普通 candidate、网络和显式 Authoring proxy route。
 provider transport 由客户端使用，不自动变成模型 shell 的站点代理；这一最小化不等于通用权限隔离。
 
 provider token、可恢复 session、登录 cookie、browser storage state、加密 key 和无关 credential 不应无意义地复制到
-Prompt、candidate、review payload、前端、普通日志或错误响应。审计假名化只使用[需求](requirements-and-framework.md)
+Prompt、candidate、验证证据、前端、普通日志或错误响应。审计假名化只使用[需求](requirements-and-framework.md)
 已经批准的范围；不为日志或知识笔记新增摘要身份。
 
 ## 事务和外部效果
@@ -70,15 +70,14 @@ baseline；停止前已确认的失败可以单独结算。未取得确认时不
 
 归档与 package render 的 payload 只有一种隔离方式：wrapper 用 `sandbox="allow-scripts allow-forms"` 的 iframe 加载同地址
 payload，payload 响应自带 `Content-Security-Policy: sandbox …`，因此无论经 wrapper 还是被直接打开，文档都运行在 opaque
-origin：读不到控制台的 cookie、存储和 DOM，`Origin: null` 的请求只能访问 `/replay/render/`、`/package-render/` 与候选预览
-payload，访问其他路径一律 403。payload 的 CSP 把脚本、样式、图片、媒体、字体、连接、子 frame 和表单目标都限制在
+origin：读不到控制台的 cookie、存储和 DOM，`Origin: null` 的请求只能访问 `/replay/render/`、`/package-render/`，访问其他路径一律 403。payload 的 CSP 把脚本、样式、图片、媒体、字体、连接、子 frame 和表单目标都限制在
 `/replay/render/` 之下，缺失的归档资源不回源。不需要为回放另配 host、DNS 或证书，FRP 等不固定外网地址下同样可用。
 
 opaque origin 的代价由浏览器决定：归档页面里的 cookie、localStorage/IndexedDB、Service Worker、从 URL 启动的
 Worker/SharedWorker 不可用；payload 不带 `frame-ancestors`，因为沙箱内的祖先文档是 opaque origin，任何取值都会拦掉归档页面
 自身嵌套的 frame。归档 payload 的 CORS 预检回显请求声明的头（归档脚本常带 `X-Requested-With` 等），这些头不参与选取数据。
 
-对所有非 `GET/HEAD/OPTIONS` 请求检查 `Origin`，不限于 `/api`：除 `/replay/render/` 与候选预览 payload 外，必须与本次应用
+对所有非 `GET/HEAD/OPTIONS` 请求检查 `Origin`，不限于 `/api`：除 `/replay/render/` 外，必须与本次应用
 工厂使用的 APP origin（`AICHIVER_APP_ORIGIN`）同源。缺失、`null`、跨源或带路径的 Origin 返回 403；通用 detail 为
 `request origin rejected`，frontend action 保留 `frontend_action_origin_rejected`，均带 `Cache-Control: no-store`。
 这些校验使用配置的 origin，不把请求的任意 `Host` 当作信任来源。
@@ -127,7 +126,7 @@ Content-Length 的协议语法由 HTTP parser 负责；应用不另建畸形头�
 | 400 | 非法 cursor、replay/render 身份语法、源码内容 offset/UTF-8 边界或 frontend action 的严格 JSON/shape 校验；不是所有请求形状错误的统一状态 |
 | 403 | APP Origin 拒绝、沙箱 `Origin: null` 访问控制台路径，或 replay payload 的直接 POST 文档导航 |
 | 404 | 资源不存在、render 身份不匹配或黑名单 render |
-| 409 | 当前业务事实冲突：revision/binding、审核 commit/epoch、证据版本、并行任务或 coordinator 控制锁冲突 |
+| 409 | 当前业务事实冲突：revision/binding、候选 commit/epoch、证据版本、并行任务或 coordinator 控制锁冲突 |
 | 413 | 流式请求体或声明的字节数超过该入口上限 |
 | 415 | 独立的媒体类型要求未满足；归档 POST replay 缺失 Content-Type 也属于此类 |
 | 422 | 请求模型的字段、范围和字段组合校验失败；归档 replay 的已记录失败 Capture/内容解码失败也保留既有 422 |
@@ -135,10 +134,9 @@ Content-Length 的协议语法由 HTTP parser 负责；应用不另建畸形头�
 | 503 | Cell/Runtime、宿主处理或结算失败，以及已知不可用、draining 或维护状态 |
 | 504 | package 调用超时或已取得 operator 控制权后的操作 deadline 耗尽 |
 
-请求模型负责纯形状错误，例如 select 不带 target package、repair 必须带 target package、只有 modify review
-可且必须提供非空 instruction、policy thresholds 必须用整数数组提供且元素为正 32 位整数并严格递增，以及域状态必须是精确枚举值且无多余字段；
+请求模型负责纯形状错误，例如 select 不带 target package、repair 必须带 target package、policy thresholds 必须用整数数组提供且元素为正 32 位整数并严格递增，以及域状态必须是精确枚举值且无多余字段；
 这些在进入业务操作前返回 422。已存在的业务错误字符串和真实 409 冲突不改作模型错误：stale candidate commit/epoch、
-当前 workflow 状态不允许操作或 LLM 自动审核仍持有审核权时的人工 review，仍返回 409。
+当前 workflow 状态不允许操作，仍返回 409。
 CursorError 由统一入口返回 400，detail 保留 `status=error`、`error_kind=validation_error`、`reason=invalid_cursor`、
 `next_action=fix_request` 和 message；cursor 绑定列表 scope 与筛选条件，不能跨列表或修改筛选后沿用。
 
@@ -193,7 +191,7 @@ LLM batch 中某页证据变化只跳过该页并继续，已有手动 batch 运
 
 ## Source 与运维操作
 
-非零 package 只从数据库 current commit 指定的 immutable source 加载，review 绑定 exact candidate commit 与 epoch。
+非零 package 只从数据库 current commit 指定的 immutable source 加载，发布绑定 exact candidate commit 与 epoch。
 已有 package 的 authoring、activation、删除复用 drain：阻止新写调用，退回尚未开始的排队调用，等待正在运行的调用完成
 并清理、退役 Cell。等待旧写调用期间，只读入口仍可使用旧 Cell；进入修改后不再调用旧脚本。authoring 的 writer/draining
 和故障暂停依照数据库事实恢复，重启不会绕过这些边界。Package 0 与 SDK 随应用停止并重新部署，不在活跃解释器中混用两个版本。

@@ -9,7 +9,7 @@ from sqlalchemy import JSON, Boolean, CheckConstraint, Index, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
-from aichiver.db.enums import LlmOperation, LlmState, TERMINAL_LLM_STATES
+from aichiver.db.enums import LlmOperation, LlmState, STOPPED_LLM_STATES
 from aichiver.db.models.base import (
     Base,
     SignedInt16Enum,
@@ -36,13 +36,13 @@ class LlmConversationMessage(_ConversationStorage, ConversationMessageMixin, Bas
     __tablename__ = "llm_conversation_messages"
 
 
-_unfinished = ','.join(str(state.code) for state in LlmState if state not in TERMINAL_LLM_STATES)
-_apex_writer = text(f"state IN ({_unfinished}) AND operation != {LlmOperation.REPAIR.code}")
-_package_writer = text(f"state IN ({_unfinished}) AND target_package_id IS NOT NULL")
+_active = ','.join(str(state.code) for state in LlmState if state not in STOPPED_LLM_STATES)
+_apex_writer = text(f"state IN ({_active}) AND operation != {LlmOperation.REPAIR.code}")
+_package_writer = text(f"state IN ({_active}) AND target_package_id IS NOT NULL")
 
 
 class AuthoringWorkflow(Base):
-    """Package ownership, candidates and review across several LLM jobs."""
+    """Package ownership, candidates across several LLM jobs."""
 
     __tablename__ = "authoring_workflows"
     __table_args__ = (
@@ -105,13 +105,10 @@ class AuthoringWorkflow(Base):
         SignedInt16Enum(LlmState),
         nullable=False,
     )
-    review_instruction: Mapped[str | None] = mapped_column(Text, nullable=True)
+    instruction: Mapped[str | None] = mapped_column(Text, nullable=True)
     runtime_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     resolution: Mapped[str | None] = mapped_column(Text, nullable=True)
     generation_scene: Mapped[str] = mapped_column(String(32), default="initial_generation", server_default="initial_generation")
-    review_scene: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    review_rounds: Mapped[int] = mapped_column(SignedInt32, default=0, server_default=text("0"))
-    manual_review_required: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     candidate_commit_oid: Mapped[str | None] = mapped_column(String(64), nullable=True)
     base_commit_oid: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # Additional apexes the candidate routes to its package, as planned when it was submitted.

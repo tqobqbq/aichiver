@@ -18,7 +18,7 @@ Dragnet 报告按 page ID 保存一份 HTML/Corrected 原文，
 另记录 split/page ID 选择顺序，跨 split 不重复正文；`--seed` 是默认 `0` 的显式整数。
 
 ```bash
-rtk proxy python3 -m scripts.benchmark_g2_readable_text \
+python3 -m scripts.benchmark_g2_readable_text \
   --dragnet-root .artifacts/codec-benchmark/dragnet_data \
   --split both --all \
   --output .artifacts/g2-benchmark/readable-text-report.json

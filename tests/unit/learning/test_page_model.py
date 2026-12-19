@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from aichiver.learning.page_model import CENSUS_BLOCK_LABELS, ModelParameters, PageModel
+from aichiver.learning.page_targets import PageTargets
 from aichiver.learning.reference import ReferenceSample
 from aichiver.learning.topic.features import SCALAR_FEATURE_COUNT
 
@@ -16,7 +17,6 @@ PARAMETERS = ModelParameters(
     weight_variance_total=4.0,
     reservoir_size=200,
     refit_every=25,
-    lgbm_min_labels=60,
 )
 ARMS = ("warm", "value", "random", "audit", "manual")
 DIM = 5
@@ -77,16 +77,16 @@ def test_online_reservoir_self_bootstraps_without_reference_file() -> None:
     for i in range(60):
         pos = i % 2 == 0
         emb, sc, txt = _sample(rng, pos)
-        model.update(emb, sc, float(pos), "random", text=txt, propensity=0.5, apex_key=i % 20)
+        model.update(emb, sc, PageTargets(float(pos), 1.0 if pos else None, float(pos)), "random", text=txt, propensity=0.5, apex_key=i % 20)
 
     pos_s = model.score(*_sample(rng, True))
     neg_s = model.score(*_sample(rng, False))
-    assert pos_s.p > 0.75 > 0.25 > neg_s.p
+    assert pos_s.p > 0.75 and neg_s.p < 0.25
     assert pos_s.percentile > 0.95 > neg_s.percentile
     assert model.status()["sparse_active"] is True
 
 
-def test_dual_view_exact_map_lgbm_fusion_and_ipw_calibration(tmp_path) -> None:
+def test_three_regressions_with_dual_view_sampling(tmp_path) -> None:
     rng = np.random.default_rng(2)
     ref = _reference(rng, pages=200)
     model = PageModel(DIM, PARAMETERS, ARMS, reference=ref)
@@ -99,12 +99,12 @@ def test_dual_view_exact_map_lgbm_fusion_and_ipw_calibration(tmp_path) -> None:
             arm, prop = "value", 1.0
             pos = (i % 2 == 0)
         emb, sc, txt = _sample(rng, pos)
-        model.update(emb, sc, float(pos), arm, text=txt, propensity=prop, apex_key=i % 25)
+        model.update(emb, sc, PageTargets(float(pos), float(i % 4 == 0) if pos else None, float(pos)), arm, text=txt, propensity=prop, apex_key=i % 25)
 
     status = model.status()
     assert status["sparse_active"] is True
-    assert status["meta_model"] == "lgbm"
-    assert math.isfinite(status["calib_shift"])
+    assert status["kind"] == "independent_logistic"
+    assert status["target_counts"]["discovery"] == 100
     assert np.all(np.linalg.eigvalsh(model.variance) > 0)
 
     pos_score = model.score(*_sample(rng, True))
@@ -112,7 +112,7 @@ def test_dual_view_exact_map_lgbm_fusion_and_ipw_calibration(tmp_path) -> None:
     assert pos_score.p > neg_score.p
     assert pos_score.percentile > 0.95 > neg_score.percentile
 
-    # Checkpoint round-trip including LightGBM booster, sparse weights, calibration, and buffer
+    # Checkpoint round-trip including all regressions, acquisition views and training buffer
     path = tmp_path / "page-model.npz"
     probe = _sample(rng, True)
     model.save(path)
@@ -135,7 +135,7 @@ def test_online_reservoir_checkpoint_round_trip(tmp_path) -> None:
     for i in range(30):
         pos = i % 3 == 0
         emb, sc, txt = _sample(rng, pos)
-        model.update(emb, sc, float(pos), "manual", text=txt, apex_key=i % 10)
+        model.update(emb, sc, PageTargets(float(pos), None, None), "manual", text=txt, apex_key=i % 10)
     probe = _sample(rng, True)
     model.save(path)
     restored = PageModel.load(path, DIM, PARAMETERS, ARMS, reference=None)
@@ -148,11 +148,11 @@ def test_census_holds_estimate_before_each_label_by_block_and_arm() -> None:
     model = PageModel(DIM, PARAMETERS, ARMS, reference=_reference(rng))
     sample = _sample(rng, True)
     before = model.score(*sample).p
-    model.update(*sample[:2], 1.0, "value", text=sample[2])
+    model.update(*sample[:2], PageTargets(1.0, 0.0, None), "value", text=sample[2])
     for index in range(CENSUS_BLOCK_LABELS):
         pos = index % 4 == 0
         emb, sc, txt = _sample(rng, pos)
-        model.update(emb, sc, float(pos), "random" if index % 2 else "audit", text=txt, propensity=0.05)
+        model.update(emb, sc, PageTargets(float(pos), 1.0 if pos else None, float(pos)), "random" if index % 2 else "audit", text=txt, propensity=0.05)
     first, second = model.status()["census"]
 
     assert (first["first_label"], first["labels"]) == (1, CENSUS_BLOCK_LABELS)
@@ -183,28 +183,6 @@ def test_reservoir_ranks_keyword_evidence_against_observed_keywords(tmp_path) ->
     assert restored.score(emb, scalars) == model.score(emb, scalars)
 
 
-def test_calibration_uses_only_random_prelabel_logits() -> None:
-    model = PageModel(DIM, PARAMETERS, ARMS)
-    # Keep the raw forecast fixed while independently sampled outcomes contradict it.
-    for _ in range(15):
-        model.mean[:] = 0.0
-        model.update(np.zeros(DIM), np.zeros(SCALAR_FEATURE_COUNT), 1, "random")
-    for _ in range(10):
-        model.update(np.zeros(DIM), np.zeros(SCALAR_FEATURE_COUNT), 0, "audit")
-    assert model.status()["calib_shift"] > 1.0
-    assert model.status()["census"][0]["unbiased_labels"] == 15
-
-
-def test_meta_requires_independent_training_hosts() -> None:
-    rng = np.random.default_rng(11)
-    model = PageModel(DIM, PARAMETERS, ARMS)
-    for i in range(75):
-        emb, scalars, txt = _sample(rng, i % 2 == 0)
-        model.update(emb, scalars, float(i % 2 == 0), "value", text=txt, apex_key=1)
-    assert model.status()["sparse_active"]
-    assert model.status()["meta_model"] == "linear"
-
-
 def test_fast_sparse_hash_samples_four_windows_and_disagreement_is_prior_aligned() -> None:
     from aichiver.learning.page_model import fast_sparse_hash
 
@@ -219,30 +197,96 @@ def test_fast_sparse_hash_samples_four_windows_and_disagreement_is_prior_aligned
     params = ModelParameters(
         prior_intercept=-6.5, prior_keyword_weight=1.0,
         intercept_variance=4.0, weight_variance_total=4.0,
-        reservoir_size=200, refit_every=25, lgbm_min_labels=200,
+        reservoir_size=200, refit_every=25,
     )
     model = PageModel(DIM, params, ARMS, reference=ref)
     for i in range(50):
         pos = i < 10
         emb, sc, txt = _sample(rng, pos)
-        model.update(emb, sc, float(pos), "warm", text=txt, apex_key=i % 20)
+        model.update(emb, sc, PageTargets(float(pos), None, None), "warm", text=txt, apex_key=i % 20)
     assert model.status()["sparse_active"] is True
     # An ordinary irrelevant page must have tiny prior-aligned disagreement (not ~0.20 base-rate bias)
     neg_score = model.score(*_sample(rng, False))
     assert neg_score.disagreement < 0.05
 
 
-def test_two_parameter_calibration_shrinks_overconfident_audit_tail() -> None:
-    rng = np.random.default_rng(23)
-    ref = _reference(rng, pages=200)
-    model = PageModel(DIM, PARAMETERS, ARMS, reference=ref)
-    # 20 random negatives + 10 audit rows with mixed outcomes on high logits -> calib_scale < 1.0
-    for i in range(20):
-        emb, sc, txt = _sample(rng, False)
-        model.update(emb, sc, 0.0, "random", text=txt, propensity=0.05, apex_key=i)
-    for i in range(10):
-        emb, sc, txt = _sample(rng, True)
-        model.update(emb, sc, float(i < 4), "audit", text=txt, propensity=0.8, apex_key=100 + i)
-    model._exact_refit()
-    status = model.status()
-    assert 0.40 <= status["calib_scale"] < 1.0
+def test_target_masks_and_probabilities_are_independent(tmp_path) -> None:
+    model = PageModel(DIM, PARAMETERS, ARMS)
+    emb, sc, text = _sample(np.random.default_rng(42), True)
+    previous = model.score(emb, sc, text)
+    model.update(emb, sc, PageTargets.from_labels("abstain", "unknown"), "manual", text=text)
+    assert model.score(emb, sc, text) == previous
+    model.update(emb, sc, PageTargets.from_labels("abstain", "useful"), "manual", text=text, capture_id=1)
+    first = model.score(emb, sc, text)
+    assert first.discovery > previous.discovery
+    assert (first.p, first.strong, first.fisher_info) == (previous.p, previous.strong, previous.fisher_info)
+    assert model.labels == 0
+    assert model.census.blocks.sum() == 0
+    model.update(emb, sc, PageTargets.from_labels("irrelevant", "unknown"), "manual", text=text, capture_id=2)
+    second = model.score(emb, sc, text)
+    assert second.discovery == first.discovery
+    assert second.p < first.p
+    assert second.strong / second.p == pytest.approx(first.strong / first.p)
+    model.update(emb, sc, PageTargets.from_labels("weak", "not_useful"), "manual", text=text, capture_id=3)
+    third = model.score(emb, sc, text)
+    assert third.strong / third.p < second.strong / second.p
+    assert third.discovery < second.discovery
+    assert model.status()["target_counts"] == {"direct": 2, "strong_given_direct": 1, "discovery": 2}
+    path = tmp_path / "page.npz"
+    model.save(path)
+    restored = PageModel.load(path, DIM, PARAMETERS, ARMS)
+    assert restored.score(emb, sc, text) == third
+    for current in (model, restored):
+        current.update(emb, sc, PageTargets.from_labels("strong", "useful"), "manual", text=text, capture_id=3)
+        assert current.status()["target_counts"] == {"direct": 2, "strong_given_direct": 1, "discovery": 2}
+        corrected = current.score(emb, sc, text)
+        assert corrected.strong / corrected.p > third.strong / third.p
+        assert corrected.discovery > third.discovery
+    assert model.score(emb, sc, text) == restored.score(emb, sc, text)
+
+
+def test_reference_percentile_uses_the_same_direct_regression_including_sections() -> None:
+    from aichiver.learning.topic.sections import SECTION_FEATURE_COUNT
+
+    model = PageModel(DIM, PARAMETERS, ARMS)
+    emb, sc = np.zeros(DIM), np.zeros(SCALAR_FEATURE_COUNT)
+    sections = np.zeros(SECTION_FEATURE_COUNT)
+    for i in range(16):
+        sections[0] = i / 16
+        model.observe_unlabeled(emb, {2: 1.0}, scalars=sc, sections=sections.copy())
+    regressions = model.regressions
+    regressions.weights[0, regressions.offset - SECTION_FEATURE_COUNT] = 1.0
+    regressions.weights[0, regressions.offset + 2] = 2.0
+    sections[0] = 0.47
+    score = model.score(emb, sc, sections=sections, sparse_vec={2: 1.0})
+    assert score.percentile == pytest.approx(8 / 17)
+    assert model.score(emb, sc, sections=sections, sparse_vec={}).percentile == 0.0
+
+
+def test_pretrained_weights_require_matching_topic_and_encoder_and_yield_to_local_checkpoint(tmp_path) -> None:
+    from aichiver.keyword_matcher import KeywordMatcherSnapshot
+
+    base = KeywordMatcherSnapshot(version="base", primary_terms=("topic",))
+    other = KeywordMatcherSnapshot(version="base", primary_terms=("other",))
+    trained, current = tmp_path / "trained.npz", tmp_path / "local.npz"
+    rng = np.random.default_rng(21)
+    model = PageModel(DIM, PARAMETERS, ARMS, reference=_reference(rng), reference_vocabulary=base, encoder_fingerprint="a")
+    emb, sc, text = _sample(rng, True)
+    model.update(emb, sc, PageTargets.from_labels("weak", "not_useful"), "manual", text=text)
+    model.save(trained, compressed=True)
+
+    def start(topic=base, encoder="a"):
+        return PageModel.load(
+            current, DIM, PARAMETERS, ARMS, reference_vocabulary=topic, encoder_fingerprint=encoder, pretrained=trained,
+        )
+
+    assert start(other).labels == start(encoder="b").labels == 0
+    initial = start()
+    assert initial.reference_mode == "online_reservoir"
+    assert initial.score(emb, sc, text).p == model.score(emb, sc, text).p
+    initial.update(emb, sc, PageTargets.from_labels("strong", "useful"), "manual", text=text)
+    initial.save(current)
+    assert start().labels == 2
+    assert start().score(emb, sc, text) == initial.score(emb, sc, text)
+    with pytest.raises(ValueError, match="does not match"):
+        start(other)

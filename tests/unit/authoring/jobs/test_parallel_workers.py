@@ -98,8 +98,6 @@ def test_default_five_llm_slots_and_publication_progress_independently(workflow,
     publishing = jobs(env, 1)[0]
     env.service.run_once(publishing.job_id)
     reviewed = env.job(publishing.job_id)
-    env.service.accept(publishing.job_id, expected_commit_oid=reviewed.candidate_commit_oid,
-                       expected_review_epoch=reviewed.claim_epoch)
     selected = jobs(env, 6, first=2)
     started, release = block_generators(env, monkeypatch, selected)
     published = Event()
@@ -214,12 +212,10 @@ def test_same_package_selection_contention_defers_without_failing(workflow, monk
             assert not started[second.job_id].is_set()
             release[first.job_id].set()
             assert owner.result(timeout=3)
-        review = env.job(first.job_id)
-        env.service.reject(first.job_id, expected_commit_oid=review.candidate_commit_oid,
-                           expected_review_epoch=review.claim_epoch)
+        env.service.run_once(first.job_id)
         release[second.job_id].set()
         assert env.service.run_once(second.job_id)
-        assert env.job(second.job_id).state == "awaiting_review"
+        assert env.job(second.job_id).state == "publishing"
         assert len(env.generator.requests) == 2
     finally:
         release_all(env, release)
@@ -247,9 +243,9 @@ def test_waiting_for_started_business_call_releases_llm_capacity(workflow, monke
         assert waiting.wait(3)
         env.service.reconcile()
         deadline = time.monotonic() + 3
-        while env.job(second.job_id).state != "awaiting_review" and time.monotonic() < deadline:
+        while env.job(second.job_id).state != "publishing" and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert env.job(second.job_id).state == "awaiting_review"
+        assert env.job(second.job_id).state == "publishing"
         with env.sessions() as db:
             assert state(db.get(SiteAiPackage, 1)) == "waiting"
     finally:
@@ -432,10 +428,10 @@ def test_delete_allows_accepted_call_to_materialize_its_export(workflow, monkeyp
         assert db.get(SiteAiPackage, 2) is None
 
 
-def test_reconcile_reads_one_policy_for_all_manual_review_jobs(workflow, monkeypatch):
+def test_reconcile_reads_one_policy_for_all_publishing_jobs(workflow, monkeypatch):
     for job in jobs(workflow, 3):
         workflow.service.run_once(job.job_id)
-        assert workflow.job(job.job_id).state == "awaiting_review"
+        assert workflow.job(job.job_id).state == "publishing"
     policy = Mock(return_value=default_execution_policy())
     monkeypatch.setattr(workflow.service, "execution_policy", policy)
 

@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import math
+
 import httpx
 
-from ..aio import archive, http, urls
-from ..http import FetchError, RedirectLimitError
-from ..hooks import HookContractError
-from ..results import ProcessUrlResult
-from ..state import UrlProcessState
 from aichiver.capture.politeness.contracts import RateLimitDeferred
 from aichiver.packages.failures import exception_error_kind
 from aichiver.url_identity import canonical_wire_url
+
+from ..aio import archive, http, urls
+from ..hooks import HookContractError
+from ..http import FetchError, RedirectLimitError
+from ..results import ProcessUrlResult
+from ..state import UrlProcessState
 
 
 def build_request_hook(
@@ -30,23 +32,8 @@ async def fetch_url_hook(
     request = state.fetch_request
     if request is None:
         raise HookContractError("fetch-url requires a FetchRequest")
-    method = http.get if request.method == "GET" else http.post
-    kwargs: dict[str, object] = {
-        "headers": dict(request.headers),
-        "cookies": tuple(dict(cookie) for cookie in request.cookies),
-    }
-    if request.timeout_seconds is not None:
-        kwargs["timeout_seconds"] = request.timeout_seconds
-    if request.proxy_url is not None:
-        kwargs["proxy_url"] = request.proxy_url
-    if request.proxy_route is not None:
-        kwargs["proxy_route"] = request.proxy_route
-    if request.method == "POST":
-        kwargs["body"] = request.body
-        if request.content_type is not None:
-            kwargs["content_type"] = request.content_type
     try:
-        response = await method(request.url, **kwargs)
+        response = (await http.request(request)).original
     except RateLimitDeferred as deferred:
         return ProcessUrlResult.deferred(
             "rate_limited",
@@ -76,6 +63,12 @@ async def fetch_url_hook(
         return ProcessUrlResult.skipped(response.skip_reason)
     if state.request.method == request.method == "GET" and canonical_wire_url(request.url) == state.url:
         await urls.stage_fetch_observation(response)
+    if response.challenge_provider:
+        await archive.stage_failure(
+            request, error_kind="permission_denied", response=response,
+            error_message=f"Human verification required ({response.challenge_provider})",
+        )
+        return ProcessUrlResult.failed("permission_denied", reason_code="human_verification")
     return state
 
 

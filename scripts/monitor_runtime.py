@@ -366,8 +366,6 @@ def write_latest_report(root: Path, sample: dict) -> None:
     for item in sample.get("diagnostics", {}).get("categories", []):
         if item["category"] in {"process_crash", "host_error", "unknown"}:
             observations.append(f"发现运行异常：{item['event']} / {item['category']} 共{item['count']}条事件，完整诊断已归档。")
-    if data.get("jobs", {}).get("awaiting_review", 0):
-        observations.append("存在待审核工作流；生成产物不等于已发布package，待审期间相关路由可能继续等待。")
     evidence = (data.get("term_review") or {}).get("evidence") or {}
     if evidence and evidence.get("positive_observations", 0) < 3:
         observations.append("新术语审核尚不足3次正例观察，不能期望出现满足两次后续正例命中的自动候选；旧词库统计不回填。")
@@ -401,8 +399,8 @@ def write_latest_report(root: Path, sample: dict) -> None:
         ("Frontier 车道（新 / 复抓 队列|在途）",
          f"{new_lane.get('queue_size')}|{new_lane.get('in_flight_count')} / {recrawl_lane.get('queue_size')}|{recrawl_lane.get('in_flight_count')}"),
         ("当前脚本调用", data.get("active_calls")),
-        ("页面模型（模式/标签/参照/稀疏/融合）",
-         f"{page_model.get('reference_mode')} / {page_model.get('labels')} / {page_model.get('reference_pages')} / {page_model.get('sparse_active')} / {page_model.get('meta_model')}"
+        ("页面模型（模式/标签/参照/稀疏/算法）",
+         f"{page_model.get('reference_mode')} / {page_model.get('labels')} / {page_model.get('reference_pages')} / {page_model.get('sparse_active')} / {page_model.get('kind')}"
          if page_model else None),
         ("标注抽样（当前率 / 队列|在标 / warm / 满载丢弃）",
          f"{sampling.get('current_rate')} / {sampling.get('pending_labels')}|{sampling.get('active_labels')} / {sampling.get('warm_selected')}/{sampling.get('warm_labels')} / {sampling_counts.get('dropped_full', 0)}"

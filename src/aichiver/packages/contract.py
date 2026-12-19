@@ -33,10 +33,13 @@ def read_frontend_registration(root: Path) -> FrontendRegistrationIdentity | Non
 
 
 def check_package_structure(root: Path) -> FrontendRegistrationIdentity | None:
-    """Check fixed release files and publishable frontend assets without imports."""
+    """Check fixed release files, SDK call signatures and assets without importing package code."""
+    from aichiver.packages.sdk_checks import check_sdk_calls
+
     for name in REQUIRED_FILES:
         if not (root / name).is_file():
             raise PackageContractError(f"package {name} is missing")
+    check_sdk_calls(root)
     frontend = read_frontend_registration(root)
     if frontend is not None:
         check_frontend(root, frontend)

@@ -27,6 +27,7 @@ from aichiver.crawl.learning.review import PageEvidence, PageEvidenceUnavailable
 from aichiver.crawl.learning.llm_labels import LLMPageLabelProvider
 from aichiver.authoring.execution import SceneExecutor
 from aichiver.authoring.execution_policy import default_execution_policy
+from aichiver.authoring.llm import AuthoringProcessCancelled
 from aichiver.keyword_matcher import KeywordMatcherSnapshot
 from aichiver.db.enums import LabelArm, PageDiscoveryLabel, TopicPageLabel
 from aichiver.crawl.learning.label_sampler import LabelSampler
@@ -133,7 +134,7 @@ def test_llm_batch_persists_current_metadata_and_checks_capture(
             assert not hasattr(current, "feature_blob")
             again = service.label_pages_with_provider(db, provider=provider, vocabulary=None, limit=5)
             assert again == {
-                "persisted_count": 0, "abstained_count": 0, "human_label_kept_count": 0,
+                "persisted_count": 0, "abstained_count": 0, "cancelled_count": 0, "failed_count": 0, "human_label_kept_count": 0,
                 "skipped_no_evidence_count": 0, "skipped_input_limit_count": 0,
                 "skipped_evidence_changed_count": 0, "next_cursor": None,
             }
@@ -303,8 +304,8 @@ def test_inflight_llm_batch_keeps_concurrent_human_label_and_does_not_train_it(
         assert (state.score, state.score_version) == (100, 1)
 
 
-@pytest.mark.parametrize("change", ["capture", "response_kind"])
-def test_manual_batch_changed_item_does_not_abort_other_labels(postgres_session_factory, monkeypatch, change) -> None:
+@pytest.mark.parametrize("change", ["capture", "response_kind", "cancelled"])
+def test_manual_batch_skipped_item_does_not_abort_other_labels(postgres_session_factory, monkeypatch, change) -> None:
     _seed_review_subject(postgres_session_factory)
     _add_review_subject(postgres_session_factory, url_id=11, capture_id=124)
     service = TopicReviewService(storage=MagicMock())
@@ -313,6 +314,8 @@ def test_manual_batch_changed_item_does_not_abort_other_labels(postgres_session_
 
     def label(request):
         if request.url_id == 10:
+            if change == "cancelled":
+                raise AuthoringProcessCancelled("stopped from the panel")
             with postgres_session_factory.begin() as db:
                 if change == "capture":
                     db.add(GetCapture(id=125, url_id=10, artifact_id=1, content_type_code=1, http_status=200))
@@ -323,7 +326,9 @@ def test_manual_batch_changed_item_does_not_abort_other_labels(postgres_session_
     with postgres_session_factory() as db:
         result = service.label_pages_with_provider(db, provider=SimpleNamespace(label=label, concurrency_limit=lambda: 1),
                                                   vocabulary=None, limit=5)
-    assert result["persisted_count"] == result["skipped_evidence_changed_count"] == 1
+    assert result["persisted_count"] == 1
+    assert result["cancelled_count"] == int(change == "cancelled")
+    assert result["skipped_evidence_changed_count"] == int(change != "cancelled")
     with postgres_session_factory() as db:
         assert db.query(TopicPageLabelRecord).one().url_id == 11
         assert db.get(GetUrlState, 10).score_version == 0
@@ -343,9 +348,10 @@ def test_manual_batch_provider_failure_leaves_earlier_commits(postgres_session_f
         return _page_decision(PageLabelChoice.WEAK, source=PageLabelSource.LLM)
 
     with postgres_session_factory() as db:
-        with pytest.raises(ProviderDecisionError, match="provider unavailable"):
-            service.label_pages_with_provider(db, provider=SimpleNamespace(label=label, concurrency_limit=lambda: 1),
-                                              vocabulary=None, limit=5)
+        batch = service.label_pages_with_provider(
+            db, provider=SimpleNamespace(label=label, concurrency_limit=lambda: 1), vocabulary=None, limit=5,
+        )
+        assert batch["failed_count"] == 1 and batch["persisted_count"] == 1
     with postgres_session_factory() as db:
         row = db.query(TopicPageLabelRecord).one()
         assert row.url_id == 10 and row.source is PageLabelSource.LLM

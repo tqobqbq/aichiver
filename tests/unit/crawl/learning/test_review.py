@@ -64,6 +64,26 @@ def test_review_queue_returns_only_identity_without_loading_evidence(monkeypatch
     evidence.assert_not_called()
 
 
+def test_review_ranking_returns_only_two_extra_probabilities_and_keeps_cursor(monkeypatch) -> None:
+    service = TopicReviewService(storage=MagicMock())
+    domain = FullDomain(id=1, apex_domain_id=1, subdomain=None)
+    apex = ApexDomain(id=1, apex_hostname="example.com")
+    rows = [(*_url(i, f"https://example.com/{i}", path=f"/{i}", score=70), domain, apex) for i in (10, 11)]
+    cursor = {"score": 70, "url_id": 11}
+    monkeypatch.setattr(service, "_review_page", lambda *args, **kwargs: (rows, cursor))
+    evidence = MagicMock(side_effect=[topic_review.PageEvidence(123, _features()), None])
+    monkeypatch.setattr(service, "page_evidence", evidence)
+    predictor = MagicMock()
+    predictor.predict_page.return_value = LearningPrediction(0.6, strong=0.1, discovery=0.9)
+    result = service.review_queue(MagicMock(), predictor=predictor)
+    assert result["items"] == [
+        {"url_id": 10, "url": "https://example.com/10", "strong": 0.1, "discovery": 0.9},
+        {"url_id": 11, "url": "https://example.com/11", "strong": None, "discovery": None},
+    ]
+    assert result["next_cursor"] == cursor
+    predictor.predict_page.assert_called_once()
+
+
 def test_exact_review_item_keeps_labeled_or_suppressed_pages_correctable() -> None:
     url, state = _url(
         10,
@@ -192,13 +212,14 @@ def test_current_label_shares_one_subject_lookup_and_bounded_evidence_snapshot(
     )
     storage = MagicMock()
     read_bytes = MagicMock(return_value=(
-        b"<main><p>Rosarium one two three four five six seven stable current "
+        b"<nav><a href='/index'>Home</a></nav>"
+        b"<main><p><a href='/topic'>Rosarium</a> one two three four five six seven stable current "
         b"page evidence is readable.</p></main>"
     ))
     monkeypatch.setattr(
         topic_review.capture_lookup, "read_decoded_selection_bytes", read_bytes,
     )
-    prediction = LearningPrediction(0.61, percentile=0.9, verify=True)
+    prediction = LearningPrediction(0.61, percentile=0.9, verify=True, strong=0.2, discovery=0.8)
     predicted = []
 
     def predict_page(features):
@@ -227,10 +248,15 @@ def test_current_label_shares_one_subject_lookup_and_bounded_evidence_snapshot(
     assert item["observed_capture_id"] == "123"
     assert len(predicted) == 1
     assert item["evidence_complete"] is True
+    preview = item["page_evidence"]["readable_text"]
+    assert preview == predicted[0].label_text
+    assert "[NAV]\n<a>Home</a>\n[/NAV]" in preview
+    assert "<a>Rosarium</a>" in preview and "/topic" not in preview
     assert item["page_evidence"]["keyword_matches"] == [
         {"term": "rosarium", "kind": "approved", "occurrences": 1}
     ]
     assert item["page_model"] == {
+        "strong": 0.2, "weak": pytest.approx(0.41), "discovery": 0.8, "expected_value": pytest.approx(0.364),
         "value": 0.61, "percentile": 0.9, "verify": True, "acquisition": 0.0, "disagreement": 0.0,
     }
     assert item["current_projection"] == {
@@ -281,7 +307,7 @@ def test_manual_batch_skips_changed_items_and_distinguishes_human_kept_from_abst
         PageLabelChoice.ABSTAIN if request.url_id == 2 else PageLabelChoice.WEAK, source=PageLabelSource.LLM,
     ))
     assert service.label_pages_with_provider(object(), provider=provider, vocabulary=None, limit=4) == {
-        "persisted_count": 1, "abstained_count": 1, "human_label_kept_count": 1,
+        "persisted_count": 1, "abstained_count": 1, "cancelled_count": 0, "failed_count": 0, "human_label_kept_count": 1,
         "skipped_no_evidence_count": 0, "skipped_input_limit_count": 0,
         "skipped_evidence_changed_count": 1, "next_cursor": None,
     }
@@ -297,14 +323,15 @@ def test_manual_batch_provider_error_preserves_prior_writes_and_releases_single_
         saved.append(url_id)
         return SimpleNamespace(id=url_id)
     def label(request):
-        if request.url_id == 2:
+        if request.url_id == 1:
             raise ProviderDecisionError("provider failed")
         return _decision(PageLabelChoice.WEAK, source=PageLabelSource.LLM)
     monkeypatch.setattr(service, "record_page_label", record)
     provider = SimpleNamespace(label=label, concurrency_limit=lambda: 1)
-    with pytest.raises(ProviderDecisionError, match="provider failed"):
-        service.label_pages_with_provider(object(), provider=provider, vocabulary=None, limit=3)
-    assert saved == [0, 1]
+    batch = service.label_pages_with_provider(object(), provider=provider, vocabulary=None, limit=3)
+    assert saved == [0, 2]
+    assert batch["failed_count"] == 1 and batch["cancelled_count"] == 0
+    assert batch["persisted_count"] == 2
     page.clear()
     assert service.label_pages_with_provider(object(), provider=provider, vocabulary=None, limit=3)["persisted_count"] == 0
 
@@ -946,3 +973,25 @@ class _Db:
     def rollback(self) -> None:
         self.rolled_back = True
         self.added.clear()
+
+
+def test_discovery_only_feedback_follows_commit_and_leaves_direct_projection_and_terms_alone() -> None:
+    _, state = _url(10, "https://example.com/topic", path="/topic", score=70)
+    db = _Db({(GetUrlState,): [state]}, latest_capture_ids={10: 123})
+    service = TopicReviewService(storage=MagicMock())
+    term, learned = MagicMock(), []
+
+    def learn(features, label, arm, **kwargs):
+        assert db.committed
+        learned.append((label, kwargs["discovery"], kwargs["capture_id"]))
+
+    service.bind_online_label(learn)
+    service.bind_term_label(term)
+    row = service.record_page_label(
+        db, url_id=10, expected_capture_id=123, features=_features(),
+        decision=replace(_decision(PageLabelChoice.ABSTAIN), discovery=PageDiscoveryLabel.USEFUL),
+    )
+    assert row.label is None and row.discovery is PageDiscoveryLabel.USEFUL
+    assert (state.score, state.score_version) == (70, 0)
+    assert learned == [("abstain", "useful", 123)]
+    term.assert_not_called()

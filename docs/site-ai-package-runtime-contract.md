@@ -45,10 +45,10 @@ frontend/periodic 直接执行 `getattr(module, function_name)(**kwargs)`；绑�
 
 ## Source identity 与验证
 
-Package 0 从 `scripts/site_packages/0/` 加载，随 deployment 发布，首次经审核的原位修复发布前 revision 为 `deployment`；
+Package 0 从 `scripts/site_packages/0/` 加载，随 deployment 发布，首次原位修复发布前 revision 为 `deployment`；
 Site-AI workflow 不修改该目录，也不创建或删除 Package 0。
 非零 package 共用 bare `packages.git`，current source 只由数据库 `site_ai_packages.current_commit_oid` 决定。
-`llm_jobs.candidate_commit_oid`、人工 review 和 activation 绑定 exact commit。
+`authoring_workflows.candidate_commit_oid`、验证 和 activation 绑定 exact commit。
 
 job refs 与 immutable package revision refs 只维持 Git 对象可达性。commit-addressed source export 可从该 commit
 重建；导出、验证和 Runtime 使用同一个 `RuntimeSnapshot` 值类型。Frontend bytes 在发布时物化，请求路径不会自动补建
@@ -130,7 +130,18 @@ SDK 模块说明、宿主函数签名和 docstring 提供模型接口信息，�
 `used_cost=0`、`resets_in_seconds=0`，剩余额度取 `max(0, capacity-used_cost)`。
 重复设置不重置已用额度。所有普通抓取和 SDK HTTP 共用此策略；不同主域各自计量。
 
-持久策略与窗口都引用 `apex_domain_id`；每次显式 GET/POST 先解析目标 URL 的主域身份，不能把入口页面的 ID 用于另一次 CDN 请求。重定向沿用本次预约。
+宿主的 `http.request` 统一处理 GET、POST、HEAD、OPTIONS、PUT、PATCH、DELETE。
+`http.get`、`http.post` 和默认抓取流程共用这条路径。HTTPX 编码查询参数和请求体，保留编码后的请求事实与原始响应字节。
+只有 GET 和 POST 支持平台归档。其他方法可在包内使用，沿用相同的主域配额、Cookie 隔离和调用期限。
+
+宿主在每次显式 HTTP 请求前默认独立等待 3–15 秒，采用截断幂律分布（密度与 `t^-1.2` 成正比）。
+包可用 `delay_seconds` 指定非负秒数或提供无参采样函数。采样函数和自定义 aisolver 规则在包进程内执行。
+宿主接收等待秒数，执行等待、PG 预约、发送和整页验证识别。自定义延迟不会跳过 PG 预约。
+首次请求、跨域请求和包内动作通过 SDK 追加的请求都适用。并发任务各自等待，没有全局排队或最小发出间隔保证。
+等待计入任务期限，尚未预约时取消不扣点。剩余时间不足以完成等待时抛出 `RateLimitDeferred`。
+
+持久策略与窗口都引用 `apex_domain_id`。等待结束后按目标 URL 的主域预约 PG 配额，不能把入口页面的 ID 用于另一次 CDN 请求。
+同一次请求的配额重查不重复抽取延迟，重定向沿用本次预约。随机等待和配额等待都不计入传输时长。
 主域文本只在 `apex_domains` 保存。缺失身份通过独立短事务登记，随后业务和配额连接都能引用同一个已提交 ID，
 不会相互等待未提交的同名主域。登记不准入 URL、不触发 authoring，默认 Package 0 身份可在 validation 回滚后保留；
 限速策略仍随业务事务回滚，已经发生的配额预约仍独立提交。
@@ -227,18 +238,18 @@ package 的 Cell，并持续保留 blocked 状态。等待期间仍有写调用�
 进入修改后不再调用旧脚本。
 已有 package 的 authoring、activation、delete 复用此边界。
 
-已有 package 的 change/reuse/repair 先持久化 writer 和 draining，旧调用结束后才进入 generating；持续持有 drain 到 review 结束。
-路由由数据库中的 job 阶段和 package 故障状态派生，重启不丢失。普通更新的 reject/cancel 释放 writer；运行错误暂停不因此解除。
+已有 package 的 change/reuse/repair 先持久化 writer 和 draining，旧调用结束后才进入 generating；持续持有 drain 到工作流结束。
+路由由数据库中的 job 阶段和 package 故障状态派生，重启不丢失。普通更新的 失败或取消 释放 writer；运行错误暂停不因此解除。
 activation 提交新 current 并解除故障暂停；退出 drain 后
 下一次运行才按数据库事实加载 source。activation 不在旧解释器内 reload，也不混跑 revision。
 
-activation 预先物化 exact reviewed source 的 frontend bytes；一次性 Cell 只运行 `prepare`，其宿主根事务内的 SQL 效果、
+activation 预先物化 已验证版本 的 frontend bytes；一次性 Cell 只运行 `prepare`，其宿主根事务内的 SQL 效果、
 current commit、package/apex/job 状态和 frontend 发布事实同一 COMMIT。prepare 中注册的 periodic plan 同属该事务。
-同一事务在 prepare 之后应用 job 的附加主域绑定（`llm_jobs.apex_bindings`，提交时按当时归属规划）：归属未变的主域绑定到本包，
+同一事务在 prepare 之后应用 job 的附加主域绑定（`authoring_workflows.apex_bindings`，提交时按当时归属规划）：归属未变的主域绑定到本包，
 并结束其排队或等待中的 Discovery；迁出的包停用该主域的定时任务，不再绑定任何主域时一并停用包级定时任务；归属已变的项跳过并写入
 resolution。计划只保存 `apex_domain_id/from_package_id`；缺失主域在提交规划时已经独立登记为默认 Package 0，
-prepare 可以引用该身份，但不能假定尚未提交的目标包绑定已生效。从其他生成包迁移主域的候选只能经人工审核。
-validation 运行全部固定入口的真实 import 和 `prepare → trial`，最终回滚根事务。统一报告包含 status、phase、
+prepare 可以引用该身份，但不能假定尚未提交的目标包绑定已生效。从其他生成包迁移主域同样使用上述规则。
+validation 运行全部固定入口的真实 import 和 `prepare → trial`。最终提交验证写入独立快照，作者工具的检查回滚根事务。统一报告包含 status、phase、
 validation_scope、seconds、sdk_calls、各阶段计数 stages 和 error；失败仍保留已执行阶段，错误含限长包内 traceback。
 应用数据库上的 trial 只使用真实在线或留存来源证据，不替换 SDK/传输或注入人工响应、故障和计数探针。
 SQL 回滚不撤销中性主域登记、文件、网络与配额影响；夹具回放、故障注入和跨调用提交验证使用 `--api testing` 的独立可丢弃环境。
@@ -293,10 +304,10 @@ apex 可作为诊断上下文，但不决定包级暂停或修复资格。所有
 
 LLM 获得实际错误后可以：
 
-- `submit`：修复候选，沿 exact-commit validation、人工审核、activation 生效后解除暂停。
+- `submit`：修复候选，沿 精确版本验证和自动发布流程 生效后解除暂停。
 - `resume`：仅限尚未提交候选的运行错误诊断，说明原发布版无需改代码的依据，恢复同一个 current；候选修改丢弃，
   理由保存到 `LlmJob.resolution`。这不是跳过候选验证的发布入口。
-- `refuse`：无法证明可修复或继续时保持暂停。provider 失败、Reject 和 Cancel 同样不解除故障暂停。
+- `refuse`：无法证明可修复或继续时保持暂停。provider 失败和取消 同样不解除故障暂停。
 
 修复失败可经现有显式重试继续；重启、释放 drain 或一次 LLM 调用结束都不代表原错误已解决。
 
@@ -360,15 +371,23 @@ frontier 有两条 lane，同 URL 不同时排队和执行。new lane 只含从�
 `resource_pct`/`attachment_pct`，展示依赖不能授权附件。显式 `submit/submit_many` 不经过主题准入。
 
 SDK `learning` 使用同一 Pipe 的只读预测与 lineage 请求；唯一可变模型和 checkpoint writer 位于应用进程。
-页面模型是宿主在 CPU 上用静态多语种编码器（potion-multilingual-128M）编码解码正文，加上关键词分，
-经在线 Bayesian logistic 回归给出 value（后验均值处的相关概率）、percentile 与 verify（value ≥ 0.5）。
-输入标准化与 percentile 的标尺都来自固定的无标注参照样本（`config/topic-reference-sample.npz`，由
-`scripts/build_reference_sample.py` 从一次抓取的页面生成）：percentile 是当前权重下该页超过的参照页比例，
-模型因此从第一页起可用；关键词权重的先验均值为 `prior_keyword_weight`。脚本不构造特征向量。
-模型不输出逐页不确定性；“尚未学到”与“特征无法表达”只在模型层面区分：运行状态的 `learning.model.census`
-按每 200 条标注一个区块给出各 arm 的预期与实际正例数、random/audit 标注的 log loss、verify 精度、漏报与误报，
-log loss 仍在下降说明还在学习，稳定不降的部分是这组特征学不到的。
-页面标注由 LLM 对约 `labeling.rate` 的已抓取网页异步完成：warm-up、value、random、audit 四个 arm，
+宿主在 CPU 上计算多语种正文向量、词法哈希、六项标量以及标题与摘要、正文、锚文本、导航的单页特征。
+三个 L2 正则逻辑回归共用这些特征，训练权重按主域页数平方根的倒数归一化。
+D 学 strong 或 weak，C 只在相关页学习 strong，U 独立学习 discovery 是否 useful。每项分别跳过未知值。
+
+| 预测字段 | 含义 | 用途 |
+| --- | --- | --- |
+| `value` | D | 可信度、采样、未标注页面的相关分 |
+| `percentile` | 以同一个 D 计算的参照分位 | 链接准入和首抓分层 |
+| `verify` | D ≥ 0.5 | 高分审计 |
+| `strong`、`weak` | D × C、D × (1 − C) | 复核强弱 |
+| `expected_value` | 0.4 × D + 0.6 × D × C | 复核时按业务分值解释 |
+| `discovery` | U | 发现价值复核 |
+
+配置 `config/topic-reference-sample.npz` 时按固定参照样本排名，未配置时使用在线蓄水池。
+稠密后验与词法辅助视图计算定向选样的信息量和分歧。标注按 warm-up、value、random、audit 四个渠道异步派发。
+`learning.model.target_counts` 含初始训练数据，`learning.model.census` 仅统计在线反馈前的直接预测，
+每 200 条为一个区块。随机臂按入选概率倒数加权计算 log loss，同时展示各臂预期与实际正例数、复核精度、漏报与误报。
 每条标注保存 arm 与入选概率，供离线重加权评估。决策与标注抽样写入 checkpoint 目录的
 `frontier-decisions.jsonl`、`label-decisions.jsonl` 对比日志。
 自动关键词只由正例标注验证：词项在其后正例中的命中率 Wilson 下界除以它在参照样本正文中命中率的 Wilson 上界，
@@ -379,7 +398,7 @@ log loss 仍在下降说明还在学习，稳定不降的部分是这组特征�
 提示可丢失，已提交的 URL 仍可由扫描器处理。发布失败不撤销已提交数据；
 completed 的学习标签与 skipped/deferred 区分处理，不能把一次正常提交本身当成成功标签。
 
-默认参数由 [policy](../config/topic-learning-policy.json) 定义，实际加载状态以服务 API 为准；编码器文件或参照样本缺失时学习关闭，
+默认参数由 [policy](../config/topic-learning-policy.json) 定义，实际加载状态以服务 API 为准。编码器文件缺失或模型无法加载时学习关闭，
 所有网页链接直接准入（rank 2），资源与附件链接不准入。进程、通信和队列所有权以本文为准。
 
 ## Capture、render 与 frontend

@@ -5,7 +5,7 @@ from tests.helpers.authoring import job_with_conversation
 import pytest
 from sqlalchemy import event
 
-from aichiver.db.models import ApexBlacklistEntry, ApexDomain, AuthoringWorkflow, SiteAiPackage
+from aichiver.db.models import ApexBlacklistEntry, ApexDomain, SiteAiPackage
 
 
 def test_package_list_uses_stable_keyset_and_includes_default(api) -> None:

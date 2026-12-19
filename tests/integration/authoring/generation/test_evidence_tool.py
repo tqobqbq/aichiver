@@ -156,3 +156,29 @@ def test_failed_attempts_keep_request_identity_absent_empty_and_partial_bodies(
     db.commit()
     with pytest.raises(ReplayGraphError):
         tool._captures_payload(apex_domain_id=apex_id, capture_kind="all", limit=8)
+
+
+def test_sample_and_changes_read_limited_rows_in_a_read_only_transaction(postgres_engine, monkeypatch, capsys):
+    url = postgres_engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+    monkeypatch.setenv("DATABASE_URL", url)
+
+    def inspect(command, sql, *args, expected=0):
+        assert tool.main([command, "--sql", sql, *args]) == expected
+        return json.loads(capsys.readouterr().out)
+
+    sample = inspect("sample", "SELECT current_setting('transaction_read_only'), repeat('x', 500), i "
+                               "FROM generate_series(1, 5) i", "--limit", "1")
+    assert sample["has_more"] and sample["rows"] == [["on", "x" * 160 + "…", 1]]
+    query = "SELECT 1 AS entity, now() + i * interval '1 minute' AS observed_at, i AS price " \
+            "FROM generate_series(1, 4) i ORDER BY i"
+    summary = inspect("changes", query, "--limit", "3")
+    assert summary["has_more"] and summary["pairs"] == 2 and summary["fields"]["price"]["only"] == 2
+    assert inspect("changes", query, "--limit", "1")["insufficient_history"]
+    assert inspect("sample", "SELECT 1 AS a, 2 AS a", expected=1)["error_type"] == "ValueError"
+    values = inspect("changes", """
+        SELECT 1 AS entity, i AS observed_at, data, 'NaN'::float AS reading
+        FROM (VALUES (1, 'true'::jsonb), (2, '1'), (3, 'null'), (4, NULL)) t(i, data) ORDER BY i
+    """)
+    assert values["fields"]["data"]["only"] == 3
+    assert values["fields"]["reading"]["changed"] == 0
+    assert values["examples"][-1]["sample"]["data"] == ["null", None]

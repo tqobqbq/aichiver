@@ -29,7 +29,6 @@ describe('independent global notes review', () => {
           decision: approve ? 'approved' : 'rejected',
         };
       });
-    const packageReview = vi.spyOn(siteAiApi, 'reviewJob');
     renderReviews();
     const user = userEvent.setup();
 
@@ -39,7 +38,6 @@ describe('independent global notes review', () => {
 
     await waitFor(() => expect(mutation).toHaveBeenCalledWith(7, review.turn_id, review.revision));
     expect(await screen.findByText('No notes awaiting review')).toBeVisible();
-    expect(packageReview).not.toHaveBeenCalled();
   });
 
   it('refreshes a conflicting diff and sends the revision the user reviewed', async () => {

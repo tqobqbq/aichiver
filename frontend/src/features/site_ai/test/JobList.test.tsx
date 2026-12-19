@@ -10,8 +10,8 @@ import { ToastProvider } from '@/shared/lib/toast';
 const job: SiteAiJob = {
   llm_job_id: 11,
   job_id: 7, conversation_id: 3, apex_domain_id: 1, target_package_id: 2, operation: 'repair', state: 'generating',
-  review_instruction: null, candidate_commit_oid: null, claim_epoch: 3, generation_scene: 'initial_generation',
-  review_rounds: 0, manual_review_required: false, review_owner: null, resumable: false,
+  instruction: null, candidate_commit_oid: null, claim_epoch: 3, generation_scene: 'initial_generation',
+  resumable: false,
   apex_bindings: [], resolution: null, wait_for_apex_id: null, allowed_actions: ['cancel'],
 };
 const setup = (item = job) => {
@@ -55,9 +55,9 @@ it('refreshes related facts only after changed jobs, without cascading identical
   expect(mock.notes).toHaveBeenCalledTimes(2);
 });
 
-it('polls automatic review facts but not diagnostics or notes, then stops at terminal state', async () => {
+it('polls publication facts but not diagnostics or notes, then stops at terminal state', async () => {
   vi.useFakeTimers();
-  const mock = setup({ ...job, state: 'awaiting_review', review_owner: 'automatic' });
+  const mock = setup({ ...job, state: 'publishing', });
   await act(async () => { await vi.advanceTimersByTimeAsync(20); });
   expect(mock.load).toHaveBeenCalledTimes(1);
   expect(mock.detail).toHaveBeenCalledTimes(1);
@@ -65,7 +65,7 @@ it('polls automatic review facts but not diagnostics or notes, then stops at ter
   expect(mock.load).toHaveBeenCalledTimes(2);
   expect(mock.detail).toHaveBeenCalledTimes(1);
   expect(mock.notes).toHaveBeenCalledTimes(1);
-  mock.load.mockResolvedValue({ ...mock.response, items: [{ ...job, state: 'succeeded', review_owner: null, allowed_actions: [] }] });
+  mock.load.mockResolvedValue({ ...mock.response, items: [{ ...job, state: 'succeeded', allowed_actions: [] }] });
   await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
   expect(mock.load).toHaveBeenCalledTimes(3);
   expect(mock.detail).toHaveBeenCalledTimes(2);

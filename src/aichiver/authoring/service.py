@@ -1,4 +1,4 @@
-"""Discovery, authoring, and review turns backed directly by migagent.FileRunStore."""
+"""Discovery and authoring turns backed directly by migagent.FileRunStore."""
 
 from __future__ import annotations
 
@@ -14,17 +14,11 @@ from uuid import uuid4
 
 from migagent import (
     AgentRequest,
-    AttemptInfo,
-    ErrorInfo,
-    Profile,
     RunAwaitingHuman,
     RunDeferred,
-    SessionRef,
-    summarize_checkpoint,
-    system_prompt_digest,
+    RunResult,
 )
 from pydantic import BaseModel
-from sqlalchemy import select
 
 from aichiver.authoring.execution import SceneExecutor
 from aichiver.authoring.execution_policy import Scene
@@ -33,9 +27,7 @@ from aichiver.authoring.generation.errors import AuthoringError
 from aichiver.authoring.generation.prompts import (
     DESIGN_PRINCIPLES_FILENAME,
     PROMPT_SECTIONS,
-    SITE_NOTES_FILENAME,
     authoring_request,
-    review_request,
 )
 from aichiver.authoring.generation.target_catalog import (
     TargetCatalog,
@@ -45,7 +37,6 @@ from aichiver.authoring.generation.terminal import (
     ControlEnvelope,
     ConversationEnvelope,
     DiscoveryEnvelope,
-    ReviewEnvelope,
     RuntimeRepairEnvelope,
 )
 from aichiver.authoring.generation.workflow_inputs import (
@@ -53,6 +44,7 @@ from aichiver.authoring.generation.workflow_inputs import (
     load_task_context,
 )
 from aichiver.authoring.global_notes import (
+    GlobalNotesAudit,
     GlobalNotesError,
     GlobalNotesMode,
     GlobalNotesReview,
@@ -64,46 +56,13 @@ from aichiver.authoring.job_models import GenerationRequest
 from aichiver.authoring.llm import (
     AdapterContext,
     AuthoringProcessCancelled,
-    LLMResult,
 )
 from aichiver.authoring.policy import AuthoringPolicyRepository
 from aichiver.authoring.state import (
-    OP_REPAIR,
-    STATE_SUCCEEDED,
     STATE_VALIDATING,
     JobSnapshot,
 )
-from aichiver.db.apex_identity import apex_hostnames
-from aichiver.db.models import AuthoringWorkflow, SiteAiPackage
 from aichiver.packages.source.exports import CommitExportStore
-
-
-def _checkpoint_session_ref(checkpoint: Mapping[str, Any]) -> SessionRef | None:
-    summary = summarize_checkpoint(checkpoint)
-    if not summary.session_id:
-        return None
-    profile: Profile | None = None
-    attempts = checkpoint.get("attempts") or ()
-    for item in reversed(attempts):
-        if isinstance(item, Mapping) and isinstance(item.get("profile"), Mapping):
-            profile = Profile.model_validate(item["profile"])
-            break
-    if profile is None:
-        req = checkpoint.get("request")
-        if isinstance(req, Mapping) and isinstance(req.get("previous_profile"), Mapping):
-            profile = Profile.model_validate(req["previous_profile"])
-    if profile is None:
-        return None
-    sys_hash = checkpoint.get("system_prompt_hash")
-    if not isinstance(sys_hash, str):
-        res = checkpoint.get("result")
-        if isinstance(res, Mapping) and isinstance(res.get("system_prompt_hash"), str):
-            sys_hash = res["system_prompt_hash"]
-        elif isinstance(checkpoint.get("request"), Mapping):
-            sys_hash = system_prompt_digest(checkpoint["request"].get("system_prompt"))
-        else:
-            sys_hash = None
-    return SessionRef(session_id=summary.session_id, profile=profile, system_prompt_hash=sys_hash)
 
 
 @dataclass(slots=True, eq=False)
@@ -119,8 +78,6 @@ class _Session:
     checkpoint_request: AgentRequest | None = None
     retry_request: AgentRequest | None = None
     conversation_id: int | None = None
-    session_mode: str | None = None
-    session_ref: SessionRef | None = None
     turn_count: int = 0
     interrupted_turn: bool = False
     claim_epoch: int = 0
@@ -212,7 +169,7 @@ class AuthoringService:
             raise AuthoringError("target-selection job has no apex")
         session = self._new_session(job, "discovery", cancel_event=cancel_event, run_id=run_id)
         try:
-            request = session.checkpoint_request
+            request = session.checkpoint_request or session.retry_request
             if request is None:
                 snapshot = self._catalog.snapshot(job.apex_domain_id)
                 workspace = self.executor.runner.artifact_dir(session.run_id, "catalog")
@@ -224,6 +181,7 @@ class AuthoringService:
                     subject_term=self._topic,
                     subject_aliases=self._topic_aliases,
                     design_principles=self.design_principles(),
+                    evidence_summary=snapshot.evidence_summary,
                     policy=self._live_configuration(),
                     package_ids=[p.package_id for p in snapshot.packages],
                 )
@@ -232,10 +190,10 @@ class AuthoringService:
             else:
                 result = self._run_turn(
                     session, request=request, response_model=DiscoveryEnvelope, phase="discovery",
-                    environment=self.direct_capabilities.environment(),
+                    environment=self.direct_capabilities.environment(discovery_root=request.cwd),
                     deadline=deadline_monotonic, profile_id=profile_id,
                 )
-                decision = result.value
+                decision = result.validated_output
             if decision.action == "reuse" and decision.package_id not in request.metadata["package_ids"]:
                 raise AuthoringError("Discovery chose a package outside its catalog")
             return decision
@@ -274,7 +232,7 @@ class AuthoringService:
         allow_answer = (
             job.allow_answer and request.validation_feedback is None
             and job.runtime_error is None
-            and job.generation_scene in {Scene.MANUAL_REPAIR.value, Scene.REVIEW_REVISION.value}
+            and job.generation_scene == Scene.MANUAL_REPAIR.value
         )
         resolved_scene = (
             Scene.VALIDATION_REPAIR if request.validation_feedback is not None
@@ -318,12 +276,13 @@ class AuthoringService:
                 ),
                 environment=self.direct_capabilities.environment(
                     workspace, self._evidence_root(session, run_id=next_run_id), package_id=job.target_package_id,
+                    released_source=request.released_source,
                 ),
                 deadline=request.deadline_monotonic,
             )
-        return result.value
+        return result.validated_output
 
-    def record_submission(self, commit_oid: str, submission: ControlEnvelope) -> None:
+    def record_submission(self, commit_oid: str, submission: ControlEnvelope) -> str | None:
         """Bind this turn's task and evidence to the exact candidate before validation."""
         session = self._active.get()
         if session is None:
@@ -343,6 +302,7 @@ class AuthoringService:
                 "reason": submission.reason,
             },
         )
+        return session.run_id
 
     def _candidate_audit(self, job: JobSnapshot, pattern: str) -> dict[str, object]:
         runs = self.executor.runner.list_runs(limit=200, prefix=f"job-{job.job_id}-authoring-")
@@ -357,10 +317,6 @@ class AuthoringService:
                     result.pop("candidate_commit_oid", None)
                     return result
         return {}
-
-    def active_run_id(self) -> str | None:
-        session = self._active.get()
-        return None if session is None else session.run_id
 
     def record_validation(
         self, commit_oid: str, outcome: Mapping[str, object], *, run_id: str | None = None
@@ -393,79 +349,6 @@ class AuthoringService:
             self.direct_capabilities.approved_knowledge_root / DESIGN_PRINCIPLES_FILENAME
         ).read_text(encoding="utf-8")
 
-    def review(
-        self,
-        job: JobSnapshot,
-        *,
-        source: Path,
-        base_source: Path | None,
-        validation: object = None,
-        deadline_monotonic: float | None = None,
-        cancel_event: Event | None = None,
-        run_id: str | None = None,
-        profile_id: str | None = None,
-    ) -> ReviewEnvelope:
-        """Review the validated exact commit; the reviewer never edits its source."""
-        self._require_ready()
-        session = self._new_session(job, "review", cancel_event=cancel_event, run_id=run_id)
-        try:
-            if session.replay:
-                return ReviewEnvelope.model_validate(session.result_value)
-            submission = self._candidate_audit(job, f"submission-{job.candidate_commit_oid}.json")
-            task_context = submission.get("task_context") or load_task_context(
-                self._database, self._topic, job, subject_aliases=self._topic_aliases,
-            )
-            evidence = submission.get("evidence_directory")
-            validation_report = validation.as_dict() if validation is not None else (
-                self._candidate_audit(job, "validation-*.json")
-                or "The exact candidate passed lifecycle validation; its detailed report is unavailable."
-            )
-            bindings = job.apex_bindings or []
-            names = {}
-            if bindings:
-                with self._database() as db:
-                    names = apex_hostnames(db, (entry["apex_domain_id"] for entry in bindings))
-            facts = {
-                **task_context,
-                "job_id": job.job_id,
-                "target_package_id": job.target_package_id,
-                "candidate_commit_oid": job.candidate_commit_oid,
-                "candidate_source": str(source),
-                "released_source": None if base_source is None else str(base_source),
-                "site_notes": None if job.target_package_id == 0 else str(source / SITE_NOTES_FILENAME),
-                "operations": None if job.target_package_id == 0 else str(source / "OPERATIONS.md"),
-                "validation": validation_report,
-                "apex_bindings": [
-                    {**entry, "apex_hostname": names[entry["apex_domain_id"]]}
-                    for entry in bindings
-                ],
-                "review_instruction": job.review_instruction,
-                "submission_reason": submission.get("submission_reason"),
-                "evidence_directory": evidence,
-            }
-            request = session.checkpoint_request or review_request(
-                cwd=source,
-                design_principles=self.design_principles(),
-                facts=facts,
-                package_zero=job.target_package_id == 0,
-                policy=self._live_configuration(),
-            )
-            result = self._run_turn(
-                session,
-                request=request,
-                response_model=ReviewEnvelope,
-                phase="review",
-                environment=self.direct_capabilities.environment(
-                    evidence=None if evidence is None else Path(evidence),
-                    package_id=job.target_package_id,
-                ),
-                deadline=deadline_monotonic,
-                profile_id=profile_id,
-            )
-            return result.value
-        finally:
-            self._close_session(session)
-
     def _run_turn(
         self,
         session: _Session,
@@ -476,7 +359,7 @@ class AuthoringService:
         environment: dict[str, str],
         deadline: float | None,
         profile_id: str | None = None,
-    ) -> LLMResult:
+    ) -> RunResult:
         if session.cancel_event.is_set():
             raise AuthoringProcessCancelled("authoring job was cancelled")
         context = AdapterContext(
@@ -486,26 +369,11 @@ class AuthoringService:
             cancel_event=session.cancel_event,
         )
         scene = request.scene
-        retrying = session.retry_request is not None
         session.turn_count += 1
         session.interrupted_turn = False
         session.phase = phase
         run_id = session.base_run_id if session.turn_count == 1 else f"{session.base_run_id}-t{session.turn_count:02d}"
         session.run_id = run_id
-
-        def starting(info: AttemptInfo) -> None:
-            if info.session_id:
-                sys_hash = (
-                    system_prompt_digest(info.turn_request.system_prompt)
-                    or info.turn_request.previous_system_prompt_hash
-                )
-                session.session_ref = SessionRef(
-                    session_id=info.session_id,
-                    profile=info.profile,
-                    system_prompt_hash=sys_hash,
-                )
-            else:
-                session.session_ref = None
 
         metadata: dict[str, Any] = {
             "job_id": session.job_id,
@@ -519,34 +387,23 @@ class AuthoringService:
             "task_context": session.task_context,
         }
         try:
-            active_ref: SessionRef | None = None
             if session.checkpoint_request is None:
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if remaining is not None and remaining <= 0:
                     raise TimeoutError("LLM invocation deadline expired")
-                active_ref = session.session_ref
+                # Every business turn starts its own native session; resuming an
+                # interrupted run of this turn is left to migagent's own checkpoint.
                 request = request.model_copy(update={
+                    "origin_run_id": run_id,
                     "previous_profile": None,
-                    "previous_system_prompt_hash": None,
                     "session_id": None,
-                    "session_mode": "resume" if retrying and active_ref is not None else (
-                        session.session_mode if session.turn_count == 1 else None
-                    ),
+                    "session_mode": "new",
                     "timeout_seconds": remaining,
                     "profile_id": profile_id,
-                    "fallback_to_new": True,
                     "metadata": {**request.metadata, **metadata},
                 })
-            result = self.executor.run(
-                response_model,
-                request,
-                context,
-                on_attempt=starting,
-                run_id=run_id,
-                session_ref=active_ref,
-            )
-            session.session_ref = result.session_ref
-            session.result_value = result.value.model_dump(mode="json")
+            result = self.executor.run(response_model, request, context, run_id=run_id)
+            session.result_value = result.validated_output.model_dump(mode="json")
             session.checkpoint_request = None
             session.retry_request = None
             self.executor.runner.append_event(
@@ -600,13 +457,8 @@ class AuthoringService:
                 phase=phase,
                 llm_job_id=job.llm_job_id,
             )
-            if phase == "authoring":
-                predecessor = self._completed_predecessor(job)
-                if predecessor is not None:
-                    session.session_ref = _checkpoint_session_ref(predecessor)
         session.claim_epoch = job.claim_epoch
         session.conversation_id = job.conversation_id
-        session.session_mode = job.conversation_mode if phase == "authoring" else None
         if cancel_event is not None:
             session.cancel_event = cancel_event
         with self._sessions_lock:
@@ -618,7 +470,7 @@ class AuthoringService:
     def _resume_session(
         self, job: JobSnapshot, phase: str, *, explicit_run_id: str | None = None
     ) -> _Session | None:
-        """Inspect migagent.FileRunStore checkpoints for replay, awaiting_human, or crash recovery."""
+        """Inspect migagent.FileRunStore checkpoints for replay or crash recovery."""
         candidates: list[dict[str, Any]] = []
         if explicit_run_id is not None:
             cp = self.executor.runner.get_run(explicit_run_id)
@@ -640,12 +492,10 @@ class AuthoringService:
             meta = meta if isinstance(meta, Mapping) else {}
             if meta.get("job_id") not in (None, job.job_id) or meta.get("package_id") != job.target_package_id:
                 continue
-            summary = summarize_checkpoint(checkpoint)
-            run_id = summary.run_id
-            state = summary.state
-            res = checkpoint.get("result")
-            succeeded = isinstance(res, Mapping) and res.get("status") == "succeeded"
-            if succeeded:
+            run_id = checkpoint["run_id"]
+            state = checkpoint["state"]
+            res = RunResult.from_stored(checkpoint["result"]) if checkpoint.get("result") else None
+            if res is not None and res.status == "succeeded":
                 if job.llm_job_id is None and job.state != STATE_VALIDATING and explicit_run_id is None:
                     return None
                 return _Session(
@@ -654,18 +504,17 @@ class AuthoringService:
                     run_id=run_id,
                     phase=str(meta.get("phase") or phase),
                     llm_job_id=meta.get("llm_job_id"),
-                    result_value=res.get("structured_output"),
-                    checkpoint_request=AgentRequest.model_validate(req),
+                    result_value=res.structured_output,
+                    checkpoint_request=AgentRequest.from_stored(req),
                     replay=True,
-                    session_ref=_checkpoint_session_ref(checkpoint),
                     task_context=dict(meta.get("task_context") or {}),
                 )
             # A nonterminal result belongs to the original Runner checkpoint, including
             # pending settlements, capacity waits and the absolute invocation deadline.
             if res is None or state in {"cancelled", "failed"}:
-                if state == "failed" and not ErrorInfo.model_validate(res["error"]).is_retryable:
+                if res is not None and state == "failed" and not res.is_retryable:
                     return None
-                saved = AgentRequest.model_validate(req)
+                saved = AgentRequest.from_stored(req)
                 new_attempt = res is not None
                 return _Session(
                     job_id=job.job_id,
@@ -676,50 +525,8 @@ class AuthoringService:
                     interrupted_turn=True,
                     checkpoint_request=None if new_attempt else saved,
                     retry_request=saved if new_attempt else None,
-                    session_ref=_checkpoint_session_ref(checkpoint),
                     task_context=dict(meta.get("task_context") or {}),
                 )
-        return None
-
-    def _completed_predecessor(self, job: JobSnapshot) -> dict[str, Any] | None:
-        if job.conversation_mode == "new":
-            return None
-        if job.conversation_mode == "resume":
-            with self._database() as db:
-                job_ids = list(db.scalars(select(AuthoringWorkflow.id).where(
-                    AuthoringWorkflow.conversation_id == job.conversation_id,
-                    AuthoringWorkflow.target_package_id == job.target_package_id,
-                ).order_by(AuthoringWorkflow.id.desc())))
-            for job_id in job_ids:
-                for cp in self.executor.runner.list_runs(limit=50, prefix=f"job-{job_id}-authoring-"):
-                    if _checkpoint_session_ref(cp) is not None:
-                        return cp
-            return None
-        for phase in ("authoring", "discovery"):
-            saved = self._completed_checkpoint(job.job_id, phase)
-            if saved is not None:
-                return saved
-        if job.operation == OP_REPAIR:
-            package_id = job.target_package_id
-            with self._database() as db:
-                package = db.get(SiteAiPackage, package_id)
-                if package is None or package.current_commit_oid is None:
-                    return None
-                source_job = db.scalar(select(AuthoringWorkflow.id).where(
-                    AuthoringWorkflow.target_package_id == package_id,
-                    AuthoringWorkflow.state == STATE_SUCCEEDED,
-                    AuthoringWorkflow.candidate_commit_oid == package.current_commit_oid,
-                ).order_by(AuthoringWorkflow.id.desc()).limit(1))
-            if source_job is not None:
-                return self._completed_checkpoint(source_job, "authoring")
-        return None
-
-    def _completed_checkpoint(self, job_id: int, phase: str) -> dict[str, Any] | None:
-        for cp in self.executor.runner.list_runs(limit=50, prefix=f"job-{job_id}-{phase}-"):
-            res = cp.get("result")
-            if isinstance(res, Mapping) and res.get("status") == "succeeded":
-                return cp
-            return None
         return None
 
     def _close_session(self, session: _Session) -> None:
@@ -770,7 +577,11 @@ class AuthoringService:
                 raise LookupError("Pending global notes review not found")
             if expected_revision != review.revision:
                 raise GlobalNotesReviewStale("Global notes review changed; refresh the diff before deciding")
-            changed = review.approve() if approve else False
+            if approve:
+                changed = review.approve()
+            else:
+                review.reject()
+                changed = False
             del self.pending_global_notes_reviews[key]
             return changed
 
@@ -808,7 +619,9 @@ class AuthoringService:
             raise
         finally:
             try:
-                review = None if suspended else finish_global_notes_turn(turn, mode)
+                review = None if suspended else finish_global_notes_turn(
+                    turn, mode, audit=GlobalNotesAudit(runner, run_id, job_id, turn_id),
+                )
                 if review is not None:
                     with self.global_notes_reviews_lock:
                         self.pending_global_notes_reviews[(job_id, turn_id)] = review

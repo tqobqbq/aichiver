@@ -12,7 +12,7 @@ import re
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from aichiver.authoring.state import JobSnapshot, UNFINISHED_JOB_STATES
+from aichiver.authoring.state import JobSnapshot, ACTIVE_JOB_STATES
 from aichiver.authoring.store import AuthoringJobRepository
 from aichiver.db.models import AuthoringWorkflow, RuntimeFailureEvent, SiteAiPackage
 from aichiver.packages.source.current import PACKAGE_ZERO_REVISION
@@ -37,7 +37,7 @@ def package_zero_failure_delay(session_factory: Callable[[], Session]) -> float 
     """Next batch deadline; committed failures and writer completion also wake the scheduler."""
     with session_factory() as db:
         if db.scalar(select(AuthoringWorkflow.id).where(
-            AuthoringWorkflow.target_package_id == 0, AuthoringWorkflow.state.in_(UNFINISHED_JOB_STATES),
+            AuthoringWorkflow.target_package_id == 0, AuthoringWorkflow.state.in_(ACTIVE_JOB_STATES),
         ).limit(1)) is not None:
             return None
         oldest = db.scalar(select(func.min(RuntimeFailureEvent.occurred_at)).where(*_pending()))
@@ -59,7 +59,7 @@ def enqueue_due_package_zero_failures(
         if package is None:
             return None
         if db.scalar(select(AuthoringWorkflow.id).where(
-            AuthoringWorkflow.target_package_id == 0, AuthoringWorkflow.state.in_(UNFINISHED_JOB_STATES),
+            AuthoringWorkflow.target_package_id == 0, AuthoringWorkflow.state.in_(ACTIVE_JOB_STATES),
         ).limit(1)) is not None:
             return None
         revision = package.current_commit_oid or PACKAGE_ZERO_REVISION

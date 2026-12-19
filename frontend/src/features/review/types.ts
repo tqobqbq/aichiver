@@ -36,6 +36,10 @@ interface PageFeatureEvidence {
 
 interface PageModelPrediction {
   value: number;
+  strong: number | null;
+  weak: number | null;
+  discovery: number | null;
+  expected_value: number | null;
   percentile: number | null;
   verify: boolean;
   acquisition?: number;
@@ -56,6 +60,8 @@ export interface TopicReviewItem {
 export interface TopicReviewSubject {
   url_id: number;
   url: string;
+  strong?: number | null;
+  discovery?: number | null;
 }
 
 export interface TopicReviewQueuePayload {
@@ -74,6 +80,8 @@ export interface PageLabelPayload {
 export interface LLMBatchResult {
   persisted_count: number;
   abstained_count: number;
+  failed_count: number;
+  cancelled_count: number;
   human_label_kept_count: number;
   skipped_no_evidence_count: number;
   skipped_input_limit_count: number;
@@ -148,6 +156,6 @@ export interface TermDecisionPayload {
 
 export interface LearningStatusPayload {
   policy: { available: boolean; version: string | null; learning_enabled: boolean; error: string | null };
-  checkpoint: { state: 'committed' | 'missing'; bytes: number | null };
+  checkpoint: { state: 'committed' | 'pretrained' | 'missing'; bytes: number | null };
   sweep: (SweepSnapshot & { completion: number }) | null;
 }

@@ -19,6 +19,7 @@ from site_package_sdk import (
     FetchedResponse,
     HookChain,
     HookContractError,
+    HttpResult,
     DiscoveredLinkReference,
     KeywordMatcherSnapshot,
     LearningLineageSnapshot,
@@ -72,9 +73,9 @@ def test_process_modes_share_archive_policy_and_forward_request_options(method, 
     response = replace(_response(), request_method=method)
     stored = ArchiveStoreResult(CaptureRef(method.lower(), 12), created=True)
 
-    def fetch(url, **kwargs):
-        calls.append((url, kwargs))
-        return response
+    def fetch(request):
+        calls.append(request)
+        return HttpResult(response)
 
     def store(value, *, if_changed=False):
         assert value is response
@@ -83,18 +84,14 @@ def test_process_modes_share_archive_policy_and_forward_request_options(method, 
 
     script = DefaultSiteScript()
     body = b"query=example" if method == "POST" else b""
-    with sdk_call({f"http.{method.lower()}": fetch, "archive.store": store,
+    request = replace(_request(), method=method, body=body, **proxy)
+    with sdk_call({"http.request": fetch, "archive.store": store,
                    "urls.stage_fetch_observation": lambda response: None,
                    "learning.status_lineage": lambda: LearningLineageSnapshot()}):
-        result = run(script.process_url(
-            replace(_request(), method=method, body=body, **proxy),
-        ))
+        result = run(script.process_url(request))
 
     assert result == ProcessUrlResult.completed(CaptureRef(method.lower(), 12), page=response)
-    assert calls[0][0] == "https://example.com/path"
-    if method == "POST":
-        assert calls[0][1]["body"] == body
-    assert calls[0][1].items() >= proxy.items()
+    assert calls == [request]
 
 
 @pytest.mark.parametrize(
@@ -300,35 +297,21 @@ def test_default_fetch_stages_only_the_selected_frontier_get(
     fetch_request: FetchRequest,
     expected_observations: int,
 ) -> None:
-    class Http:
-        @staticmethod
-        def get(url: str, **_kwargs: object) -> FetchedResponse:
-            return FetchedResponse(
-                requested_url=url,
-                request_method="GET",
-                request_body=None,
-                request_content_type=None,
-                body=b"get",
-                status_code=200,
-                content_type="text/plain",
-                final_url=url,
-            )
-
-        @staticmethod
-        def post(url: str, **kwargs: object) -> FetchedResponse:
-            return FetchedResponse(
-                requested_url=url,
-                request_method="POST",
-                request_body=kwargs["body"],
-                request_content_type=kwargs.get("content_type"),
-                body=b"post",
-                status_code=200,
-                content_type="text/plain",
-                final_url=url,
-            )
+    def fetch(request):
+        assert request == fetch_request
+        return HttpResult(FetchedResponse(
+            requested_url=request.url,
+            request_method=request.method,
+            request_body=request.body if request.method == "POST" else None,
+            request_content_type=request.content_type,
+            body=b"ok",
+            status_code=200,
+            content_type="text/plain",
+            final_url=request.url,
+        ))
 
     observations: list[FetchedResponse] = []
-    host = {**capabilities(http=Http()), "urls.stage_fetch_observation": observations.append}
+    host = {"http.request": fetch, "urls.stage_fetch_observation": observations.append}
     state = UrlProcessState(_request(), fetch_request=fetch_request)
 
     with sdk_call(host):
@@ -372,19 +355,14 @@ def test_default_fetch_avoids_duplicate_observations_and_keeps_other_transport_f
     if wrapped:
         failure = FetchError(failure)
 
-    class Http:
-        @staticmethod
-        def get(_url: str, **_kwargs: object) -> FetchedResponse:
-            raise failure
-
-        @staticmethod
-        def post(_url: str, **_kwargs: object) -> FetchedResponse:
-            raise failure
+    def fetch(request):
+        assert request == fetch_request
+        raise failure
 
     failures: list[tuple[str, BaseException]] = []
     receipts = []
     host = {
-        **capabilities(http=Http()),
+        "http.request": fetch,
         "urls.stage_fetch_failure": lambda url, error: failures.append((url, error)),
         "archive.stage_failure": lambda request, **evidence: receipts.append((request, evidence)),
     }
@@ -403,7 +381,7 @@ def test_default_fetch_does_not_report_host_failures_as_transport_failure(failur
         raise failure_type("host stopped before transport")
 
     observed = []
-    host = {"http.get": cancelled, "urls.stage_fetch_failure": lambda *args: observed.append(args)}
+    host = {"http.request": cancelled, "urls.stage_fetch_failure": lambda *args: observed.append(args)}
     state = UrlProcessState(_request(), fetch_request=FetchRequest(_request().url))
     with sdk_call(host), pytest.raises(failure_type):
         run(fetch_url_hook(object(), state))

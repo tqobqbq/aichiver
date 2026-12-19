@@ -18,6 +18,57 @@ const lookup = async (user: ReturnType<typeof userEvent.setup>, urlId: number) =
 afterEach(() => vi.restoreAllMocks());
 
 describe('page review evidence and shared detail', () => {
+  it('orders loaded pages by strong relevance or useful links only outside blind mode', async () => {
+    const { queue } = mockReview([page(1), page(2), page(3)]);
+    queue.mockImplementation(async (_cursor, _limit, predictions) => ({
+      items: [
+        { url_id: 1, url: page(1).url, ...(predictions ? { strong: null, discovery: null } : {}) },
+        { url_id: 2, url: page(2).url, ...(predictions ? { strong: 0.8, discovery: 0.1 } : {}) },
+        { url_id: 3, url: page(3).url, ...(predictions ? { strong: 0.2, discovery: 0.9 } : {}) },
+      ], has_more: false, next_cursor: null,
+    }));
+    renderPage();
+    const user = userEvent.setup();
+    await screen.findByText('page-1 readable archive content');
+    expect(screen.getByText('Any relevance')).toBeVisible();
+    expect(screen.getByText('Expected score')).toBeVisible();
+    expect(screen.getByText('Keyword score')).toBeVisible();
+    await user.selectOptions(screen.getByLabelText('Order loaded pages'), 'strong');
+    await screen.findByText('page-2 readable archive content');
+    expect(queue).toHaveBeenLastCalledWith(null, 25, true);
+    await user.selectOptions(screen.getByLabelText('Order loaded pages'), 'discovery');
+    await screen.findByText('page-3 readable archive content');
+    expect(queue).toHaveBeenCalledTimes(2);
+    await user.click(screen.getByLabelText('Blind mode'));
+    expect(screen.queryByLabelText('Order loaded pages')).not.toBeInTheDocument();
+    expect(screen.queryByText('Useful links')).not.toBeInTheDocument();
+    expect(screen.queryByText('Keyword score')).not.toBeInTheDocument();
+    expect(screen.getByText(/\[NAV\] flags possible navigation/)).toBeVisible();
+  });
+
+  it('keeps every loaded cursor page when switching from queue order to ranking and back', async () => {
+    const { queue } = mockReview();
+    queue.mockImplementation(async (cursor, _limit, predictions) => ({
+      items: (cursor ? [3, 4] : [1, 2]).map((id) => ({
+        url_id: id, url: page(id).url, ...(predictions ? { strong: id / 5, discovery: 1 - id / 5 } : {}),
+      })),
+      has_more: !cursor, next_cursor: cursor ? null : 'second',
+    }));
+    renderPage();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Load more pages' }));
+    await screen.findByText('4 loaded');
+    const order = screen.getByLabelText('Order loaded pages');
+    await user.selectOptions(order, 'strong');
+    await screen.findByText('page-4 readable archive content');
+    expect(queue).toHaveBeenLastCalledWith('second', 25, true);
+    expect(within(screen.getByLabelText('Review item')).getAllByRole('option')).toHaveLength(4);
+    await user.selectOptions(order, 'score');
+    await screen.findByText('page-1 readable archive content');
+    expect(screen.getByText('4 loaded')).toBeVisible();
+    expect(queue).toHaveBeenCalledTimes(4);
+  });
+
   it('shares current-label evidence with the card and prefetches only the next item', async () => {
     const { details, queue, save } = mockReview([page(1), page(2), page(3)]);
     renderPage();
@@ -601,8 +652,8 @@ describe('review session and durable learning status', () => {
     expect(screen.getByRole('button', { name: 'Labeling pages…' })).toBeDisabled();
     await user.click(screen.getByRole('button', { name: 'Labeling pages…' }));
     expect(batch).toHaveBeenCalledTimes(1);
-    await act(async () => pending.resolve(batchResult({ persisted_count: 10, abstained_count: 5, human_label_kept_count: 1, skipped_no_evidence_count: 4, skipped_input_limit_count: 3, skipped_evidence_changed_count: 2, next_cursor: 'opaque/next' })));
-    expect(await screen.findByText('Last LLM batch: 10 saved, 5 abstained, 1 human labels kept, 4 without evidence, 3 over the input limit, 2 with changed evidence.')).toBeVisible();
+    await act(async () => pending.resolve(batchResult({ persisted_count: 9, abstained_count: 5, failed_count: 2, cancelled_count: 1, human_label_kept_count: 1, skipped_no_evidence_count: 4, skipped_input_limit_count: 3, skipped_evidence_changed_count: 2, next_cursor: 'opaque/next' })));
+    expect(await screen.findByText('Last LLM batch: 9 saved, 5 abstained, 2 failed, 1 cancelled, 1 human labels kept, 4 without evidence, 3 over the input limit, 2 with changed evidence.')).toBeVisible();
     const next = await screen.findByRole('button', { name: 'Continue LLM batch (25 pages)' });
     await waitFor(() => expect(next).toBeEnabled());
     await user.click(next);

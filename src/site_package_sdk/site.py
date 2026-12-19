@@ -4,7 +4,10 @@ router.select(url, function_name, kwargs) dispatches can_admit_url(url) -> exact
 process_url(request) -> ProcessUrlResult and render(url, capture) -> RenderResult.
 It may return a result or coroutine. DefaultSiteScript is an optional implementation;
 its process_url fetches and archives for host-side analysis, and its render reads a
-saved Capture. Use package-relative imports and module-level site instances.
+saved Capture. Custom render(url, capture) must honor the selected capture rather than
+silently serving the latest business version when an older or failed capture is
+requested; represent failed captures as failure state or delegate to
+DefaultSiteScript.render. Use package-relative imports and module-level site instances.
 
 One resident Cell serves each package. Up to router.PROCESS_URL_CONCURRENCY (a positive
 integer, default 1) process_url calls run together. Render, admission and frontend.read
@@ -24,7 +27,8 @@ ProcessUrlResult.completed(*captures) means processing succeeded; it does not cl
 that the selected URL was fetched, and business-table work may complete without a
 Capture. Other results are skipped, failed(error_kind), or deferred(reason_code,
 retry_after_seconds=...). Propagate child deferrals instead of returning completed.
-Only a 2xx response counts as HTTP success. Other statuses return failed(http_error)
+The default fetch hook preserves whole-page verification as permission_denied,
+even on HTTP 200. Only a 2xx response can count as HTTP success. Other statuses return failed(http_error)
 and retain their captures; transport failures are failures even if handled by a script.
 Only an observed 2xx request contributes to the apex success counter.
 Selected-GET observations and link submission are explicit capabilities (--api urls);

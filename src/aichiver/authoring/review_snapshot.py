@@ -4,9 +4,10 @@ The live subvolume contains ``postgres/``, ``artifacts/`` and ``packages/``.
 PostgreSQL recovers the branch like a crash-consistent disk snapshot. No dump,
 file-tree copy or archive enumeration occurs when creating a review branch.
 """
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 import json
+import logging
 import os
 from pathlib import Path
 import pwd
@@ -17,6 +18,12 @@ import time
 from uuid import uuid4
 
 from sqlalchemy.engine import make_url, URL
+
+_POSTGRES_START_TIMEOUT_SECONDS = 300
+
+
+class SnapshotStartupError(RuntimeError):
+    """PostgreSQL failed before a candidate received the snapshot."""
 
 
 def _run(*command: str, timeout: int = 60, check_quotas: bool = False) -> str:
@@ -142,19 +149,19 @@ def open_snapshot(settings, destination: Path):
             "logging_collector": "off", "autovacuum": "off", "shared_buffers": "32MB",
         }
         arguments = shlex.join([part for key, value in options.items() for part in ("-c", f"{key}={value}")])
-        launched = False
         try:
-            _run(*prefix, str(bindir / "pg_ctl"), "-D", str(branch_data), "-l", str(work / "postgres.log"),
-                 "-o", arguments, "-w", "-t", "45", "start")
-            launched = True
-            url = URL.create("postgresql+psycopg", username="postgres", database=make_url(settings.database_url).database,
+            try:
+                _run(
+                    *prefix, str(bindir / "pg_ctl"), "-D", str(branch_data), "-l", str(work / "postgres.log"),
+                    "-o", arguments, "-w", "-t", str(_POSTGRES_START_TIMEOUT_SECONDS), "start",
+                    timeout=_POSTGRES_START_TIMEOUT_SECONDS + 15,
+                )
+            except (RuntimeError, subprocess.TimeoutExpired) as failure:
+                log = work / "postgres.log"
+                detail = log.read_text(errors="replace")[-4000:] if log.exists() else failure
+                raise SnapshotStartupError(f"Snapshot PostgreSQL recovery failed: {detail}") from failure
+            yield URL.create("postgresql+psycopg", username="postgres", database=make_url(settings.database_url).database,
                              query={"host": str(work), "port": "5432"}).render_as_string(hide_password=False)
-            yield url
-        except Exception as failure:
-            log = work / "postgres.log"
-            if not launched and log.exists():
-                raise RuntimeError(f"Snapshot PostgreSQL recovery failed: {log.read_text()[-4000:]}") from failure
-            raise
         finally:
             if (branch_data / "postmaster.pid").exists():
                 _run(*prefix, str(bindir / "pg_ctl"), "-D", str(branch_data), "-m", "fast", "-w", "stop")
@@ -163,10 +170,22 @@ def open_snapshot(settings, destination: Path):
 @contextmanager
 def writable_snapshot(settings, *, destination: Path | None = None, retain: bool = False):
     destination = destination or preview_path(settings)
-    metadata = create_snapshot(settings, destination)
-    try:
-        with open_snapshot(settings, destination) as url:
+    for attempt in range(2):
+        with ExitStack() as stack:
+            metadata = create_snapshot(settings, destination)
+            if not retain:
+                stack.callback(delete_snapshot, destination)
+            try:
+                url = stack.enter_context(open_snapshot(settings, destination))
+            except SnapshotStartupError:
+                if attempt:
+                    raise
+                # Discard only our failed branch. Never replay a caller's prepare or trial.
+                logging.getLogger(__name__).warning("Retrying PostgreSQL startup on a fresh snapshot", exc_info=True)
+                if retain:
+                    delete_snapshot(destination)
+                continue
+            if attempt:
+                metadata["startup_retry"] = True
             yield destination, url, metadata
-    finally:
-        if not retain:
-            delete_snapshot(destination)
+            return

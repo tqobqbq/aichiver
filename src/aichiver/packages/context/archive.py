@@ -54,6 +54,7 @@ class DirectArchive:
     def store(self, response: FetchedResponse, *, if_changed: bool = False) -> ArchiveStoreResult:
         """Store exact response body bytes and return capture identity + created.
 
+        Only GET and POST can be archived. For http.request pass result.original.
         Example: archive.store(http.get(url), if_changed=True).
         if_changed reuses the latest capture when request/response are unchanged.
         FetchedResponse.with_content preserves acquisition time through processing;

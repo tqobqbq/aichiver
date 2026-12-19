@@ -42,6 +42,7 @@ class TopicKeywordMatcherRuntime:
             transliterations=base_profile.transliterations,
             approved_terms=base_profile.approved_terms,
             negative_terms=base_profile.negative_terms,
+            description=base_profile.description or "",
         )
         self._fixed = frozenset(
             (*self._base.primary_terms, *self._base.approved_terms, *self._base.negative_terms)

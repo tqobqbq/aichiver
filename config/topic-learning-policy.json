@@ -1,13 +1,12 @@
 {
-  "version": "topic-learning-policy-v8-coopt-dualview",
+  "version": "topic-learning-policy-v9-independent-logistic",
   "model": {
     "prior_intercept": -7.313220387090301,
     "prior_keyword_weight": 1.0,
     "intercept_variance": 4.0,
     "weight_variance_total": 4.0,
     "reservoir_size": 2000,
-    "refit_every": 25,
-    "lgbm_min_labels": 200
+    "refit_every": 25
   },
   "frontier": {
     "admit_pct": 0.998,

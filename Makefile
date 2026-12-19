@@ -18,7 +18,7 @@ test-integration:
 productize: test local-readiness local-gate
 
 local-install:
-	python3 -m pip install -e ../migagent -e ".[dev]"
+	python3 -m pip install -e ../aisolver -e ../migagent -e ".[dev]"
 
 local-bootstrap:
 	@$(LOCAL_ENV_SOURCE) python3 -m aichiver.main bootstrap

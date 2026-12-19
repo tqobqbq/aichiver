@@ -45,13 +45,10 @@ const job = (overrides: Partial<SiteAiJob> = {}): SiteAiJob => ({
   target_package_id: 1,
   operation: 'repair',
   state: 'failed',
-  review_instruction: null,
+  instruction: null,
   candidate_commit_oid: null,
   claim_epoch: 2,
   generation_scene: 'initial_generation',
-  review_rounds: 0,
-  manual_review_required: false,
-  review_owner: null,
   resumable: false,
   apex_bindings: [],
   resolution: null,
@@ -77,7 +74,6 @@ const mockApi = ({
   vi.spyOn(domainsApi, 'list').mockResolvedValue({ items: domains, has_more: false, next_cursor: null });
   vi.spyOn(siteAiApi, 'packages').mockResolvedValue({ items: packages, has_more: false, next_cursor: null });
   vi.spyOn(siteAiApi, 'jobs').mockResolvedValue({ items: jobs, has_more: false, next_cursor: null });
-  vi.spyOn(siteAiApi, 'preview').mockImplementation(async (_id, commit) => ({ state: 'not_started', candidate_commit_oid: commit, frontend_name: null }));
   vi.spyOn(siteAiApi, 'job').mockImplementation(async (jobId) => {
     const item = jobs.find((candidate) => candidate.job_id === jobId);
     if (!item) throw new Error(`missing job ${jobId}`);
@@ -268,14 +264,14 @@ describe('fresh Site-AI workspace', () => {
     renderWorkspace();
 
     expect(await screen.findByText('Workflow #7')).toBeVisible();
-    expect(await screen.findByText(`生成 / 审核 / 处置说明：${reason}`)).toBeVisible();
+    expect(await screen.findByText(`处置说明：${reason}`)).toBeVisible();
     expect(screen.queryByRole('button', { name: 'Request changes' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
   });
 
   it('shows the discovery failure reason and requeues the same job', async () => {
     const reason = 'LLMError: Selected model is at capacity.';
-    const failed = job({ operation: 'select', target_package_id: null, resolution: reason, allowed_actions: ['resume'] });
+    const failed = job({ operation: 'select', target_package_id: null, resolution: reason, allowed_actions: ['cancel', 'resume'] });
     mockApi({ jobs: [failed] });
     const resume = vi.spyOn(siteAiApi, 'resumeJob').mockImplementation(async (jobId) => {
       vi.mocked(siteAiApi.jobs).mockResolvedValue({ items: [{ ...failed, state: 'queued', resolution: null, resumable: false, allowed_actions: ['cancel'] }], has_more: false, next_cursor: null });
@@ -283,7 +279,7 @@ describe('fresh Site-AI workspace', () => {
     });
     renderWorkspace();
 
-    expect(await screen.findByText(`生成 / 审核 / 处置说明：${reason}`)).toBeVisible();
+    expect(await screen.findByText(`处置说明：${reason}`)).toBeVisible();
     await userEvent.setup().click(screen.getByRole('button', { name: '重新排队' }));
     expect(resume).toHaveBeenCalledWith(7);
     await waitFor(() => expect(screen.queryByRole('button', { name: '重新排队' })).not.toBeInTheDocument());
@@ -291,7 +287,7 @@ describe('fresh Site-AI workspace', () => {
   });
 
   it('lists each additional apex binding with its source package for review', async () => {
-    mockApi({ jobs: [job({ state: 'awaiting_review', apex_bindings: [
+    mockApi({ jobs: [job({ state: 'publishing', apex_bindings: [
       { apex_domain_id: 2, apex_hostname: 'pximg.net', from_package_id: 9 },
       { apex_domain_id: 3, apex_hostname: 'new-host.net', from_package_id: 0 },
     ] })] });
@@ -299,7 +295,7 @@ describe('fresh Site-AI workspace', () => {
 
     const bindings = await screen.findByRole('region', { name: 'Additional apex bindings' });
     expect(within(bindings).getByText('pximg.net')).toBeVisible();
-    expect(within(bindings).getByText(/从 package 9 迁移，需人工审核/)).toBeVisible();
+    expect(within(bindings).getByText(/从 package 9 迁移/)).toBeVisible();
     expect(within(bindings).getByText(/当前使用 package 0/)).toBeVisible();
   });
 
@@ -316,38 +312,15 @@ describe('fresh Site-AI workspace', () => {
     expect(cancel).toHaveBeenCalledWith(7);
   });
 
-  it('offers retained recovery for failed repair jobs', async () => {
-    mockApi({ jobs: [job({ resumable: true, allowed_actions: ['resume'] })] });
+  it('offers restart and cancellation for failed repair jobs', async () => {
+    mockApi({ jobs: [job({ resumable: true, allowed_actions: ['cancel', 'resume'] })] });
     const resume = vi.spyOn(siteAiApi, 'resumeJob').mockResolvedValue({ job_id: 7, state: 'queued' });
     renderWorkspace();
-    await userEvent.setup().click(await screen.findByRole('button', { name: '继续恢复' }));
+    expect(await screen.findByRole('button', { name: 'Cancel' })).toBeVisible();
+    expect(screen.getByText(/取消后将清理本任务的工作区/)).toBeVisible();
+    await userEvent.setup().click(screen.getByRole('button', { name: '重启任务' }));
     expect(resume).toHaveBeenCalledWith(7);
-    expect(await screen.findByText('Workflow #7 recovery resumed')).toBeVisible();
-  });
-
-  it('offers only Cancel while automatic review owns the candidate', async () => {
-    mockApi({ jobs: [job({ state: 'awaiting_review', review_owner: 'automatic', candidate_commit_oid: 'a'.repeat(40), allowed_actions: ['cancel'] })] });
-    renderWorkspace();
-    expect(await screen.findByText('Automatic review in progress.')).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Cancel' })).toBeEnabled();
-    for (const name of ['Accept', 'Reject', 'Request changes']) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument();
-  });
-
-  it('opens human decision link after automatic review reaches the revision limit', async () => {
-    mockApi({ jobs: [job({ state: 'awaiting_review', review_owner: 'human', manual_review_required: true, review_rounds: 2, candidate_commit_oid: 'a'.repeat(40), allowed_actions: ['accept', 'reject', 'modify', 'cancel'] })] });
-    renderWorkspace();
-    expect(await screen.findByText('自动审核已达到返修上限，已转人工审核。')).toBeVisible();
-    const link = screen.getByRole('link', { name: '前往对话提交决定' });
-    expect(link).toHaveAttribute('href', '/llm/conversations/3');
-    expect(screen.queryByText('Automatic review in progress.')).not.toBeInTheDocument();
-  });
-
-  it('points awaiting_human jobs to the unified conversation decision page', async () => {
-    const waiting = job({ job_id: 8, conversation_id: 9, operation: 'select', target_package_id: null, state: 'awaiting_human', review_owner: null, candidate_commit_oid: null, allowed_actions: ['cancel'] });
-    mockApi({ jobs: [waiting] });
-    renderWorkspace();
-    expect(await screen.findByText('等待人工提交调用点决策')).toBeVisible();
-    expect(screen.getByRole('link', { name: '前往对话提交决定' })).toHaveAttribute('href', '/llm/conversations/9');
+    expect(await screen.findByText('Workflow #7 was restarted')).toBeVisible();
   });
 
   it('falls back to a live job and removes deleted job diagnostics', async () => {
@@ -428,21 +401,20 @@ describe('fresh Site-AI workspace', () => {
 });
 
 
-it('opens the human review inbox and disables execution while retaining revision evidence', async () => {
-  const pending = job({ job_id: 2, apex_hostname: 'review.example', state: 'awaiting_review', review_owner: 'human', candidate_commit_oid: 'b'.repeat(40), allowed_actions: ['accept', 'reject', 'modify'], execution_paused: true });
+it('shows submission and validation evidence during publication', async () => {
+  const pending = job({ job_id: 2, apex_hostname: 'review.example', state: 'publishing', candidate_commit_oid: 'b'.repeat(40), allowed_actions: [], execution_paused: true });
   mockApi({ jobs: [job({ job_id: 99 }), pending] });
   vi.mocked(siteAiApi.jobs).mockImplementation(async ({ state } = {}) => ({ items: state ? [pending] : [job({ job_id: 99 })], has_more: false, next_cursor: null }));
-  vi.mocked(siteAiApi.job).mockResolvedValue({ ...pending, runtime_error: null, review_evidence: {
+  vi.mocked(siteAiApi.job).mockResolvedValue({ ...pending, runtime_error: null, candidate_evidence: {
     submission: { submission_reason: 'Retains archived revisions.', task_context: { apex_domain: 'review.example' } },
     validation: { status: 'ok', phase: 'complete', validation_scope: 'rollback_lifecycle', not_covered: ['committed_call_reentry'], seconds: 0.8 },
   } });
   renderWorkspace();
-  await userEvent.setup().selectOptions(screen.getByRole('combobox', { name: 'Job state' }), 'awaiting_review');
+  await userEvent.setup().selectOptions(screen.getByRole('combobox', { name: 'Job state' }), 'publishing');
   expect(await screen.findByText('Workflow #2')).toBeVisible();
   expect(await screen.findByText('Retains archived revisions.')).toBeVisible();
   expect(screen.getByText('宿主验证通过')).toBeVisible();
   expect(screen.getByText(/提交后的再次调用/)).toBeVisible();
-  expect(screen.getByText(/执行已暂停，审核与控制动作暂不可用/)).toBeVisible();
-  expect(screen.queryByRole('link', { name: '前往对话提交决定' })).not.toBeInTheDocument();
-  expect(screen.getByRole('link', { name: '查看完整对话' })).toHaveAttribute('href', '/llm/conversations/3');
+  expect(screen.queryByRole('button', { name: 'Accept' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('link', { name: '查看完整对话' })).not.toBeInTheDocument();
 });

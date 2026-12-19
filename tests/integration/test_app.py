@@ -44,6 +44,7 @@ class _Encoder:
     """Stands in for the 500 MB static model; the encoder has its own smoke test."""
 
     dimension = 4
+    fingerprint = "test"
 
     def __init__(self, model_dir) -> None:
         pass

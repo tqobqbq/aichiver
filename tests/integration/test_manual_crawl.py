@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import sleep
-from types import SimpleNamespace
+from aichiver.authoring.execution import SceneExecutor
 
 from fastapi.testclient import TestClient
 from migagent import default_profile
@@ -38,12 +38,13 @@ class _UnusedAuthoring:
     def __init__(self, audit_root: Path) -> None:
         self.audit_root = audit_root
         self.closed = False
-        self.executor = SimpleNamespace(
-            submit=lambda *args, **kwargs: pytest.fail("unexpected LLM work"),
-            policy=lambda: default_execution_policy(self.llm_config),
+        self.executor = SceneExecutor(
+            lambda: default_execution_policy(self.llm_config),
+            adapter_factory=lambda name: pytest.fail("unexpected LLM work"),
         )
 
     def close(self) -> None:
+        self.executor.runner.close()
         self.closed = True
 
 

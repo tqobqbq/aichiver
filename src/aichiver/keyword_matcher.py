@@ -47,9 +47,13 @@ class KeywordMatcherSnapshot:
     negative_terms: tuple[str, ...] = ()
     term_weights: tuple[tuple[str, float], ...] = ()
     context_terms: tuple[tuple[str, float], ...] = ()
+    description: str = ""
 
     def __post_init__(self) -> None:
         version = _version(self.version)
+        description = self.description.strip()
+        if len(description.encode("utf-8")) > 4096:
+            raise ValueError("matcher description exceeds 4096 UTF-8 bytes")
         primary = _normalize_terms(self.primary_terms)
         primary_set = set(primary)
         approved = tuple(
@@ -89,6 +93,7 @@ class KeywordMatcherSnapshot:
         object.__setattr__(self, "negative_terms", negative)
         object.__setattr__(self, "term_weights", tuple(sorted(weights_map.items())))
         object.__setattr__(self, "context_terms", tuple(sorted(context_map.items())))
+        object.__setattr__(self, "description", description)
 
     @classmethod
     def from_terms(
@@ -102,6 +107,7 @@ class KeywordMatcherSnapshot:
         negative_terms: Iterable[str] = (),
         term_weights: Iterable[tuple[str, float]] = (),
         context_terms: Iterable[tuple[str, float]] = (),
+        description: str = "",
     ) -> KeywordMatcherSnapshot:
         return cls(
             version=version,
@@ -110,6 +116,7 @@ class KeywordMatcherSnapshot:
             negative_terms=tuple(negative_terms),
             term_weights=tuple(term_weights),
             context_terms=tuple(context_terms),
+            description=description,
         )
 
     @property

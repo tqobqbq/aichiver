@@ -27,8 +27,10 @@ from aichiver.learning.page_model import (
     PageModel,
     fast_sparse_hash,
 )
+from aichiver.learning.page_targets import PageTargets
 from aichiver.learning.policy import load_topic_learning_policy
 from aichiver.learning.topic.features import extract_vocabulary_page_features
+from aichiver.learning.topic.sections import section_features
 from benchmarks.learning_dataset import HARD_SET, ROOT, SEED, load_pages
 
 
@@ -46,8 +48,11 @@ def prepare(background_path):
     embeddings = np.concatenate([
         encoder.embed([f.readable_text for f in features[j:j + 32]]) for j in range(0, len(features), 32)
     ])
-    observations = [(vec, f.scalar_features(), fast_sparse_hash(f.readable_text, confirmed_terms=vocab.confirmed_dictionary))
-                    for vec, f in zip(embeddings, features, strict=True)]
+    observations = [
+        (vec, f.scalar_features(), section_features(f.label_text or f.readable_text, vocab),
+         fast_sparse_hash(f.readable_text, confirmed_terms=vocab.confirmed_dictionary), f.keyword_score)
+        for vec, f in zip(embeddings, features, strict=True)
+    ]
     usable = [i for i in range(len(pages)) if features[i].has_sufficient_label_evidence and features[i].label_skip_reason is None]
     return pages, observations, usable
 
@@ -55,8 +60,8 @@ def prepare(background_path):
 def measure(model, observations, pages, test):
     predictions = []
     for i in test:
-        dense, scalars, sparse = observations[i]
-        predictions.append(model.score(dense, scalars, sparse_vec=sparse).p)
+        dense, scalars, sections, sparse, _ = observations[i]
+        predictions.append(model.score(dense, scalars, sections=sections, sparse_vec=sparse).p)
     y = [pages[i].y for i in test]
     return {
         "ap": float(average_precision_score(y, predictions)),
@@ -69,9 +74,9 @@ def replay(observations, pages, train, test, policy, model_params, seed, checkpo
     arms = tuple(a.name.lower() for a in LabelArm)
     dim = len(observations[0][0])
     active, control = (PageModel(dim, model_params, arms) for _ in range(2))
-    for emb, scalars, sparse in observations[len(pages):]:
+    for emb, scalars, sections, sparse, _ in observations[len(pages):]:
         for model in (active, control):
-            model.observe_unlabeled(emb, sparse, scalars=scalars)
+            model.observe_unlabeled(emb, sparse, scalars=scalars, sections=sections)
     sampler = LabelSampler(
         learning=SimpleNamespace(convergence_metrics=lambda: (active.labels, active.last_delta_w)),
         review=None, sessions=None, provider=None, checkpoint_path=checkpoint, policy=policy,
@@ -86,29 +91,36 @@ def replay(observations, pages, train, test, policy, model_params, seed, checkpo
             selected = Counter()
             for i in batch:
                 page = pages[i]
-                emb, scalars, sparse = observations[i]
-                pred = prediction_from_score(active.score(emb, scalars, sparse_vec=sparse))
-                active.observe_unlabeled(emb, sparse, scalars=scalars)
-                arm, prop = sampler._choose(pred, apex_id=hosts[page.apex])
+                emb, scalars, sections, sparse, keyword_score = observations[i]
+                pred = prediction_from_score(active.score(emb, scalars, sections=sections, sparse_vec=sparse))
+                active.observe_unlabeled(emb, sparse, scalars=scalars, sections=sections)
+                arm, prop, broad = sampler._choose_with_strata(
+                    pred, apex_id=hosts[page.apex], keyword_score=keyword_score,
+                )
                 if arm is None:
                     continue
                 selected[arm.name.lower()] += 1
                 if arm is LabelArm.WARM:
                     sampler._warm_selected += 1
+                    sampler._warm_broad_selected += int(broad)
                     sampler._apex_warm_counts[hosts[page.apex]] += 1
-                active.update(emb, scalars, page.y, arm.name.lower(), sparse_vec=sparse, propensity=prop,
-                              apex_key=hosts[page.apex])
+                active.update(
+                    emb, scalars, PageTargets(page.y, None, None), arm.name.lower(),
+                    sections=sections, sparse_vec=sparse, propensity=prop, apex_key=hosts[page.apex],
+                )
             # Spend exactly the active policy's budget in this exposure block.
             # Draw before revealing control labels and present both streams in the same order.
             n = sum(selected.values())
             sample = set(rng.sample(batch, n))
             for i in batch:
                 page = pages[i]
-                emb, scalars, sparse = observations[i]
-                control.observe_unlabeled(emb, sparse, scalars=scalars)
+                emb, scalars, sections, sparse, _ = observations[i]
+                control.observe_unlabeled(emb, sparse, scalars=scalars, sections=sections)
                 if i in sample:
-                    control.update(emb, scalars, page.y, "random", sparse_vec=sparse,
-                                   propensity=n / len(batch), apex_key=hosts[page.apex])
+                    control.update(
+                        emb, scalars, PageTargets(page.y, None, None), "random",
+                        sections=sections, sparse_vec=sparse, propensity=n / len(batch), apex_key=hosts[page.apex],
+                    )
             assert control.labels == active.labels
             rows.append({
                 "exposed": start + len(batch), "block_size": len(batch), "labels": active.labels,
@@ -133,13 +145,14 @@ def main():
              ROOT / "benchmarks/learning_dataset.py", ROOT / "config/topic-learning-policy.json",
              ROOT / "config/topic-profile.json", ROOT / "src/aichiver/crawl/learning/label_sampler.py",
              ROOT / "src/aichiver/crawl/learning/runtime.py", ROOT / "src/aichiver/learning/page_model.py",
+             ROOT / "src/aichiver/learning/page_targets.py", ROOT / "src/aichiver/learning/topic/sections.py",
              ROOT / "src/aichiver/learning/topic/features.py", ROOT / "src/aichiver/learning/topic/term_proposals.py"]
     hashes = {str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else str(path):
               hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
     result = {"scored": len(usable), "positive": sum(pages[i].y for i in usable), "sha256": hashes, "runs": []}
     scenarios = {
         "default": policy.labeling,
-        # A short labelled archive has few post-warm labels at a 1% starting
+        # A short labelled archive has few post-warm labels at the default starting
         # rate. Exercise the adaptive phase separately on the same folds.
         "short_stream": replace(policy.labeling, warm_labels=12, rate=0.25, min_rate=0.06,
                                 decay_half_labels=32, window=100),

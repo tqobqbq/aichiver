@@ -13,11 +13,13 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session, aliased
 from site_package_sdk import LearningPrediction
 
+from aichiver.authoring.llm import AuthoringProcessCancelled
 from aichiver.crawl.learning.label_authority import authoritative_page_labels_query, page_label_target
 from aichiver.crawl.learning.providers import (
     PageLabelChoice,
     PageLabelDecision,
     PageLabelProvider,
+    PageLabelProviderClosed,
     PageLabelRequest,
     ProviderDecisionError,
     human_page_label_decision,
@@ -94,15 +96,24 @@ class TopicReviewService:
         *,
         limit: int = 25,
         after: tuple[int, int] | None = None,
+        predictor: PageReviewPredictor | None = None,
+        vocabulary: KeywordMatcherSnapshot | None = None,
     ) -> dict[str, object]:
         page, next_cursor = self._review_page(
             db, limit=limit, after=after, unlabeled_only=False,
         )
+        items = []
+        for url, _state, domain, apex in page:
+            item = {"url_id": url.id, "url": _original_url(url, domain, apex)}
+            if predictor is not None:
+                # Rank only the requested window. The DB cursor always follows the durable score order.
+                evidence = self.page_evidence(db, url_id=url.id, vocabulary=vocabulary)
+                prediction = None if evidence is None else predictor.predict_page(evidence.features)
+                item["strong"] = None if prediction is None else prediction.strong
+                item["discovery"] = None if prediction is None else prediction.discovery
+            items.append(item)
         return {
-            "items": [
-                {"url_id": url.id, "url": _original_url(url, domain, apex)}
-                for url, _state, domain, apex in page
-            ],
+            "items": items,
             "has_more": next_cursor is not None,
             "next_cursor": next_cursor,
         }
@@ -274,7 +285,16 @@ class TopicReviewService:
                         completed, _ = wait(calls, timeout=0.1, return_when=FIRST_COMPLETED)
                         for call in completed:
                             url_id, evidence = calls.pop(call)
-                            decision = call.result()
+                            try:
+                                decision = call.result()
+                            except AuthoringProcessCancelled:
+                                counts["cancelled"] += 1
+                                continue
+                            except PageLabelProviderClosed:
+                                raise
+                            except ProviderDecisionError:
+                                counts["failed"] += 1
+                                continue
                             try:
                                 row = self.record_page_label(
                                     db, url_id=url_id, decision=decision, features=evidence.features,
@@ -298,6 +318,8 @@ class TopicReviewService:
         return {
             "persisted_count": counts["persisted"],
             "abstained_count": counts["abstained"],
+            "cancelled_count": counts["cancelled"],
+            "failed_count": counts["failed"],
             "human_label_kept_count": counts["human_label_kept"],
             "skipped_no_evidence_count": counts["skipped_no_evidence"],
             "skipped_input_limit_count": counts["skipped_input_limit"],
@@ -387,10 +409,11 @@ class TopicReviewService:
             )
             raise
         decision.record_outcome(outcome="persisted", url_id=row.url_id, capture_id=str(capture_id))
-        if decision.persistent_label is not None and self._online_label is not None:
+        if self._online_label is not None:
             try:
                 self._online_label(
-                    features, decision.label.value, arm, propensity=propensity, apex_key=apex_id,
+                    features, decision.label.value, arm, discovery=decision.discovery.value,
+                    propensity=propensity, apex_key=apex_id, capture_id=capture_id,
                 )
             except Exception:
                 _LOG.exception("Online learning failed after the page label committed", extra={"url_id": url_id})

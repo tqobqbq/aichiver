@@ -50,7 +50,7 @@ class PageDomEvidence:
 
 @dataclass(frozen=True, slots=True)
 class PageFeatureExtraction:
-    """One bounded observation shared by label providers and the dual-view page model."""
+    """One bounded observation shared by label providers and the page model."""
 
     readable_text: str
     keyword_matches: tuple[PageKeywordMatch, ...]

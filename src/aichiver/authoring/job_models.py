@@ -34,6 +34,7 @@ class GenerationRequest:
     validation_feedback: ValidationFeedback | None
     deadline_monotonic: float | None = None
     discovery_reason: str | None = None
+    released_source: Path | None = None
 
 
 SessionScope = Callable[[], AbstractContextManager[Any]]

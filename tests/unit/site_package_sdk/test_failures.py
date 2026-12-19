@@ -41,7 +41,7 @@ def test_manual_capture_retains_failure_evidence_without_changing_exception(meth
         raise failure
 
     with sdk_call({
-        f"http.{method.lower()}": fetch,
+        "http.request": fetch,
         "archive.stage_failure": lambda request, **kwargs: receipts.append((request, kwargs)),
         "urls.stage_fetch_failure": lambda *args: observations.append(args),
     }), pytest.raises(FetchError) as raised:
@@ -65,12 +65,12 @@ def test_default_fetch_does_not_swallow_other_request_errors(failure):
     def fetch(*args, **kwargs):
         raise failure
 
-    with sdk_call({"http.get": fetch}) as host, pytest.raises(type(failure)) as raised:
+    with sdk_call({"http.request": fetch}) as host, pytest.raises(type(failure)) as raised:
         run(DefaultSiteScript().process_url(ProcessUrlRequest(
             URL, url_id=1, apex_domain_id=2, apex_hostname="example.com",
         )))
     assert raised.value is failure
-    assert host.names() == ["http.get"]
+    assert host.names() == ["http.request"]
 
 
 @pytest.mark.parametrize("body", [None, b"", b"<html>partial HTML"])

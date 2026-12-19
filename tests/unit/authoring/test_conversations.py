@@ -143,15 +143,15 @@ def test_audit_file_pagination_preserves_unicode_and_full_content(tmp_path):
 
 def test_session_catalog_keeps_phases_and_usage_from_file_run_store(tmp_path):
     _, _auth_id, auth_dir = create_run(tmp_path, phase="authoring")
-    _, _rev_id, rev_dir = create_run(tmp_path, phase="review", state="succeeded", scene="review")
-    cp = json.loads((rev_dir / "checkpoint.json").read_text())
+    _, _discovery_id, discovery_dir = create_run(tmp_path, phase="discovery", state="succeeded", scene="discovery")
+    cp = json.loads((discovery_dir / "checkpoint.json").read_text())
     cp["started_at"] = "2026-11-06T12:01:00+00:00"
-    (rev_dir / "checkpoint.json").write_text(json.dumps(cp))
+    (discovery_dir / "checkpoint.json").write_text(json.dumps(cp))
     attempt = auth_dir / "attempt-0001"
     attempt.mkdir()
     attempt.joinpath("request.json").write_text('{"prompt":"actual input"}')
     rows = ConversationAudit(tmp_path).sessions([3])
-    assert [row["phase"] for row in rows] == ["authoring", "review"]
+    assert [row["phase"] for row in rows] == ["authoring", "discovery"]
     assert rows[0]["usage"]["input_tokens"] == 10
     assert rows[0]["started_at"] == "2026-11-06T12:00:00+00:00"
     assert "attempt-0001/request.json" in [file["name"] for file in rows[0]["files"]]
@@ -209,7 +209,7 @@ def test_migagent_lifecycle_events_project_context_reset_and_retry_details(reaso
     assert retry["visible"] is True and "调用超时" in retry["text"] and "5 秒后" in retry["text"] and "第 2 / 3 次重试" in retry["text"]
 
 
-def test_review_evidence_reads_from_file_run_store_artifacts_only_for_matching_commit(tmp_path):
+def test_candidate_evidence_reads_from_file_run_store_artifacts_only_for_matching_commit(tmp_path):
     store, run_id, _ = create_run(tmp_path, job_id=7, phase="authoring", state="succeeded")
     expected = {"candidate_commit_oid": "a" * 40, "status": "ok", "not_covered": ["committed_call_reentry"]}
     store.save_artifact(run_id, "validation-01.json", expected)
@@ -218,28 +218,27 @@ def test_review_evidence_reads_from_file_run_store_artifacts_only_for_matching_c
     assert ConversationAudit(tmp_path).candidate_evidence(8, "a" * 40)["validation"] is None
 
 
-def test_session_projection_uses_migagent_checkpoint_summary_and_human_fallback(tmp_path):
+def test_session_projection_uses_migagent_checkpoint_summary_while_waiting(tmp_path):
     store = FileRunStore(tmp_path, event_projector=event_blocks)
-    run_id = "job-5-review-human"
+    run_id = "job-5-discovery-waiting"
     (tmp_path / run_id).mkdir(parents=True, exist_ok=True)
     store.save_checkpoint(
         run_id,
         {
             "version": 1,
             "run_id": run_id,
-            "state": "awaiting_human",
+            "state": "waiting",
             "started_at": "2026-11-06T12:00:00+00:00",
             "updated_at": "2026-11-06T12:00:01+00:00",
-            "request": {"prompt": "review", "cwd": str(tmp_path), "scene": "review", "metadata": {"job_id": 5}},
+            "request": {"prompt": "discovery", "cwd": str(tmp_path), "scene": "discovery", "metadata": {"job_id": 5}},
             "attempts": [],
-            "human_request": {"scene": "review", "revision": 1},
-            "waiting_reason": "awaiting reviewer decision",
+            "waiting_reason": "waiting for retry",
         },
     )
     rows = ConversationAudit(store).sessions([5])
     assert len(rows) == 1
-    assert rows[0]["provider"] == "human"
+    assert rows[0]["provider"] is None
     assert rows[0]["model"] is None
-    assert rows[0]["reason"] == "awaiting reviewer decision"
+    assert rows[0]["reason"] == "waiting for retry"
     assert rows[0]["usage"]["usage_status"] == "unavailable"
     assert rows[0]["usage"]["input_tokens"] == 0

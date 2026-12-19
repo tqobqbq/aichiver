@@ -4,7 +4,7 @@ from __future__ import annotations
 
 
 class RateLimitDeferred(RuntimeError):
-    """A top-level request was deferred by an exhausted throttle window."""
+    """A request must be rescheduled because of pacing or an exhausted quota."""
 
     def __init__(self, apex_hostname: str, retry_after_seconds: float, cost: int) -> None:
         self.apex_hostname = apex_hostname

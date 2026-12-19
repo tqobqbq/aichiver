@@ -15,6 +15,8 @@ from aichiver.db.enums import UrlKind
 
 from .results import CaptureRef
 
+HttpMethod = Literal["GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"]
+
 
 @dataclass(frozen=True, slots=True)
 class FetchRequest:
@@ -58,9 +60,10 @@ class FetchedResponse:
     HTTP captures retain Content-Encoding in body; framing such as chunked
     transfer coding is already removed. Use decoded_body() explicitly for
     parsing. Browser DOM and with_content() bodies have no content encoding.
+    challenge_provider names an identified full-page HTTP verification challenge.
     """
     requested_url: str
-    request_method: Literal["GET", "POST"]
+    request_method: HttpMethod
     request_body: bytes | None
     request_content_type: str | None
     body: bytes
@@ -75,6 +78,7 @@ class FetchedResponse:
     url_kind: UrlKind | None = None
     effective_mime_type: str | None = None
     skip_reason: str | None = None
+    challenge_provider: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -125,10 +129,11 @@ class FetchedResponse:
 class LearningPrediction:
     """One read-only page-model estimate, or an explicit unavailable result.
 
-    ``value`` is the calibrated relevance probability, ``percentile`` the share (0–1)
+    ``value`` is the probability of any direct relevance, ``percentile`` the share (0–1)
     of the aligned reference sample this page outranks, ``verify`` flags likely positives,
     ``acquisition`` scores active-learning utility (boundary Fisher + dual-view disagreement),
     and ``disagreement`` records |p_dense - p_sparse| for novelty wake-up.
+    ``strong`` and ``discovery`` are separate review probabilities, independent of admission policy.
     """
 
     value: float | None
@@ -136,6 +141,16 @@ class LearningPrediction:
     verify: bool = False
     acquisition: float = 0.0
     disagreement: float = 0.0
+    strong: float | None = None
+    discovery: float | None = None
+
+    @property
+    def weak(self) -> float | None:
+        return None if self.value is None or self.strong is None else self.value - self.strong
+
+    @property
+    def expected_value(self) -> float | None:
+        return None if self.value is None or self.strong is None else 0.4 * self.value + 0.6 * self.strong
 
     @classmethod
     def unavailable(cls) -> LearningPrediction:

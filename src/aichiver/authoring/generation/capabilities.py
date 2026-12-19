@@ -52,15 +52,28 @@ class DirectAuthoringCapabilities:
             self, "proxy_pool_json", _normalized_proxy_pool_json(self.proxy_pool_json)
         )
 
-    def environment(self, candidate: Path | None = None, evidence: Path | None = None,
-                    *, package_id: int | None = None) -> dict[str, str]:
-        """Return one turn's model-visible inputs; Discovery has no candidate."""
+    def environment(
+        self,
+        candidate: Path | None = None,
+        evidence: Path | None = None,
+        *,
+        package_id: int | None = None,
+        released_source: Path | None = None,
+        discovery_root: Path | None = None,
+        include_candidate_tool: bool | None = None,
+    ) -> dict[str, str]:
+        """Return one turn's model-visible inputs; Discovery omits candidate and candidate tool."""
 
+        with_candidate_tool = (
+            (candidate is not None or package_id is not None)
+            if include_candidate_tool is None
+            else include_candidate_tool
+        )
         sources = (
             *self.source_read_paths,
             self.proxy_tool_path,
-            self.candidate_tool_path,
             self.evidence_tool_path,
+            *((self.candidate_tool_path,) if with_candidate_tool else ()),
         )
         environment = {
             "AICHIVER_ARTIFACT_PACKFILE_ROOT": str(self.artifact_packfile_root),
@@ -68,7 +81,6 @@ class DirectAuthoringCapabilities:
             "AICHIVER_DATABASE_URL": self.application_dsn,
             SITE_AI_AUTHORING_PROXY_POOL_ENV: self.proxy_pool_json,
             SITE_AI_AUTHORING_PROXY_TOOL_ENV: str(self.proxy_tool_path),
-            SITE_AI_AUTHORING_CANDIDATE_TOOL_ENV: str(self.candidate_tool_path),
             SITE_AI_AUTHORING_EVIDENCE_TOOL_ENV: str(self.evidence_tool_path),
             "AICHIVER_SOURCE_PATHS_JSON": json.dumps(
                 [str(path) for path in sources],
@@ -87,10 +99,16 @@ class DirectAuthoringCapabilities:
             environment[SITE_AI_GLOBAL_NOTES_PATH_ENV] = str(candidate / GLOBAL_NOTES_FILENAME)
         if evidence is not None:
             environment["AICHIVER_EVIDENCE_DIR"] = str(evidence)
+        if discovery_root is not None:
+            environment["AICHIVER_DISCOVERY_ROOT"] = str(discovery_root)
+        if released_source is not None:
+            environment["AICHIVER_RELEASE_ROOT"] = str(released_source)
         if package_id is not None:
             environment["AICHIVER_TARGET_PACKAGE_ID"] = str(package_id)
-        if self.validation_settings_json is not None:
-            environment["AICHIVER_AUTHORING_VALIDATION_SETTINGS_JSON"] = self.validation_settings_json
+        if with_candidate_tool:
+            environment[SITE_AI_AUTHORING_CANDIDATE_TOOL_ENV] = str(self.candidate_tool_path)
+            if self.validation_settings_json is not None:
+                environment["AICHIVER_AUTHORING_VALIDATION_SETTINGS_JSON"] = self.validation_settings_json
         return environment
 
 

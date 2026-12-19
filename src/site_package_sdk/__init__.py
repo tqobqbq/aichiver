@@ -30,6 +30,7 @@ _EXPORTS: Final[dict[str, tuple[str, str | None]]] = {
     'RedirectLimitError': ('site_package_sdk.http', 'RedirectLimitError'),
     'FetchRequest': ('site_package_sdk.state', 'FetchRequest'),
     'FetchedResponse': ('site_package_sdk.state', 'FetchedResponse'),
+    'HttpResult': ('site_package_sdk.http', 'HttpResult'),
     'ContentDecodingError': ('aichiver.http_content_encoding', 'ContentDecodingError'),
     'FrontendActionResult': ('site_package_sdk.results', 'FrontendActionResult'),
     'HookChain': ('site_package_sdk.hooks', 'HookChain'),

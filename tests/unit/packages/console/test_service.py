@@ -5,7 +5,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from aichiver.authoring.execution_policy import default_execution_policy
 from aichiver.authoring.state import WorkflowConflict
 from aichiver.db.models import AuthoringWorkflow
 from aichiver.packages.console.queries import RowPage
@@ -53,25 +52,13 @@ def test_package_zero_reads_published_source_after_activation(tmp_path: Path, mo
     assert calls == [{"package_id": 0, "commit_oid": commit}]
 
 
-def test_jobs_page_uses_one_live_policy_and_keeps_query_pagination(monkeypatch) -> None:
+def test_jobs_page_shows_publication_and_keeps_query_pagination(monkeypatch) -> None:
     rows = [AuthoringWorkflow(
-        id=job_id, operation="reuse", state="awaiting_review", target_package_id=job_id,
+        id=job_id, operation="reuse", state="publishing", target_package_id=job_id,
         candidate_commit_oid="a" * 40, claim_epoch=1, runtime_error='{"type":"RuntimeError"}',
-        generation_scene="initial_generation", review_rounds=0, manual_review_required=False,
+        generation_scene="initial_generation",
         apex_bindings=[{"apex_domain_id": 7, "from_package_id": 0}],
     ) for job_id in (2, 1)]
-    policy = default_execution_policy()
-    reads, reviews = [], []
-
-    def execution_policy():
-        reads.append(policy)
-        return policy
-
-    def automatic_review(job, observed_policy):
-        assert observed_policy is policy
-        reviews.append(job.job_id)
-        return True
-
     def list_rows(db, *, before_id, limit, state=None, **filters):
         assert before_id == 3 and limit == 2
         return RowPage(rows=rows, has_more=True, next_id=1)
@@ -83,19 +70,18 @@ def test_jobs_page_uses_one_live_policy_and_keeps_query_pagination(monkeypatch) 
         return {7: "related.example"}
     monkeypatch.setattr("aichiver.packages.console.service.apex_hostnames", names)
     console = SiteAiConsoleService(layout=None, exports=None, workflow=SimpleNamespace(
-        execution_policy=execution_policy, automatic_review=automatic_review, resumable=lambda job: False,
+        resumable=lambda job: False,
     ))
     page = console.list_jobs(None, before_id=3, limit=2)
 
     assert isinstance(page, RowPage)
     assert page.has_more and page.next_id == 1
-    assert reads == [policy] and reviews == [2, 1]
     assert domain_reads == [(7, 7)]
     assert [row["job_id"] for row in page.rows] == [2, 1]
     for row in page.rows:
         assert "runtime_error" not in row
-        assert row["review_owner"] == "automatic"
-        assert row["allowed_actions"] == ["cancel"]
+        assert "review_owner" not in row
+        assert row["allowed_actions"] == []
         assert row["apex_bindings"] == [{
             "apex_domain_id": 7, "apex_hostname": "related.example", "from_package_id": 0,
         }]
@@ -109,5 +95,5 @@ def test_candidate_readers_share_the_exact_commit_and_package_gate(monkeypatch, 
     ))
     console = SiteAiConsoleService(layout=None, exports=None, workflow=None)
     options = {"relative_path": "router.py"} if entry == "candidate_file" else {}
-    with pytest.raises(WorkflowConflict, match="^candidate commit changed; reload the review$"):
+    with pytest.raises(WorkflowConflict, match="^candidate commit changed; reload the job$"):
         getattr(console, entry)(None, job_id=1, expected_commit_oid="a" * 40, offset=0, limit=4, **options)

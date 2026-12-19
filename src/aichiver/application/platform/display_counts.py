@@ -15,7 +15,7 @@ from time import monotonic
 from sqlalchemy import func, literal_column, select
 from sqlalchemy.orm import Session
 
-from aichiver.authoring.state import TERMINAL_JOB_STATES
+from aichiver.authoring.state import ACTIVE_JOB_STATES
 from aichiver.db.models import ApexDomain, AuthoringWorkflow, SiteAiPackage
 from aichiver.packages.routing import APEX_WAITING, PACKAGE_STATE
 from aichiver.time import unix_seconds
@@ -87,7 +87,7 @@ def compute_display_counts(db: Session) -> DisplayCounts:
             packages.c.modifying,
             packages.c.unavailable,
             _scalar_count(ApexDomain, APEX_WAITING),
-            _scalar_count(AuthoringWorkflow, AuthoringWorkflow.state.not_in(TERMINAL_JOB_STATES)),
+            _scalar_count(AuthoringWorkflow, AuthoringWorkflow.state.in_(ACTIVE_JOB_STATES)),
         ).select_from(packages)
     ).one()
     return DisplayCounts(

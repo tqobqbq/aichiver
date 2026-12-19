@@ -281,8 +281,9 @@ def test_manual_coordinator_retries_pending_requests_but_never_uncertain_posts(p
         periodic_runner=SimpleNamespace(run_next_due=no_background_work),
         workers=1, periodic_workers=1, idle_sleep_seconds=0.001, periodic_poll_seconds=0.01,
     )
+    wake = Event()
     coordinator = ResidentCoordinator(
-        pool, SimpleNamespace(reconcile=lambda: None, request_stop=lambda: None, wake=lambda: None),
+        pool, SimpleNamespace(reconcile=lambda: None, request_stop=wake.set, wake=wake.set, wait_for_work=wake.wait),
         background_crawl_enabled=False, runtime_failure_flush=lambda: None, runtime_failure_delay=lambda: None,
     )
     coordinator.start()

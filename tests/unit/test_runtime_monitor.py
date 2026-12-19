@@ -134,7 +134,7 @@ def test_v8_learning_and_lane_metrics_extracted_and_reported(tmp_path):
                                 "reference_pages": 2000,
                                 "reference_mode": "bootstrap",
                                 "sparse_active": True,
-                                "meta_model": "linear",
+                                "kind": "independent_logistic",
                             },
                             "sampling": {
                                 "state": "ready",
@@ -167,6 +167,6 @@ def test_v8_learning_and_lane_metrics_extracted_and_reported(tmp_path):
     write_latest_report(tmp_path, sample)
     report = (tmp_path / "LATEST.md").read_text()
     assert "| 执行 / 学习 / 标注 | ready / ready / ready |" in report
-    assert "bootstrap / 42 / 2000 / True / linear" in report
+    assert "bootstrap / 42 / 2000 / True / independent_logistic" in report
     assert "7|2 / 3|1" in report
     assert any("满载丢弃 3 页" in item for item in sample["observations"])

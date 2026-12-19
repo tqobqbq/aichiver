@@ -17,6 +17,10 @@ export const PageLabelForm = ({
   const discovery = hasEvidence ? override ?? defaultDiscovery : 'unknown';
 
   return <>
+    {hasEvidence ? <p className="muted">
+      Mark substantive coverage strong. A clear mention, title or link in a directory, tag list or recommendation counts as weak.
+      Exclude site-wide menus. [NAV] flags possible navigation and &lt;a&gt; marks links. Judge link value separately.
+    </p> : null}
     {!hasEvidence ? <p className="evidence-warning">
       {correction
         ? 'Current page evidence is incomplete. Refresh the capture before correcting.'

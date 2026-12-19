@@ -75,7 +75,15 @@ def test_environment_is_the_whole_model_visible_data_plane(tmp_path: Path) -> No
         for path in (
             *capabilities.source_read_paths,
             capabilities.proxy_tool_path,
+            capabilities.evidence_tool_path,
             capabilities.candidate_tool_path,
+        )
+    ]
+    assert json.loads(discovery["AICHIVER_SOURCE_PATHS_JSON"]) == [
+        str(path)
+        for path in (
+            *capabilities.source_read_paths,
+            capabilities.proxy_tool_path,
             capabilities.evidence_tool_path,
         )
     ]
@@ -86,6 +94,7 @@ def test_environment_is_the_whole_model_visible_data_plane(tmp_path: Path) -> No
     assert authoring[SITE_AI_AUTHORING_EVIDENCE_TOOL_ENV] == str(
         capabilities.evidence_tool_path
     )
+    assert SITE_AI_AUTHORING_CANDIDATE_TOOL_ENV not in discovery
     assert json.loads(authoring[SITE_AI_AUTHORING_PROXY_POOL_ENV]) == {"routes": []}
     assert authoring["AICHIVER_CANDIDATE_ROOT"] == str(candidate)
     assert authoring[SITE_AI_GLOBAL_NOTES_PATH_ENV] == str(candidate / "GLOBAL_NOTES.md")
@@ -93,8 +102,17 @@ def test_environment_is_the_whole_model_visible_data_plane(tmp_path: Path) -> No
     assert set(authoring) - set(discovery) == {
         "AICHIVER_CANDIDATE_ROOT",
         SITE_AI_GLOBAL_NOTES_PATH_ENV,
+        SITE_AI_AUTHORING_CANDIDATE_TOOL_ENV,
     }
-    assert all(discovery[name] == authoring[name] for name in discovery)
+    assert all(
+        discovery[name] == authoring[name]
+        for name in discovery
+        if name != "AICHIVER_SOURCE_PATHS_JSON"
+    )
+    # Review has no candidate root, but package_id keeps candidate_tool available for --api.
+    review = capabilities.environment(package_id=3)
+    assert review[SITE_AI_AUTHORING_CANDIDATE_TOOL_ENV] == str(capabilities.candidate_tool_path)
+    assert json.loads(review["AICHIVER_SOURCE_PATHS_JSON"])[-1] == str(capabilities.candidate_tool_path)
 
 
 def test_project_capabilities_have_one_startup_and_preflight_definition(

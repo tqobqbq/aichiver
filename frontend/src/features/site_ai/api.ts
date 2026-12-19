@@ -3,7 +3,6 @@ import { validateSiteAiBytePage, validateSiteAiFilePage } from './pages';
 import type { ListParams } from '@/shared/lib/recordList';
 import type {
   SiteAiAuthoringPolicy,
-  SiteAiCandidatePreview,
   SiteAiDeleteReceipt,
   SiteAiDiffPayload,
   SiteAiCandidateFilePayload,
@@ -16,7 +15,6 @@ import type {
   SiteAiPackagesPayload,
   SiteAiPackageFilePayload,
   SiteAiPackageFilesPayload,
-  SiteAiReviewAction,
   SiteAiStartJobRequest,
 } from './types';
 
@@ -31,9 +29,7 @@ export const siteAiKeys = {
     ['site-ai', 'packages', id, commitOid, 'files', path] as const,
   jobs: ['site-ai', 'jobs'] as const,
   jobLists: ['site-ai', 'jobs', 'list'] as const,
-  reviewJobs: ['site-ai', 'jobs', 'awaiting-review'] as const,
   job: (id: number | null) => ['site-ai', 'jobs', id] as const,
-  preview: (id: number, commit: string, epoch: number) => ['site-ai', 'jobs', id, 'preview', commit, epoch] as const,
   diff: (id: number | null, commitOid: string | null) =>
     ['site-ai', 'jobs', id, 'diff', commitOid] as const,
   candidateFiles: (id: number | null, commitOid: string | null) =>
@@ -62,12 +58,6 @@ export const siteAiApi = {
   jobs: (params: Partial<ListParams> & { state?: string; search_by?: string } = {}, signal?: AbortSignal) =>
     getJson<SiteAiJobsPayload>(`/api/site-ai/jobs${queryString({ ...params })}`, signal),
   job: (jobId: number) => getJson<SiteAiJobDetail>(`/api/site-ai/jobs/${jobId}`),
-  preview: (jobId: number, commit: string) =>
-    getJson<SiteAiCandidatePreview>(`/api/site-ai/jobs/${jobId}/candidate/preview${queryString({ candidate_commit_oid: commit })}`),
-  startPreview: (jobId: number, commit: string, epoch: number, revalidate = false) =>
-    postJson<SiteAiCandidatePreview>(`/api/site-ai/jobs/${jobId}/candidate/preview`, { candidate_commit_oid: commit, expected_review_epoch: epoch, revalidate }),
-  stopPreview: (jobId: number, commit: string) =>
-    deleteJson<SiteAiCandidatePreview>(`/api/site-ai/jobs/${jobId}/candidate/preview${queryString({ candidate_commit_oid: commit })}`),
   startJob: (payload: SiteAiStartJobRequest) =>
     postJson<SiteAiJobReceipt>('/api/site-ai/jobs', payload),
   jobDiff: (jobId: number, candidateCommitOid: string, offset = 0, limit = 65_536) =>
@@ -76,18 +66,6 @@ export const siteAiApi = {
     getJson<SiteAiCandidateFilesPayload>(`/api/site-ai/jobs/${jobId}/candidate/files${queryString({ candidate_commit_oid: candidateCommitOid, offset, limit })}`),
   candidateFile: (jobId: number, candidateCommitOid: string, path: string, offset = 0, limit = 65_536) =>
     getJson<SiteAiCandidateFilePayload>(`/api/site-ai/jobs/${jobId}/candidate/files/${path.split('/').map(encodeURIComponent).join('/')}${queryString({ candidate_commit_oid: candidateCommitOid, offset, limit })}`).then(validateSiteAiFilePage),
-  reviewJob: (
-    jobId: number,
-    action: SiteAiReviewAction,
-    expectedCommitOid: string,
-    expectedReviewEpoch: number,
-    instruction?: string,
-  ) => postJson<SiteAiJobReceipt>(`/api/site-ai/jobs/${jobId}/review`, {
-    action,
-    expected_candidate_commit_oid: expectedCommitOid,
-    expected_review_epoch: expectedReviewEpoch,
-    ...(instruction ? { instruction } : {}),
-  }),
   cancelJob: (jobId: number) =>
     postJson<SiteAiJobReceipt>(`/api/site-ai/jobs/${jobId}/cancel`),
   resumeJob: (jobId: number) =>

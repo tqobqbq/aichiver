@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from site_package_sdk import LearningPrediction
-
 from aichiver.db.models import GetUrl, GetUrlState
 from aichiver.fixed_point import normalize_url_score
 from aichiver.learning.topic.features import PageFeatureExtraction
+from site_package_sdk import LearningPrediction
 
 HIGH_TOPIC_THRESHOLD = 50
 
@@ -47,9 +46,11 @@ def _page_evidence(features: PageFeatureExtraction | None) -> dict[str, object] 
     if features is None:
         return None
     dom = features.dom
+    # Show the same link and navigation context as the labeler, within the existing preview limit.
+    text = features.label_text or features.readable_text
     return {
-        "readable_text": features.readable_text[:12_000],
-        "readable_text_truncated_for_review": len(features.readable_text) > 12_000,
+        "readable_text": text[:12_000],
+        "readable_text_truncated_for_review": len(text) > 12_000,
         "readable_char_count": features.readable_char_count,
         "token_count": features.token_count,
         "keyword_score": features.keyword_score,
@@ -78,6 +79,10 @@ def _page_prediction(prediction: LearningPrediction | None) -> dict[str, object]
         return None
     return {
         "value": prediction.value,
+        "strong": prediction.strong,
+        "weak": prediction.weak,
+        "discovery": prediction.discovery,
+        "expected_value": prediction.expected_value,
         "percentile": prediction.percentile,
         "verify": prediction.verify,
         "acquisition": prediction.acquisition,

@@ -26,7 +26,7 @@ export const page = (urlId: number, name = `page-${urlId}`): TopicReviewItem => 
       region_counts: { main: 2, navigation: 1 }, language: 'en',
     },
   },
-  page_model: { value: 0.62, percentile: 0.9, verify: true },
+  page_model: { value: 0.62, strong: 0.2, weak: 0.42, discovery: 0.8, expected_value: 0.368, percentile: 0.9, verify: true },
   current_projection: { score: 0.6, page_percentile: 0.9, best_parent_percentile: null, admission_propensity: 1 },
 });
 
@@ -40,7 +40,7 @@ export const detail = (item: TopicReviewItem, label: TopicLabelRecord | null = n
 });
 
 export const batchResult = (values: Partial<LLMBatchResult> = {}): LLMBatchResult => ({
-  persisted_count: 0, abstained_count: 0, human_label_kept_count: 0,
+  persisted_count: 0, abstained_count: 0, failed_count: 0, cancelled_count: 0, human_label_kept_count: 0,
   skipped_no_evidence_count: 0, skipped_input_limit_count: 0, skipped_evidence_changed_count: 0,
   next_cursor: null, ...values,
 });

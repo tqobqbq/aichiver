@@ -150,7 +150,7 @@ integration 489 项，真实 PostgreSQL 已启用。仅有 Starlette/httpx 与 A
 运行时覆盖默认的 integration 排除选项：
 
 ```bash
-rtk proxy .venv/bin/python -m pytest \
+.venv/bin/python -m pytest \
   -o 'addopts=-p no:nengo --strict-markers --import-mode=importlib' -q
 ```
 

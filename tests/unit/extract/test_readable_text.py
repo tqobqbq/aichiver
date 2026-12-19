@@ -18,7 +18,7 @@ def test_label_text_preserves_title_blocks_and_link_text_without_targets() -> No
     plain, label, signal = page_text_views(document)
     assert plain == readable_text_preview(document)
     assert signal == readability_signal(document)
-    assert label == 'Title: Topic directory\nTopic\nIntroductory text.\n<a> Related article </a>'
+    assert label == 'Title: Topic directory\nTopic\nIntroductory text.\n<a>Related article</a>'
     assert not any(value in label for value in ('private', 'secret', 'https://'))
 
 
@@ -28,8 +28,35 @@ def test_label_text_does_not_present_named_or_script_anchors_as_discovery_links(
         '<a href="javascript:run()">Action</a><a href="/article">Article</a>'
     )
     assert label.count('<a>') == 1
-    assert '<a> Article </a>' in label
+    assert '<a>Article</a>' in label
     assert 'Section heading' in label
+
+
+def test_label_text_includes_meta_description_img_alt_drops_empty_links_and_marks_nav() -> None:
+    document = (
+        '<html><head><title>Fan Site</title>'
+        '<meta name="description" content="Complete episode guide."></head>'
+        '<body><header><a href="/home">Home</a><a href="/spacer"><img src="x.gif"></a></header>'
+        '<nav><a href="/banner"><img src="b.gif" alt="Series Banner"></a></nav>'
+        '<main><article><header><h1>Episode 1</h1></header>'
+        '<p>Main review text. <img src="c.jpg" alt="Cover Art"></p>'
+        '<a href="/next">Next page</a></article></main>'
+        '<aside><a href="/other">Other links</a></aside>'
+        '<footer>Copyright</footer><nav></nav></body></html>'
+    )
+    _, label, _ = page_text_views(document)
+    assert label == (
+        "Title: Fan Site\n"
+        "Description: Complete episode guide.\n"
+        "[NAV]\n<a>Home</a>\n[/NAV]\n"
+        "[NAV]\n<a>Series Banner</a>\n[/NAV]\n"
+        "Episode 1\n"
+        "Main review text. Cover Art\n"
+        "<a>Next page</a>\n"
+        "[NAV]\n<a>Other links</a>\n[/NAV]\n"
+        "[NAV]\nCopyright\n[/NAV]"
+    )
+    assert "<a></a>" not in label and "<a> </a>" not in label
 
 
 def test_readable_text_preview_returns_plain_text_unchanged() -> None:

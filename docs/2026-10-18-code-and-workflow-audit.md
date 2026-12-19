@@ -166,7 +166,7 @@ G2 内部直接构造分离的 JSON 形状容器，比较仍区分 `True`、`1`�
 现有定向测试通过：
 
 ```bash
-rtk proxy python3 -m pytest \
+python3 -m pytest \
   tests/unit/extract/test_document_text.py \
   tests/unit/authoring/jobs/test_service.py \
   tests/contract/test_production_reachability.py
@@ -184,7 +184,7 @@ Template Tree 的 5 样本 contextual-keyed 探针由 15 次整页扫描减为 5
 
 | 验证范围 | 结果 |
 |---|---:|
-| `rtk proxy python3 -m pytest tests/unit tests/contract`，含 G2 冻结、外部 artifact 和文档合同 | 2,728 passed |
+| `python3 -m pytest tests/unit tests/contract`，含 G2 冻结、外部 artifact 和文档合同 | 2,728 passed |
 | 隔离 PostgreSQL：packages API | 52 passed |
 | 隔离 PostgreSQL：URL、stream 与 disabled/shadow/training 应用组装 | 30 passed |
 | 隔离 PostgreSQL：authoring、package frontend、人工审核、frontier 学习组合 | 31 passed |

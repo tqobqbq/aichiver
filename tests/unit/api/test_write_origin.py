@@ -128,14 +128,6 @@ def test_frontend_action_keeps_its_origin_error_detail(origin_app):
 @pytest.mark.parametrize("path,payload", [
     ("/api/site-ai/jobs", {"operation": "select", "apex_domain_id": 1, "target_package_id": 2}),
     ("/api/site-ai/jobs", {"operation": "repair", "apex_domain_id": 1}),
-    ("/api/site-ai/jobs/1/review", {
-        "action": "modify", "instruction": " \t\n ",
-        "expected_review_epoch": 1, "expected_candidate_commit_oid": "a" * 40,
-    }),
-    ("/api/site-ai/jobs/1/review", {
-        "action": "reject", "instruction": "unexpected",
-        "expected_review_epoch": 1, "expected_candidate_commit_oid": "a" * 40,
-    }),
 ])
 def test_job_request_shape_errors_are_422_before_business_actions(origin_app, path, payload):
     origin_app.dependency_overrides[db_session] = lambda: object()

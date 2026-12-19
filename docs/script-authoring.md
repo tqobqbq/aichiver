@@ -89,7 +89,7 @@ validation/prepare/admission 的 SDK 工作在入口任务中顺序执行，保�
 | 模块 | 用途 |
 |---|---|
 | `db` | `execute`、`scalar`、`scalars`；`transaction()` 将相关 SQL 组成一个阶段 |
-| `http`、`browser` | 获得 `FetchedResponse` |
+| `http`、`browser` | 发送请求，取得原始响应 `FetchedResponse` 或含处理结果的 `HttpResult` |
 | `archive` | `store(response, if_changed=...)`、`read`、`store_artifact(data)` 字节归档与 `read_artifact(artifact_id)` 离线读回 |
 | `urls`、`packages` | URL 提交、状态更新、fetch observation 和目标 package admission |
 | `learning` | page/link prediction 与 lineage；模型更新由宿主拥有 |
@@ -114,13 +114,66 @@ count = db.scalar(
 )
 ```
 
+### 在包内扩展 HTTP 响应处理
+
+`http.request(method, url, **kwargs)` 是宿主统一入口。已有 `FetchRequest` 时直接调用 `http.request(request)`。
+例如 `http.request(request, timeout=30, headers={"Accept": "application/json"})` 只覆盖这次调用的超时和同名请求头。
+`http.get` 和 `http.post` 是快捷方式。其他方法可选 HEAD、OPTIONS、PUT、PATCH、DELETE，供包内使用。
+只有 GET 和 POST 能写入平台归档。GET、HEAD 不带请求体。
+
+```python
+from site_package_sdk import http
+
+page = http.get(url, params={"page": 2}, timeout=20)
+search = http.post(url, json={"query": "example"}, headers={"Accept": "application/json"})
+form = http.post(url, data={"page": 3})
+info = http.request("HEAD", url, follow_redirects=False)
+```
+
+宿主用 HTTPX 构建和发送请求。查询参数用 `params`，请求体可用 `json`、`data`、`files` 或 `content`。
+跨进程传递可序列化的值，文件用 `files={"file": ("sample.txt", b"sample")}`。也支持 `body=bytes`、
+`content_type` 和 `timeout_seconds`。代理用 `proxy_route` 或 `proxy_url` 二选一。默认请求头包含
+`Aichiver/版本` 标识、接受的媒体类型、语言和压缩编码，包可覆盖同名字段。
+
+每次显式请求默认独立等待 3–15 秒，再按目标主域预约 PG 配额。首次和跨域请求也适用。
+`delay_seconds` 接受非负秒数或返回秒数的无参函数。覆盖延迟后仍执行 PG 限额检查。
+
+省略 `solver` 时只识别整页验证，不启动浏览器或自动重发。需要自定义检测与处理时，传入包内构造的
+`aisolver.Solver`。下面的规则在响应头标明索引版本时读取对应的 JSON。
+
+```python
+from urllib.parse import urljoin
+
+from aisolver import Solver
+from site_package_sdk import http
+
+def read_listing(url):
+    def has_index(reply):
+        return reply.status_code == 200 and reply.url == url and reply.headers.get("X-Index") == "v2"
+
+    def read_index(reply):
+        return http.request("GET", urljoin(reply.url, "/index.json")).response
+
+    solver = Solver({has_index: [read_index]}, max_rounds=1)
+    return http.get(url, solver=solver, delay_seconds=10)
+```
+
+异步入口从 `site_package_sdk.aio` 导入 `http`，对 `http.request` 使用 `await`。可传异步检测函数和执行函数。
+规则只在包进程内执行。执行函数按顺序尝试，返回 `None` 交给下一个动作，返回 `requests.Response` 交由
+`aisolver` 重新检测。额外请求也要走 SDK，以便共享 PG 配额和当前任务的 Cookie。
+
+`http.request` 始终返回 `HttpResult`。`http.get/post` 在省略 `solver` 时直接返回 `FetchedResponse`，传入时返回 `HttpResult`。
+`HttpResult.original` 是首个请求的 `FetchedResponse`，保留原始字节和 `challenge_provider`。
+`HttpResult.response` 是供包内处理的解压后 `requests.Response`，可能已经由规则替换。
+归档使用对应请求自己的 `original`。如果还要保存第二页，在动作内保留第二次调用的 `original`。
+禁止将解压或替换后的响应冒充首个请求的原始响应。
+
 ### 跨调用状态
 
 多账号凭据与 Cookie 使用 `site_package_sdk.auth`（协程使用 `site_package_sdk.aio.auth`）。
 账号由 `(apex_domain_id, account_id)` 标识；`account_id` 是脚本选择的 `0..32767` 整数，默认 0，与登录用户名无关。
 优先使用本次 request 的主域 ID；没有现成 ID 时先调用 `urls.resolve_apex(url)`，auth 不接受域名字符串或文本账号别名。
-`--api auth` 是账户标识、存储、登录回调和验证事务语义的来源；
-[quickstart](site-ai-authoring-quickstart.md#account-storage-and-login-example) 给出检查页面元素、登录并复核的组合示例。
+`--api auth` 说明账户标识、存储和验证事务语义。`--api auth.ensure_login` 提供回调合同和示例。
 平台只提供 SDK 与存储，账号管理界面和站点登录规则由 package 实现。
 
 常驻 Cell 中，模块级对象（常量、单例及其属性、`lru_cache`、类属性）在同一 Cell 的所有调用之间存活；它们不是宿主传入的，
@@ -213,12 +266,17 @@ Discovery / Authoring 的未处理异常将类型与原因摘要保存到任务 
 失败且尚未选择目标包的 Discovery 可在控制台点击“重新排队”，或调用
 `POST /api/site-ai/jobs/{job_id}/resume`，复用原任务重新进入 Discovery，无需候选工作区。
 重新排队清空上次结果说明；原会话事件仍保留。黑名单或已有另一未结束任务的主域拒绝重排。
-已进入 Authoring 的失败任务仍只允许从保留的恢复工作区续接；失败任务不会自行无限重试。
+已进入 Authoring 的失败任务可以显式重启。保留了可恢复工作区时继续原编辑，否则从候选版本或原版重新准备。
+重启时复核基线，提交后仍需通过验证和发布。取消或被新任务接管后无法恢复，历次失败记录仍可查。
 
 选包前可通过 `GET /api/domains/search?q=关键词&limit=20` 或 evidence tool 的
 `apexes --query 关键词 --limit 20` 搜索业务相关域名（字面子串、不区分大小写，最多 32 条）。
 返回当前 package 与状态、最新/未结束的域名建包任务及当前包的 writer；package 0 表示当前尚未绑定生成包，
-不代表没有在建任务。可复用包的 catalog 同时给出已绑定的主域名。
+仍可能存在在建任务。Discovery 先查目标主域、品牌和观察到的业务、API、媒体域名。宿主保存本轮目录快照，
+提示中不展开目录。命中包当前可用且发布版本仍匹配快照时，工具才返回可复用的 `source` 相对路径。
+同包首次出现时附 `snapshot_binding_count` 和最多八个 `snapshot_apexes`，加 `--detail` 展开全部关联域和任务处置。
+初始证据从最近 32 条 GET 中按成功正文、空响应、失败、状态及内容类型、入口路径选取至多五条。
+`captures --kind get --before-id ID` 严格向前翻页，GET 与 POST 分别查询。`--detail` 展开请求信息和错误全文。
 Discovery 输出 `action`、`package_id`、`apex_id` 和理由；`{"action":"wait","package_id":null,"apex_id":<id>,"reason":"..."}`
 把依赖原子写入当前任务的
 `wait_for_apex_id` 与 `waiting_dependency` 状态，不另建关系表、不占 LLM 名额、不抢占目标包。
@@ -409,15 +467,44 @@ async function action(name, payload = {}) {
 
 入口校验当前 revision，旧页面不能驱动新代码；package frontend 与 operator console 同源，只适合可信运维页面。
 
-## Authoring、Notes 与审核
+## 查阅源码和业务观察
+
+`python3 "$AICHIVER_SITE_AI_AUTHORING_EVIDENCE_TOOL"` 支持以下子命令。
+
+| 子命令 | 用法 |
+|---|---|
+| `source FILE` | Python 定义和行号。`--symbol Class.method` 定位方法，`--lines` 看原文件行，`--diff` 对比工作区和已发布基线。各视图支持 `--start` 和 `--limit`，长行回原文件核对 |
+| `sample --sql 'SELECT ...'` | 只读查询默认显示五行，适合按主键查样本、查分组计数。长值截短，完整结果用 psql 查看 |
+| `changes --sql 'SELECT ...'` | 已积累多次观察后，按实体比较连续两次实测值。默认分析 1,000 行，最多 10,000 行。`has_more` 表明还有未分析行 |
+
+首次生成用隔离 sandbox 检验受控样本和重入。历史工具提示仅在已有发布版的专用包复用或修复时，放在共同提示之后、任务 JSON 之前。
+同一绑定的扩展会按当前发布 OID 定位成功工作流。`release_workflow.later_get_sample` 从最近五条 GET 中选取完成时间晚于该工作流更新时间的 ID。
+这组线索不代表全部新增覆盖，空列表也不能排除新证据。
+
+例如业务表保存每次复查时，可按以下方式提供身份、真实观测时间、可选的版本键和本次要比较的字段。
+
+```sh
+python3 "$AICHIVER_SITE_AI_AUTHORING_EVIDENCE_TOOL" changes --sql '
+  SELECT item_id AS entity, checked_at AS observed_at, revision AS version,
+         price, body_hash
+  FROM item_checks ORDER BY item_id, checked_at'
+```
+
+使用稳定、非空的标量键，每个实体的观测时间必须严格递增。`pairs` 是可比较的相邻观测对数，`unchanged` 只看选中字段。
+字段的 `changed` 统计全部变化，`only` 统计只有该字段变化的次数。指定版本键后还会统计回到历史版本和所选字段全相同却换版的次数。
+这些计数只能提示复核，未选字段也可能解释版本切换。JSON 按数据库返回文本比较，长正文宜选内容摘要。
+若表只记录变更、覆盖旧值或只保留最新时间，就无法据此计算真实复查中的不变比例。没有可比较的观测对时返回 `insufficient_history`。
+
+## Authoring、Notes 与自动发布
 
 Authoring 使用正式数据库 SQL、原 packfile、只读源码/SDK/知识、可写 candidate 及真实网络能力。
-其直接 SQL 提交和外部效果可早于 package review；Reject 不撤销这些效果。已有 URL/Capture 是观察证据，不是完整站点范围清单。
+其直接 SQL 提交和外部效果可早于脚本发布。验证失败不会撤销这些效果。已有 URL/Capture 是观察证据，不是完整站点范围清单。
 先完成小而完整的路径，再按证据扩展；每次结构性修改运行 `python3 "$AICHIVER_SITE_AI_AUTHORING_CANDIDATE_TOOL"`。
 目标 package 由宿主通过 `AICHIVER_TARGET_PACKAGE_ID` 提供，不需另传参数。工具检查普通固定文件、
 frontend descriptor 与实际静态资源、非零 package 的 `SITE_NOTES.md`，不导入或执行包。
-Python 语法由 `--validate` 或提交后的实际导入路径检查，不递归编译所有 `.py`。
-`--api site lifecycle db` 可一次读取多个主题；函数查询同时给出直接相关的输入与返回类型。
+无参数或 `--check` 还按实际 SDK 签名绑定可静态识别的直接调用，错误附文件、行号和预期签名。
+回滚和快照验证共用此预检。动态展开、同名遮蔽、参数值与运行分支仍需实测，语法错误按实际导入路径报告。
+`--api site lifecycle db` 合并模块语义、签名和关联记录。按符号查询或加 `--detail` 查看细节。
 `--validate` 与提交验证共用报告，成功与失败均保留阶段、耗时、SDK 总计及 prepare/trial 各阶段计数，
 失败另有错误与包内 traceback。SQL 回滚生命周期检查不能证明真实提交后的持久性和调度重入；计数也不能证明业务覆盖。
 作者可用 shell/Python 自测解析、存储和幂等性，
@@ -429,17 +516,20 @@ activation 再逐项核对后绑定，API 展示的域名由当前主域表关�
 
 adapter/model/effort 来自每次调用前读取的已保存场景策略；repair turn 续接同一 provider session 时只收到场景说明、终止合同与包含当前验证反馈的
 TARGET CONTEXT。反馈是脱敏、限长后的错误类型和消息，脚本失败另附只含包内帧、路径相对候选根的 traceback（约 4 KB）。
-生成与独立审核共用主题、主域、操作、原始运行错误等任务事实。宿主在提交时将任务上下文、提交理由和本轮证据目录
+生成和提交证据共用主题、主域、操作、原始运行错误等任务事实。宿主在提交时将任务上下文、提交理由和本轮证据目录
 保存为 `submission-COMMIT.json`；证据目录是本轮会话目录的引用，不是另建的内容快照。
-审核按 job 与精确 commit 读取提交上下文和 `validation-NN.json`，服务重启后仍可恢复，不借用其他任务或实验轮次的证据。
+任务详情按 job 与精确 commit 读取提交上下文和 `validation-NN.json`，服务重启后仍可恢复，不借用其他任务或实验轮次的证据。
 宿主提供完整 UTF-8 工作文件 `$AICHIVER_GLOBAL_NOTES_PATH`，并管理共享 baseline 的审核和持久化。
 只写可跨站或同类站复用的经验；具体 URL、ID、selector、字段答案和本次过程留在候选或调用证据中。
 修改工作文件不授权未经审核的跨轮继承；只保留超出已有 prompt/docs 的经验，没有新经验时保持原文。
 正式 AUTO/MANUAL 与实验控制器各自的持久化规则见[运维指南](operator-console.md#authoring-policy-与-global_notes)。
-Notes 与 validation、package Accept/Reject、activation 独立；`GLOBAL_NOTES.md` 不进入 package source，不建立 notes manifest、hash 或版本表。
+Notes 与 validation 和 activation 独立，`GLOBAL_NOTES.md` 不进入 package source。
+只有工作副本变动时才在该 run 生成 `artifacts/global-notes-change.json`。其中保留提案前后原文、SHA-256、diff、可选的
+`evidence/global-notes.md` 反例证据引用和哈希，以及自动写入、待审、冲突、审批或写入失败时的共享版本和处置历史。
+人工待审队列仍在进程内，重启后可查存档。跨轮继承仍依赖轮末对整份笔记和证据的审核。
 
-Candidate 是 Git 外普通工作目录，源码及发布资源由宿主提交为 Git commit。验证与审核固定到 candidate OID；修改 OID 后需要新的验证/审核。
-Accept 后 `site_ai_packages.current_commit_oid` 在 activation transaction 中切换；Git ref 只保留可达性，Runtime 从精确 commit export 加载。
+Candidate 是 Git 外普通工作目录，源码及发布资源由宿主提交为 Git commit。验证和发布固定到 candidate OID，修改 OID 后需要重新验证。
+验证通过后自动发布， `site_ai_packages.current_commit_oid` 在 activation transaction 中切换；Git ref 只保留可达性，Runtime 从精确 commit export 加载。
 Package 0 首次修复发布前使用应用部署源码，随后可沿同一流程原位修复。共享同一 package ID 的 apex 一起升级；需要独立演进时使用新 package。
 
 当前入口示例见 [Package 0 router](../scripts/site_packages/0/router.py) 与 [lifecycle](../scripts/site_packages/0/lifecycle.py)。

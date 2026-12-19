@@ -175,6 +175,11 @@ textarea { min-height: 90px; padding: 9px; line-height: 1.45; resize: vertical; 
 .history-lookup { display: flex; align-items: end; gap: 8px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border-soft); }
 .history-lookup .field { flex: 1 1 auto; }
 .topic-review-layout { grid-template-columns: minmax(0, 1.25fr) minmax(340px, .75fr); align-items: start; }
+.topic-review-layout .section-title { flex-wrap: wrap; }
+.review-queue-controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.review-queue-controls:empty { display: none; }
+.review-queue-controls .review-order { flex: 1 1 10rem; }
+.review-queue-controls .review-item { flex: 3 1 16rem; text-overflow: ellipsis; }
 .blind-toggle { padding: 6px 8px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface-2); }
 .page-review-card > header, .term-candidate > header, .checkpoint-card > header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .page-review-card > header > div, .term-candidate > header > div { min-width: 0; }

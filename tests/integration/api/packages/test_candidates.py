@@ -202,7 +202,7 @@ def _committed_job(
         claim_epoch=1,
         base_commit=None,
     )
-    job.state = "awaiting_review"
+    job.state = "publishing"
     job.candidate_commit_oid = committed
     db.commit()
     return job, committed

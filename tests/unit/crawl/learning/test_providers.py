@@ -39,7 +39,7 @@ def test_provider_gets_only_extracted_text() -> None:
                        '<a href="https://private.example/secret">More topic articles</a>')
     payload = request.prompt_payload()
     assert set(payload) == {"text"}
-    assert "<a> More topic articles </a>" in payload["text"]
+    assert "<a>More topic articles</a>" in payload["text"]
     assert "private.example" not in payload["text"]
     assert request.skip_reason is None
 

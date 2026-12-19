@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""List bounded, graph-verified archive evidence for Site-AI authoring.
-
-This tool exposes the stable capture/artifact graph so each model turn does not
-need to rediscover the application's capture tables or packed-artifact locator.
-Source evidence is read-only. Export can copy one verified body's bytes to a
-scratch file without decoding or exposing the packfile layout to the caller.
-"""
+"""Bounded views of domain bindings, capture evidence, source and observed package data."""
 
 from __future__ import annotations
 
@@ -25,10 +19,11 @@ _SOURCE_ROOT = Path(__file__).resolve().parent.parent / "src"
 if str(_SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(_SOURCE_ROOT))
 
+from aichiver.application.domains.discovery import search_apexes
 from aichiver.archive.artifacts.local_backend import LocalArtifactStorage
 from aichiver.archive.replay import capture_lookup
-from aichiver.application.domains.discovery import search_apexes
-from aichiver.capture_identity import capture_finished_at
+from aichiver.authoring import inspection
+from aichiver.capture_identity import capture_finished_at, parse_capture_id_wire
 from aichiver.http_content_type import encode_response_content_type_identity
 from aichiver.integer_limits import SIGNED_INT32_MAX, SIGNED_INT32_MIN
 
@@ -54,35 +49,37 @@ def _integer_argument(minimum: int, maximum: int):
     return parse
 
 
-def _selection_payload(selection: capture_lookup.ReplaySelection) -> dict[str, object]:
+def _summary(text: str | None, detail: bool) -> str | None:
+    return text if detail or not text or len(text) <= 200 else text[:200] + "…"
+
+
+def _selection_payload(selection: capture_lookup.ReplaySelection, *, detail: bool = True) -> dict:
     """One verified request/response fact, including failed or bodyless attempts."""
     capture = selection.capture
     artifact = selection.artifact
-    payload: dict[str, object] = {
-        "capture": {
-            "kind": selection.kind,
-            "id": capture.id,
-            "captured_at_utc": f"{capture_finished_at(capture.id):%Y-%m-%dT%H:%M:%SZ}",
-            "http_status": capture.http_status,
-            "content_type": encode_response_content_type_identity(
-                selection.response_content_type, selection.response_content_encoding,
-            ),
-            "error_kind": capture.error_kind,
-            "error_message": capture.error_message,
-            "body_available": artifact is not None,
-        },
+    fact = {
+        "kind": selection.kind,
+        "id": capture.id,
+        "captured_at_utc": f"{capture_finished_at(capture.id):%Y-%m-%dT%H:%M:%SZ}",
+        "http_status": capture.http_status,
+        "content_type": encode_response_content_type_identity(
+            selection.response_content_type, selection.response_content_encoding,
+        ),
+        "body_available": artifact is not None,
+    }
+    if detail or capture.error_kind is not None:
+        fact.update(error_kind=capture.error_kind, error_message=_summary(capture.error_message, detail))
+    payload = {
+        "capture": fact,
         "url": selection.original_url,
-        "request": {
+        "artifact": None if artifact is None else {"id": artifact.id, "size": artifact.size_bytes},
+    }
+    if detail or selection.kind == "post" or capture.error_kind is not None:
+        payload["request"] = {
             "method": selection.kind.upper(),
             "content_type": selection.request_content_type,
-            "body_artifact_id": (
-                None if selection.request_artifact is None else selection.request_artifact.id
-            ),
-        },
-        "artifact": (
-            None if artifact is None else {"id": artifact.id, "size": artifact.size_bytes}
-        ),
-    }
+            "body_artifact_id": None if selection.request_artifact is None else selection.request_artifact.id,
+        }
     if capture.final_url_override is not None:
         payload["final_url"] = capture.final_url_override
     return payload
@@ -105,21 +102,23 @@ def _session(database_url: str) -> Iterator[Session]:
         engine.dispose()
 
 
-def _captures_payload(*, apex_domain_id: int, capture_kind: str, limit: int) -> dict[str, object]:
+def _captures_payload(
+    *, apex_domain_id: int, capture_kind: str, limit: int, before_id: int | None = None, detail: bool = False,
+) -> dict[str, object]:
     database_url, = _required_env(_DATABASE_ENV)
     kinds = ("get", "post") if capture_kind == "all" else (capture_kind,)
     with _session(database_url) as db:
         captures = [
-            _selection_payload(selection)
+            _selection_payload(selection, detail=detail)
             for kind in kinds
             for selection in capture_lookup.capture_selections(
                 db, capture_kind=kind, capture_ids=capture_lookup.domain_capture_ids(
                     db, capture_kind=kind, apex_domain_id=apex_domain_id,
-                    max_capture_id=None, limit=limit,
+                    max_capture_id=None if before_id is None else before_id - 1, limit=limit,
                 ),
             )
         ]
-    captures.sort(key=lambda item: item["capture"]["id"], reverse=True)  # type: ignore[index]
+    captures.sort(key=lambda item: item["capture"]["id"], reverse=True)
     return {
         "status": "ok",
         "apex_domain_id": apex_domain_id,
@@ -130,10 +129,37 @@ def _captures_payload(*, apex_domain_id: int, capture_kind: str, limit: int) -> 
     }
 
 
-def _apexes_payload(*, query: str, limit: int) -> dict[str, object]:
+def _add_discovery_sources(items: list[dict], root: Path, detail: bool) -> None:
+    """Match both package and revision. A release can change after the snapshot."""
+    index = json.loads((root / "catalog.json").read_bytes())
+    packages = {(p["package_id"], p["commit_oid"]): p for p in index["packages"]}
+    shown = set()
+    for item in items:
+        ident = item["package_id"]
+        package = packages.get((ident, item.pop("commit_oid")))
+        item["source"] = None
+        if not package or item["package_state"] != "ready" or not (root / package["source"]).is_dir():
+            continue
+        item["source"] = package["source"]
+        if ident not in shown:
+            shown.add(ident)
+            hosts = package["apex_hostnames"]
+            item["snapshot_apexes"] = hosts if detail else hosts[:8]
+            item["snapshot_binding_count"] = len(hosts)
+
+
+def _apexes_payload(*, query: str, limit: int, detail: bool = False) -> dict[str, object]:
     database_url, = _required_env(_DATABASE_ENV)
+    root = os.environ.get("AICHIVER_DISCOVERY_ROOT")
     with _session(database_url) as db:
-        return {"status": "ok", **search_apexes(db, query=query, limit=limit)}
+        result = search_apexes(db, query=query, limit=limit, include_revision=bool(root))
+    for item in result["items"]:
+        for job in (item["authoring_job"], item["package_writer"]):
+            if job:
+                job["resolution"] = _summary(job["resolution"], detail)
+    if root:
+        _add_discovery_sources(result["items"], Path(root), detail)
+    return {"status": "ok", **result}
 
 
 def _export_payload(*, capture_kind: str, capture_id: int, output: Path) -> dict[str, object]:
@@ -164,12 +190,14 @@ def _export_payload(*, capture_kind: str, capture_id: int, output: Path) -> dict
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="List bounded, read-only capture and request/response evidence."
+        description="Read domain bindings, capture and request/response evidence, package source and data."
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
-    apexes = subparsers.add_parser("apexes", help="Search domain names and see current/in-progress packages")
+    inspection.add_commands(subparsers)
+    apexes = subparsers.add_parser("apexes", help="Search domains, live jobs and matching Discovery sources")
     apexes.add_argument("--query", required=True, help="Case-insensitive literal substring of an apex hostname")
     apexes.add_argument("--limit", type=_integer_argument(1, _MAX_LIMIT), default=20)
+    apexes.add_argument("--detail", action="store_true", help="Include full resolutions and snapshot bindings")
     captures = subparsers.add_parser(
         "captures",
         help="List recent graph-verified captures for one apex domain",
@@ -178,7 +206,7 @@ def _parser() -> argparse.ArgumentParser:
         "--apex-domain-id",
         required=True,
         type=_integer_argument(SIGNED_INT32_MIN, SIGNED_INT32_MAX),
-        help="Apex id from the target catalog",
+        help="Apex id from the task or apexes search",
     )
     captures.add_argument(
         "--kind",
@@ -192,6 +220,9 @@ def _parser() -> argparse.ArgumentParser:
         default=8,
         help=f"Newest rows per capture family (1..{_MAX_LIMIT})",
     )
+    captures.add_argument("--before-id", type=parse_capture_id_wire,
+                          help="Only IDs below this capture ID. Page GET and POST separately.")
+    captures.add_argument("--detail", action="store_true", help="Include GET request metadata and full errors")
     export = subparsers.add_parser(
         "export", help="Copy retained Capture bytes; failed captures may have partial or absent bodies",
     )
@@ -210,9 +241,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "export":
             payload = _export_payload(capture_kind=args.kind, capture_id=args.capture_id, output=args.output)
         elif args.command == "apexes":
-            payload = _apexes_payload(query=args.query, limit=args.limit)
+            payload = _apexes_payload(query=args.query, limit=args.limit, detail=args.detail)
+        elif args.command == "captures":
+            payload = _captures_payload(
+                apex_domain_id=args.apex_domain_id, capture_kind=args.kind, limit=args.limit,
+                before_id=args.before_id, detail=args.detail,
+            )
         else:
-            payload = _captures_payload(apex_domain_id=args.apex_domain_id, capture_kind=args.kind, limit=args.limit)
+            payload = inspection.inspect_evidence(args)
     except Exception as exc:
         payload = {"status": "error", "error_type": type(exc).__name__, "message": str(exc)[:2_000]}
         returncode = 1

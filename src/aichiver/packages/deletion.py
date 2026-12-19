@@ -4,7 +4,7 @@ from __future__ import annotations
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 from aichiver.db.models import ApexDomain, CrawlPlan, LlmConversation, LlmConversationMessage, AuthoringWorkflow, SiteAiPackage
-from aichiver.authoring.state import UNFINISHED_JOB_STATES, WorkflowConflict, WorkflowNotFound
+from aichiver.authoring.state import ACTIVE_JOB_STATES, WorkflowConflict, WorkflowNotFound
 
 
 def delete_package_facts(db: Session, package_id: int) -> tuple[int, ...]:
@@ -39,7 +39,7 @@ def delete_package_facts(db: Session, package_id: int) -> tuple[int, ...]:
         select(AuthoringWorkflow.id)
         .where(
             AuthoringWorkflow.target_package_id == package_id,
-            AuthoringWorkflow.state.in_(UNFINISHED_JOB_STATES),
+            AuthoringWorkflow.state.in_(ACTIVE_JOB_STATES),
         )
         .limit(1)
     )

@@ -2,22 +2,31 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 
 import pytest
-from migagent import RunMetrics
-from sqlalchemy import select
-
-from aichiver.authoring.execution_policy import Scene, default_execution_policy
 from aichiver.authoring.execution_jobs import LlmJobRepository
-from aichiver.db.enums import LlmJobPhase
-from aichiver.authoring.llm import LLMError
 from aichiver.authoring.generation.terminal import DiscoveryEnvelope
+from aichiver.authoring.llm import LLMError
 from aichiver.authoring.state import (
-    OP_CREATE, OP_REPAIR, OP_SELECT, STATE_AWAITING_REVIEW, STATE_FAILED, STATE_QUEUED, JobSnapshot,
+    OP_CREATE,
+    OP_REPAIR,
+    OP_SELECT,
+    STATE_PUBLISHING,
+    STATE_FAILED,
+    STATE_QUEUED,
+    JobSnapshot,
 )
 from aichiver.authoring.store import AuthoringJobRepository
-from aichiver.db.models import ApexBlacklistEntry, ApexDomain, AuthoringWorkflow, SiteAiPackage
+from aichiver.db.enums import LlmJobPhase
+from aichiver.db.models import (
+    ApexBlacklistEntry,
+    ApexDomain,
+    AuthoringWorkflow,
+    SiteAiPackage,
+)
+from sqlalchemy import select
+
+from migagent import RunMetrics
 
 
 def _drop_site_notes(workflow, monkeypatch, *, times):
@@ -43,7 +52,7 @@ def test_a_submission_without_site_notes_returns_to_the_same_session(workflow, m
     assert second.validation_feedback.error_type == "SubmissionError"
     assert "SITE_NOTES.md" in second.validation_feedback.message
     assert len(workflow.runtime.validations) == 1
-    assert workflow.job(job.job_id).state == STATE_AWAITING_REVIEW
+    assert workflow.job(job.job_id).state == STATE_PUBLISHING
 
 
 def test_the_same_failure_twice_fails_the_job_and_keeps_its_workspace(workflow, monkeypatch):
@@ -55,7 +64,9 @@ def test_the_same_failure_twice_fails_the_job_and_keeps_its_workspace(workflow, 
     assert "SITE_NOTES.md" in failed.resolution
     assert not workflow.runtime.validations
     assert workflow.workspaces.recovery_available(job.job_id)
-    assert workflow.service.resume_failed(job.job_id).state == STATE_QUEUED
+    task = workflow.service.engine.resume(f"job-{job.job_id}")
+    assert task.id == f"job-{job.job_id}" and task.state == "queued"
+    assert workflow.job(job.job_id).state == STATE_QUEUED
 
 
 def test_an_exhausted_turn_keeps_its_workspace_for_an_explicit_retry(workflow, monkeypatch):
@@ -63,6 +74,7 @@ def test_an_exhausted_turn_keeps_its_workspace_for_an_explicit_retry(workflow, m
         (request.workspace / "progress.txt").write_text("kept")
         raise LLMError(
             "codex turn timed out",
+            retryable=True,
             metrics=RunMetrics(adapter="codex", model="m", effort="high", elapsed_seconds=1.0, timed_out=True),
         )
 
@@ -125,23 +137,21 @@ def test_submitted_apex_bindings_are_planned_from_current_routing(workflow):
         {"apex_domain_id": 2, "from_package_id": 0},
         {"apex_domain_id": new_id, "from_package_id": 0},
     ], key=lambda entry: entry["apex_domain_id"])
-    assert planned.moves_apexes and planned.state == STATE_AWAITING_REVIEW
+    assert planned.state == STATE_PUBLISHING
 
 
-def test_moving_an_apex_from_another_package_needs_a_human_even_with_llm_review(workflow):
+def test_moving_an_apex_from_another_package_publishes_automatically(workflow):
     _apexes(workflow)
-    policy = default_execution_policy()
-    policy.configuration.scenes[Scene.REVIEW.value].profiles = ["default"]
-    workflow.service.execution_policy = lambda: policy
-    reviews = []
-    workflow.generator.review = lambda job, **kwargs: reviews.append(job) or SimpleNamespace(
-        action="accept", reason="fine")
-
     workflow.generator.bind_apexes = ("api-host.net",)
     job = workflow.begin()
     workflow.service.run_once(job.job_id)
-    assert workflow.job(job.job_id).state == STATE_AWAITING_REVIEW
-    assert reviews == []
+    assert workflow.job(job.job_id).state == STATE_PUBLISHING
+    with workflow.sessions() as db:
+        assert db.get(ApexDomain, 3).site_ai_package_id == 7
+    workflow.reconcile()
+    assert workflow.job(job.job_id).state == "succeeded"
+    with workflow.sessions() as db:
+        assert db.get(ApexDomain, 3).site_ai_package_id == 1
 
 
 @pytest.mark.parametrize(("hostname", "problem"), [
@@ -172,7 +182,7 @@ def test_package_repairs_cannot_bind_additional_apexes(workflow):
 def _job(job_id, operation, *, runtime_error=None, candidate=None, package=None):
     return JobSnapshot(
         job_id=job_id, apex_domain_id=1, target_package_id=package, operation=operation, state=STATE_QUEUED,
-        review_instruction=None, candidate_commit_oid=candidate, claim_epoch=0, runtime_error=runtime_error,
+        instruction=None, candidate_commit_oid=candidate, claim_epoch=0, runtime_error=runtime_error,
     )
 
 
@@ -213,8 +223,9 @@ def test_repeat_automatic_repairs_yield_priority_to_new_authoring_and_keep_recen
         for idx in (1, 2):
             db.add(AuthoringWorkflow(
                 id=idx, conversation_id=idx, apex_domain_id=1, target_package_id=9,
-                operation=OP_REPAIR, state=STATE_SUCCEEDED,
+                operation=OP_REPAIR, state=STATE_SUCCEEDED, candidate_commit_oid="b" * 40,
                 runtime_error=json.dumps({
+                    "revision": "a" * 40,
                     "entry": "router", "function": "process_url",
                     "url": f"https://example.test/page/{idx}",
                     "type": "AssertionError", "message": f"missing entries {idx}",
@@ -256,12 +267,13 @@ def test_repeat_automatic_repairs_yield_priority_to_new_authoring_and_keep_recen
     repeat_ctx = load_task_context(workflow.sessions, "topic", repeat_job)
     assert [r["workflow_id"] for r in repeat_ctx["recent_runtime_repairs"]] == [2, 1]
     assert repeat_ctx["recent_runtime_repairs"][0]["message"] == "missing entries 2"
+    assert repeat_ctx["recent_runtime_repairs"][0]["failed_revision"] == "a" * 12
+    assert repeat_ctx["recent_runtime_repairs"][0]["published_revision"] == "b" * 12
     first_ctx = load_task_context(workflow.sessions, "topic", first_job)
     assert "recent_runtime_repairs" not in first_ctx
 
 
 def test_repeat_automatic_repair_cooldown_yields_slot_and_releases_when_due(workflow, monkeypatch):
-    import time
 
     clock = [1000.0]
     monkeypatch.setattr("aichiver.authoring.jobs.time.monotonic", lambda: clock[0])
@@ -294,7 +306,7 @@ def test_repeat_automatic_repair_cooldown_yields_slot_and_releases_when_due(work
     # Immediate reconcile: pkg 1 repeat repair is deferred by 60s cooldown, pkg 2 launches immediately
     service.reconcile()
     assert dispatched == [202]
-    assert 201 in service._deferred_repairs
+    assert 201 in service._deferred
 
     # Still cooling at +30s
     clock[0] += 30.0
@@ -305,14 +317,13 @@ def test_repeat_automatic_repair_cooldown_yields_slot_and_releases_when_due(work
     clock[0] += 31.0
     service.reconcile()
     assert dispatched == [202, 201]
-    assert 201 not in service._deferred_repairs
+    assert 201 not in service._deferred
 
 
 @pytest.mark.parametrize(("state", "blocked"), [(STATE_QUEUED, False), ("generating", True)])
 def test_only_an_unstarted_discovery_of_the_bound_apex_yields_to_the_binding(workflow, state, blocked):
-    from sqlalchemy import update
-
     from aichiver.db.models import AuthoringWorkflow
+    from sqlalchemy import update
 
     _apexes(workflow)
     with workflow.sessions() as db:
@@ -328,3 +339,35 @@ def test_only_an_unstarted_discovery_of_the_bound_apex_yields_to_the_binding(wor
         assert workflow.job(job.job_id).apex_bindings == [
             {"apex_domain_id": 2, "from_package_id": 0},
         ]
+
+
+def test_same_binding_get_sample_uses_actual_release_and_filters_older_captures(workflow, monkeypatch):
+    from dataclasses import replace
+    from datetime import datetime, timedelta
+
+    from aichiver.archive.replay import capture_lookup
+    from aichiver.authoring.generation.workflow_inputs import load_task_context
+    from aichiver.authoring.state import OP_CHANGE, OP_REUSE
+    from aichiver.capture_identity import capture_id_seed
+
+    previous = workflow.begin(repair=True)
+    workflow.service.run_once(previous.job_id)
+    workflow.service.run_once(previous.job_id)
+    published = workflow.job(previous.job_id)
+    assert published.state == "succeeded"
+    stamp = workflow.service.engine.get(f"job-{published.job_id}").updated_at
+    cutoff = datetime.fromisoformat(stamp)
+    captures = [capture_id_seed(cutoff + timedelta(seconds=i), 100).capture_id for i in (3, 0, -3)]
+    monkeypatch.setattr(capture_lookup, "domain_capture_ids", lambda db, **kwargs: captures)
+
+    active = replace(published, job_id=published.job_id + 1, operation=OP_CHANGE, candidate_commit_oid=None)
+    context = load_task_context(workflow.sessions, "subject", active)
+    assert context["same_binding"] and context["release_workflow"] == {
+        "workflow_id": previous.job_id, "updated_at": stamp, "later_get_sample": captures[:1],
+    }
+    cross = load_task_context(workflow.sessions, "subject", replace(active, operation=OP_REUSE))
+    assert not cross["same_binding"] and "later_get_sample" not in cross["release_workflow"]
+    with workflow.sessions() as db:
+        db.get(SiteAiPackage, 1).current_commit_oid = "d" * 40
+        db.commit()
+    assert "release_workflow" not in load_task_context(workflow.sessions, "subject", active)

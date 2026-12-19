@@ -1,4 +1,4 @@
-"""Strict topic-learning policy: dual-view page model, frontier tiers, adaptive labeling, recrawl.
+"""Strict topic-learning policy: page regressions, frontier tiers, adaptive labeling, recrawl.
 
 Parsing never fills in missing or malformed production values.
 """
@@ -36,12 +36,11 @@ class ModelPolicy:
     weight_variance_total: Annotated[StrictFloat, Field(gt=0.0, le=100.0)]
     reservoir_size: Annotated[StrictInt, Field(ge=16, le=20_000)] = 2000
     refit_every: Annotated[StrictInt, Field(ge=1, le=500)] = 25
-    lgbm_min_labels: Annotated[StrictInt, Field(ge=50, le=50_000)] = 200
 
 
 @dataclass(frozen=True, slots=True, config=_POLICY)
 class FrontierPolicy:
-    """The source page's calibrated value and reference percentile (0–1) decide admission and tiers of its links.
+    """The source page's direct probability and reference percentile (0–1) decide admission and tiers of its links.
 
     A page at or above ``trust_value`` is trusted: its links come first, and
     each page they lead to passes its own links once. A page at or above

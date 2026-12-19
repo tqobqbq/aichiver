@@ -12,7 +12,7 @@ from aichiver.packages.layout import PackageLayout
 from aichiver.packages.source.contracts import PackageReleaseError, RuntimeSnapshot
 from aichiver.packages.source.exports import CommitExportStore
 
-# Package 0 starts from deployment source until its first reviewed publication.
+# Package 0 starts from deployment source until its first validated publication.
 PACKAGE_ZERO_REVISION = "deployment"
 
 

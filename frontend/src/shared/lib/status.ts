@@ -19,7 +19,6 @@ const STATUS_TONES: Record<string, StatusTone> = {
   modifying: 'info',
   shadow: 'info',
   training: 'info',
-  awaiting_review: 'warn',
   awaiting_human: 'warn',
   waiting_dependency: 'warn',
   waiting: 'warn',

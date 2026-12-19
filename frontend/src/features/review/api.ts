@@ -22,8 +22,8 @@ export const reviewKeys = {
 };
 
 export const reviewApi = {
-  topicQueue: (cursor?: string | null, limit = 25) =>
-    getJson<TopicReviewQueuePayload>(`/api/topic-review/queue${queryString({ cursor, limit })}`),
+  topicQueue: (cursor?: string | null, limit = 25, predictions = false) =>
+    getJson<TopicReviewQueuePayload>(`/api/topic-review/queue${queryString({ cursor, limit, predictions: predictions ? 1 : null })}`),
   currentLabel: (urlId: number) =>
     getJson<TopicCurrentLabelPayload>(`/api/topic-review/labels/${urlId}`),
   topicLabel: (payload: PageLabelPayload) =>

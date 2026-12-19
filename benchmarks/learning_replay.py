@@ -73,6 +73,9 @@ def run(code: Path, background_path: Path, output_path: Path, *, learn_terms: bo
     version = pm.CHECKPOINT_VERSION
     if version >= 4:
         from aichiver.crawl.learning.runtime import prediction_from_score
+    if version >= 5:
+        from aichiver.learning.page_targets import PageTargets
+        from aichiver.learning.topic.sections import section_features
     pages = load_pages()
     with gzip.open(background_path, "rt") as source:
         background_rows = list(map(json.loads, source))
@@ -104,6 +107,10 @@ def run(code: Path, background_path: Path, output_path: Path, *, learn_terms: bo
         else:
             scalars = [f.scalar_features() for f in features]
             sparse = [pm.fast_sparse_hash(f.readable_text, confirmed_terms=vocab.confirmed_dictionary) for f in features]
+    sections = [
+        {"sections": section_features(f.label_text or f.readable_text, vocab)} if version >= 5 else {}
+        for f in features
+    ]
     dim = encoder.dimension
     del encoder
     offset = len(background)
@@ -141,6 +148,8 @@ def run(code: Path, background_path: Path, output_path: Path, *, learn_terms: bo
                 current = matcher.snapshot()
                 f = features[j]
                 updated = extract_vocabulary_page_features("<article><p>" + escape(texts[j]) + "</p></article>", current)
+                if version >= 5:
+                    return updated.scalar_features(), sparse[j]
                 return updated.scalar_features(), pm.fast_sparse_hash(f.readable_text, confirmed_terms=current.confirmed_dictionary)
 
             train = [i for i in train_order if pages[i].fold != fold and features[offset + i].has_sufficient_label_evidence]
@@ -157,7 +166,7 @@ def run(code: Path, background_path: Path, output_path: Path, *, learn_terms: bo
                     if version == 3:
                         model.observe_unlabeled(embed[j], sparse[j])
                     else:
-                        model.observe_unlabeled(embed[j], sparse[j], scalars=scalars[j])
+                        model.observe_unlabeled(embed[j], sparse[j], scalars=scalars[j], **sections[j])
             budgets = {0: "0", 50: "50", 200: "200", 400: "400", len(train): "all"}
             for n in range(len(train) + 1):
                 if n in budgets:
@@ -171,7 +180,7 @@ def run(code: Path, background_path: Path, output_path: Path, *, learn_terms: bo
                             scores = asdict(model.score(raw[j]))
                         else:
                             sc, sp_vec = lexical_views(j)
-                            score = model.score(embed[j], sc, sparse_vec=sp_vec)
+                            score = model.score(embed[j], sc, sparse_vec=sp_vec, **sections[j])
                             scores = asdict(score)
                             if version >= 4:
                                 prediction = prediction_from_score(score)
@@ -197,8 +206,9 @@ def run(code: Path, background_path: Path, output_path: Path, *, learn_terms: bo
                     if version == 3:
                         model.observe_unlabeled(embed[j], sp_vec)
                     else:
-                        model.observe_unlabeled(embed[j], sp_vec, scalars=sc)
-                    model.update(embed[j], sc, p.y, arm, sparse_vec=sp_vec, apex_key=host_id[p.apex])
+                        model.observe_unlabeled(embed[j], sp_vec, scalars=sc, **sections[j])
+                    target = PageTargets(p.y, None, None) if version >= 5 else p.y
+                    model.update(embed[j], sc, target, arm, sparse_vec=sp_vec, apex_key=host_id[p.apex], **sections[j])
                     if matcher is not None:
                         matcher.observe_background(features[j].readable_text, apex_key=host_id[p.apex])
                         matcher.observe_term_label(features[j].readable_text, "strong" if p.y else "irrelevant",

@@ -61,7 +61,7 @@ Generator 使用正式应用 DSN 和完整 SQL、原始 packfile、普通 candid
 `--prepare` 本身不重置数据库、不迁移 schema、不抓取种子，也不调用模型。
 
 ```bash
-rtk proxy env AICHIVER_APP_ORIGIN=http://localhost:8000 \
+env AICHIVER_APP_ORIGIN=http://localhost:8000 \
   python3 -m local_experiments.site_ai.pixiv.run_round \
   --prepare --round-id example-round \
   --external-root /absolute/experiment-root \
@@ -76,7 +76,7 @@ rtk proxy env AICHIVER_APP_ORIGIN=http://localhost:8000 \
 在终端一启动本轮唯一应用 owner：
 
 ```bash
-rtk proxy python3 -m local_experiments.site_ai.serve_round \
+python3 -m local_experiments.site_ai.serve_round \
   /absolute/experiment-root/example-round/round-config.json \
   --host :: --port 8000
 ```
@@ -87,7 +87,7 @@ rtk proxy python3 -m local_experiments.site_ai.serve_round \
 在终端二通过 Operator HTTP 提交并查询本轮：
 
 ```bash
-rtk proxy env AICHIVER_APP_ORIGIN=http://localhost:8000 \
+env AICHIVER_APP_ORIGIN=http://localhost:8000 \
   python3 -m local_experiments.site_ai.pixiv.run_round \
   --round-id example-round --external-root /absolute/experiment-root \
   --poll-seconds 3000
@@ -109,7 +109,7 @@ queued → generating ⇄ validating → awaiting_review → publishing → succ
 `awaiting_review` 表示候选已提交审核，不表示已接受或上线。完成实验评价和人工决定后，才运行明确的接受命令：
 
 ```bash
-rtk proxy env AICHIVER_APP_ORIGIN=http://localhost:8000 \
+env AICHIVER_APP_ORIGIN=http://localhost:8000 \
   python3 -m local_experiments.site_ai.pixiv.activate_round \
   --round-id example-round --external-root /absolute/experiment-root \
   --accept-candidate --max-publication-seconds 300 --poll-seconds 1
@@ -131,7 +131,7 @@ MANUAL 只提供独立文本 diff 和人工 approve/reject。两者都不依赖 
 审核后的完整笔记写回源码共享文件，作为下一轮 baseline；原始最终笔记、差异、删除记录与审核依据独立归档。原始草稿不能未经审核直接继承。
 
 ```bash
-rtk proxy python3 -m local_experiments.site_ai.global_notes_controller \
+python3 -m local_experiments.site_ai.global_notes_controller \
   prepare local_experiments/site_ai/pixiv/rounds/example-round \
   --workspace /absolute/controller-workspace
 ```
@@ -140,7 +140,7 @@ rtk proxy python3 -m local_experiments.site_ai.global_notes_controller \
 `decisions.md`。确认结果后应用下一轮 baseline：
 
 ```bash
-rtk proxy python3 -m local_experiments.site_ai.global_notes_controller \
+python3 -m local_experiments.site_ai.global_notes_controller \
   apply /absolute/controller-workspace/global-notes.md
 ```
 
@@ -162,7 +162,7 @@ rtk proxy python3 -m local_experiments.site_ai.global_notes_controller \
 当前回归入口：
 
 ```bash
-rtk proxy python3 -m pytest \
+python3 -m pytest \
   tests/unit/authoring tests/unit/infra/process local_experiments/site_ai
 ```
 

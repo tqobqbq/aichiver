@@ -23,7 +23,7 @@ from aichiver.packages.frontend.storage import FrontendReleaseStorage
 from aichiver.packages.source.exports import CommitExportStore
 from aichiver.packages.source.repository import PackageRepository
 from aichiver.packages.source.workspaces import CandidateWorkspaceStore
-from aichiver.packages.contracts import PackageDraining, ValidationReport
+from aichiver.packages.contracts import PackageCallFailed, PackageDraining, ValidationReport
 from aichiver.authoring.generation.terminal import ControlEnvelope, DiscoveryEnvelope
 from aichiver.authoring.jobs import WorkflowService
 from aichiver.authoring.store import AuthoringJobRepository
@@ -68,7 +68,7 @@ class Runtime:
         self.validations.append(snapshot)
         if self.validation_failures:
             self.validation_failures -= 1
-            raise ValueError("candidate trial needs repair")
+            raise PackageCallFailed("ValueError", "candidate trial needs repair")
         return ValidationReport(0.01, {"db.execute": 1})
 
     def prepare(self, snapshot, *, before_commit=None, deadline_monotonic=None):
@@ -78,7 +78,7 @@ class Runtime:
                 text("INSERT INTO lifecycle_effects (value) VALUES ('prepared')")
             )
             if self.prepare_failure:
-                raise ValueError("prepare failed")
+                raise PackageCallFailed("ValueError", "prepare failed")
             if before_commit is not None:
                 before_commit(db)
             db.commit()
@@ -113,9 +113,6 @@ class Generator:
 
     def cancel(self, job_id):
         pass
-
-    def active_run_id(self):
-        return None
 
     def record_validation(self, commit_oid, outcome, *, run_id=None):
         del run_id
@@ -220,11 +217,11 @@ def workflow(tmp_path, monkeypatch):
         with sessions() as db:
             return AuthoringJobRepository(db).get_job(job_id)
 
-    def wait_for_workers():
+    def wait_for_workers(timeout=5):
         with service._running_lock:
             threads = tuple(service._threads)
         for thread in threads:
-            thread.join(timeout=5)
+            thread.join(timeout=timeout)
             assert not thread.is_alive(), "authoring worker did not finish"
 
     def reconcile():

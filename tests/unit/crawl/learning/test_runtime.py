@@ -1,22 +1,24 @@
 from __future__ import annotations
 
-from dataclasses import replace
 import json
-from threading import Event, Thread
 import time
+from dataclasses import replace
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 
-from site_package_sdk import LearningPrediction
-
-from aichiver.crawl.learning.runtime import CoordinatorLearningRuntime, build_coordinator_learning_runtime
+from aichiver.crawl.learning.runtime import (
+    CoordinatorLearningRuntime,
+    build_coordinator_learning_runtime,
+)
 from aichiver.db.enums import LabelArm
 from aichiver.learning.page_model import ModelParameters, PageModel
 from aichiver.learning.policy import load_topic_learning_policy
 from aichiver.learning.reference import ReferenceSample
+from site_package_sdk import LearningPrediction
 from tests.helpers.crawl import extract_page_features
 
 POLICY = load_topic_learning_policy()
@@ -35,6 +37,7 @@ PAGE = extract_page_features(
 
 class _Encoder:
     dimension = 5
+    fingerprint = "test"
 
     def encode(self, text: str) -> np.ndarray:
         seed = sum(map(ord, text)) % 997
@@ -82,7 +85,7 @@ def test_prediction_ranks_a_page_from_the_first_one(tmp_path) -> None:
 
 def test_labels_checkpoint_on_schedule_and_close_saves_the_rest(tmp_path) -> None:
     keyword_matcher = MagicMock()
-    keyword_matcher.snapshot.return_value.confirmed_dictionary = ()
+    keyword_matcher.base_snapshot.return_value = None
     runtime = _runtime(tmp_path, every=2, keyword_matcher=keyword_matcher)
     path = tmp_path / "page-model.npz"
     runtime.record_page_label(PAGE, "weak", LabelArm.VALUE, propensity=1.0, apex_key=1)
@@ -203,3 +206,33 @@ def test_builder_disables_learning_without_matching_encoder(tmp_path, monkeypatc
     assert not runtime.enabled
     assert runtime.policy == POLICY
     assert type(runtime.failure).__name__ == ("FileNotFoundError" if missing == "encoder" else "PolicyError")
+
+
+def test_direct_drives_verification_and_acquisition_while_strength_and_discovery_are_review_only() -> None:
+    from aichiver.crawl.learning.runtime import prediction_from_score
+    from aichiver.learning.page_model import PageScore
+
+    score = PageScore(0.49, 0.995, fisher_info=0.15, disagreement=0.35, strong=0.2, discovery=0.99)
+    pred = prediction_from_score(score)
+    assert pred.value == 0.49 and pred.verify is False
+    assert pred.acquisition == pytest.approx(0.40 * 0.15 + 0.35 * 0.35 + 0.25 * 0.7)
+    assert pred.weak == pytest.approx(0.29)
+    assert pred.expected_value == pytest.approx(0.316)
+    assert prediction_from_score(replace(score, discovery=0, strong=0.01)).acquisition == pred.acquisition
+    assert prediction_from_score(replace(score, p=0.5, discovery=0)).verify is True
+
+
+def test_discovery_only_feedback_survives_restart_without_a_direct_vote(tmp_path) -> None:
+    runtime = _runtime(tmp_path, every=1)
+    before = runtime.predict_page(PAGE)
+    runtime.record_page_label(PAGE, "abstain", LabelArm.MANUAL, discovery="unknown")
+    assert not runtime.checkpoint_path.exists()
+    runtime.record_page_label(PAGE, "abstain", LabelArm.MANUAL, discovery="useful", capture_id=3)
+    assert runtime.convergence_metrics()[0] == 0
+    restored = PageModel.load(runtime.checkpoint_path, _Encoder.dimension, PARAMETERS, ARMS, reference=REFERENCE)
+    prediction = _runtime(tmp_path, model=restored).predict_page(PAGE)
+    assert prediction.discovery > before.discovery
+    assert prediction.value == before.value
+    assert prediction.acquisition == before.acquisition
+    assert prediction.percentile == before.percentile
+    assert restored.status()["target_counts"] == {"direct": 0, "strong_given_direct": 0, "discovery": 1}

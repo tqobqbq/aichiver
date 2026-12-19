@@ -12,7 +12,6 @@ from aichiver.db.models import (
     FullDomain,
     GetUrl,
     GetUrlState,
-    AuthoringWorkflow,
     SiteAiPackage,
 )
 from aichiver.url_identity import path_digest
@@ -115,12 +114,10 @@ def test_display_counts_track_only_unfinished_jobs_when_terminal_jobs_are_retain
         (LlmState.QUEUED, True),
         (LlmState.GENERATING, True),
         (LlmState.VALIDATING, True),
-        (LlmState.AWAITING_REVIEW, True),
         (LlmState.PUBLISHING, True),
         (LlmState.SUCCEEDED, False),
         (LlmState.FAILED, False),
         (LlmState.CANCELLED, False),
-        (LlmState.REJECTED, False),
     )
     with Session(postgres_database_engine) as db:
         db.add(SiteAiPackage(id=0))
@@ -153,4 +150,4 @@ def test_display_counts_track_only_unfinished_jobs_when_terminal_jobs_are_retain
                 compute_display_counts(db).unfinished_job_count == unfinished_count
             ), state
 
-        assert compute_display_counts(db).package_total == 10
+        assert compute_display_counts(db).package_total == len(states) + 1

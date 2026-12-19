@@ -1,4 +1,4 @@
-"""Host turn request, result, errors and capability context passed around migagent."""
+"""Host exceptions and per-invocation capabilities for migagent."""
 
 from __future__ import annotations
 
@@ -7,8 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event
 
-from migagent import UPSTREAM_RETRYABLE, RunMetrics, SessionRef
-from pydantic import BaseModel
+from migagent import RunMetrics
 
 
 class AuthoringProcessCancelled(RuntimeError):
@@ -19,34 +18,17 @@ class AuthoringProcessCancelled(RuntimeError):
         self.metrics = metrics
 
 
-@dataclass(frozen=True, slots=True)
-class LLMResult:
-    value: BaseModel
-    metrics: RunMetrics | None
-    continuation: str | None = None
-    run_id: str | None = None
-    session_ref: SessionRef | None = None
-
-
 class LLMError(RuntimeError):
     def __init__(
         self,
         message: str,
         *,
         metrics: RunMetrics | None = None,
-        retryable: bool | None = None,
+        retryable: bool = False,
     ) -> None:
         super().__init__(message)
         self.metrics = metrics
-        self._retryable = retryable
-
-    @property
-    def retryable(self) -> bool:
-        if self._retryable is not None:
-            return self._retryable
-        return self.timed_out or (
-            self.metrics is not None and self.metrics.failure_category in UPSTREAM_RETRYABLE
-        )
+        self.retryable = retryable
 
     @property
     def timed_out(self) -> bool:

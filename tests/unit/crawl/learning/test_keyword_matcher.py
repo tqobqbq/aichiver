@@ -15,6 +15,7 @@ def _profile() -> TopicProfile:
         canonical_name="River Archive", aliases=("River",), transliterations=(),
         negative_terms=("casino",), seed_urls=(TopicSeedUrl("https://river.test/"),),
         approved_terms=("flood plain",),
+        description="Hydrology and river basin archive.",
     )
 
 
@@ -45,8 +46,10 @@ def test_review_pin_veto_and_clear_publish_current_state(tmp_path):
     assert not runtime.snapshot().match("Watershed").has_positive
     runtime.review("Watershed", "pin")
     assert runtime.snapshot().approved_terms == ("flood plain", "watershed")
+    assert runtime.snapshot().description == "Hydrology and river basin archive."
     assert runtime.snapshot().match("Watershed").has_positive
     assert runtime.base_snapshot().approved_terms == ("flood plain",)
+    assert runtime.base_snapshot().description == "Hydrology and river basin archive."
     runtime.review("watershed", "veto")
     assert runtime.snapshot() == runtime.base_snapshot()
     assert runtime.candidates()["items"][0]["status"] == "veto"

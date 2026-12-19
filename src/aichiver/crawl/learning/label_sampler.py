@@ -1,4 +1,4 @@
-"""Budgeted active labeling with a random calibration arm and a positive-prediction audit."""
+"""Budgeted active labeling with random exploration and a positive-prediction audit."""
 
 from __future__ import annotations
 
@@ -85,7 +85,7 @@ def _pending_priority(item: _Pending) -> tuple[int, float]:
 
 
 class _PendingQueue:
-    """Bounded priority queue protecting RANDOM calibration slots over FIFO drops."""
+    """Bounded priority queue protecting random exploration slots under backpressure."""
 
     def __init__(self, maxsize: int) -> None:
         self._maxsize = maxsize
@@ -214,14 +214,8 @@ class LabelSampler:
         with self._dispatch:
             if self._stopping:
                 return
-            high_signal = extraction.keyword_score > 0.0 or (
-                prediction.available and (
-                    (prediction.percentile or 0.0) >= _HIGH_WARM_PERCENTILE
-                    or (prediction.value or 0.0) >= _HIGH_WARM_VALUE
-                )
-            )
             arm, propensity, warm_broad = self._choose_with_strata(
-                prediction, apex_id=apex_id, high_signal=high_signal,
+                prediction, apex_id=apex_id, keyword_score=extraction.keyword_score,
             )
             if arm is None:
                 return
@@ -258,7 +252,7 @@ class LabelSampler:
         *,
         apex_id: int | None = None,
     ) -> tuple[LabelArm | None, float]:
-        arm, propensity, _ = self._choose_with_strata(prediction, apex_id=apex_id, high_signal=False)
+        arm, propensity, _ = self._choose_with_strata(prediction, apex_id=apex_id)
         return arm, propensity
 
     def _choose_with_strata(
@@ -266,7 +260,7 @@ class LabelSampler:
         prediction: LearningPrediction,
         *,
         apex_id: int | None = None,
-        high_signal: bool = False,
+        keyword_score: float = 0.0,
     ) -> tuple[LabelArm | None, float, bool]:
         policy = self.policy
         eff_rate = self.current_rate()
@@ -297,6 +291,11 @@ class LabelSampler:
                     if apex_id is None or apex_warm < _MAX_WARM_PER_APEX:
                         return LabelArm.WARM, 1.0 - random_share, False
                 else:
+                    high_signal = (
+                        keyword_score > 0.0
+                        or (prediction.percentile or 0.0) >= _HIGH_WARM_PERCENTILE
+                        or prediction.value >= _HIGH_WARM_VALUE
+                    )
                     broad_cap = policy.warm_labels // 2
                     broad_used = self._warm_broad_selected + self._warm_broad_pending
                     high_used = warm_total - broad_used
@@ -376,6 +375,7 @@ class LabelSampler:
         with self._dispatch:
             self._active += 1
         outcome, persisted = "failed", False
+        discovery = None
         try:
             if reason := self._skip_reason(pending):
                 outcome = reason
@@ -394,18 +394,23 @@ class LabelSampler:
                 )
             persisted = row is not None
             outcome = decision.label.value if persisted else "not_persisted"
+            discovery = decision.discovery.value if persisted else None
+        except AuthoringProcessCancelled:
+            outcome = "shutdown" if self._stopping else "cancelled"
         except Exception as exc:  # noqa: BLE001
             # Refusal, stale capture and provider failure never mean irrelevant.
-            if not (self._stopping and isinstance(exc, (AuthoringProcessCancelled, PageLabelProviderClosed))):
+            if self._stopping and isinstance(exc, PageLabelProviderClosed):
+                outcome = "shutdown"
+            else:
                 self._failed("label", exc)
                 _LOG.exception("automatic page label unavailable")
         finally:
-            self._finish(pending, outcome, persisted=persisted)
+            self._finish(pending, outcome, persisted=persisted, discovery=discovery)
             with self._dispatch:
                 self._active -= 1
                 self._dispatch.notify_all()
 
-    def _finish(self, pending: _Pending, outcome: str, *, persisted: bool) -> None:
+    def _finish(self, pending: _Pending, outcome: str, *, persisted: bool, discovery: str | None = None) -> None:
         with self._lock:
             self._counts[f"outcome_{outcome}"] += 1
             if pending.arm is LabelArm.WARM:
@@ -417,7 +422,7 @@ class LabelSampler:
                     if pending.apex_id is not None:
                         self._apex_warm_counts[pending.apex_id] += 1
                     self._flush()
-        self._log(pending, outcome)
+        self._log(pending, outcome, discovery)
 
     def _skip_reason(self, pending: _Pending) -> str | None:
         latest = select(func.max(GetCapture.id)).where(GetCapture.url_id == pending.url_id).scalar_subquery()
@@ -437,14 +442,15 @@ class LabelSampler:
             return "stale"
         return "human_label_current" if current else None
 
-    def _log(self, pending: _Pending, outcome: str) -> None:
+    def _log(self, pending: _Pending, outcome: str, discovery: str | None) -> None:
         prediction = pending.prediction
         try:
             self.learning.append_log("label-decisions.jsonl", {
                 "url_id": pending.url_id, "capture_id": pending.capture_id, "arm": pending.arm.name.lower(),
                 "propensity": pending.propensity, "value": prediction.value,
+                "strong": prediction.strong, "discovery": prediction.discovery,
                 "percentile": prediction.percentile, "acquisition": prediction.acquisition,
-                "disagreement": prediction.disagreement, "outcome": outcome,
+                "disagreement": prediction.disagreement, "outcome": outcome, "discovery_outcome": discovery,
             })
         except Exception:  # noqa: BLE001
             _LOG.exception("label decision log failed")

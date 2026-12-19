@@ -37,11 +37,9 @@ export interface OperatorPayload {
         labels: number;
         reference_pages: number;
         reference_mode?: string;
-        keyword_weight: number;
-        calib_shift?: number;
+        target_counts: { direct: number; strong_given_direct: number; discovery: number };
         delta_w?: number;
         sparse_active?: boolean;
-        meta_model?: string;
         census: LabelCensusBlock[];
       } | null;
       sampling?: {

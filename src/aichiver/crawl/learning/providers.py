@@ -20,7 +20,7 @@ from aichiver.learning.topic.features import PageFeatureExtraction
 
 
 PAGE_LABEL_DECISION_SCHEMA_VERSION = "page-label-decision-v2"
-PAGE_LABEL_PROMPT_VERSION = "page-label-rubric-v5"
+PAGE_LABEL_PROMPT_VERSION = "page-label-rubric-v7"
 
 
 class PageLabelChoice(str, Enum):

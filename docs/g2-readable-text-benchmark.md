@@ -15,7 +15,7 @@ The report stores each page once in `dataset.inputs[page_id]`, with its original
 Run from the repository root so the module entry point can import `benchmarks`.
 
 ```bash
-rtk proxy python3 -m scripts.benchmark_g2_readable_text \
+python3 -m scripts.benchmark_g2_readable_text \
   --dragnet-root .artifacts/codec-benchmark/dragnet_data \
   --split both --limit 100 --seed 0 --reward-probe-limit 12 \
   --output .artifacts/g2-benchmark/readable-text-report.json

@@ -135,8 +135,8 @@ describe('cursor load more', () => {
 });
 
 it('keeps state labels visible alongside the shared status colors', () => {
-  render(<><StatusBadge status="awaiting_review" /><StatusBadge status="disabled" /><StatusBadge status="unknown_state" /></>);
-  expect(screen.getByText('awaiting review')).toHaveClass('badge', 'warn');
+  render(<><StatusBadge status="waiting_dependency" /><StatusBadge status="disabled" /><StatusBadge status="unknown_state" /></>);
+  expect(screen.getByText('waiting dependency')).toHaveClass('badge', 'warn');
   expect(screen.getByText('disabled')).toHaveClass('badge', 'neutral');
   expect(screen.getByText('unknown state')).toHaveClass('badge', 'neutral');
 });

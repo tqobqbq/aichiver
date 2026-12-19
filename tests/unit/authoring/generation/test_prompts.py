@@ -4,25 +4,28 @@ from __future__ import annotations
 
 import inspect
 import json
-from pathlib import Path
 import re
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from migagent import AgentRequest
 
 import site_package_sdk as sdk
-from site_package_sdk import aio
-from migagent import AgentRequest
 from aichiver.authoring.generation.capabilities import DirectAuthoringCapabilities
 from aichiver.authoring.generation.prompts import (
     PROMPT_SECTIONS,
+    authoring_request,
     platform_schema_policy,
     terminal_policy,
-    authoring_request,
 )
-from aichiver.authoring.generation.terminal import ControlEnvelope, RuntimeRepairEnvelope
 from aichiver.authoring.generation.target_catalog import discovery_request
+from aichiver.authoring.generation.terminal import (
+    ControlEnvelope,
+    RuntimeRepairEnvelope,
+)
 from aichiver.authoring.sdk_reference import sdk_reference
+from site_package_sdk import aio
 
 ROOT = Path(__file__).resolve().parents[4]
 QUICKSTART = ROOT / "docs" / "site-ai-authoring-quickstart.md"
@@ -38,7 +41,7 @@ def _prompts(**options) -> AgentRequest:
         "target_package_id": 9, "operation": "create",
     }
     for name in tuple(options):
-        if name not in {"validation_summary", "allow_resume", "sections", "scene"}:
+        if name not in {"validation_summary", "allow_resume", "allow_answer", "sections", "scene"}:
             context[name] = options.pop(name)
     return authoring_request(cwd=ROOT, **{
         "design_principles": PRINCIPLES, "task_context": context, **options,
@@ -48,24 +51,129 @@ def _prompts(**options) -> AgentRequest:
 def test_generated_package_turns_layer_system_sections_and_stage_prompt() -> None:
     req = _prompts()
     sys_text = req.system_prompt or ""
-    order = [sys_text.index(PROMPT_SECTIONS[name]) for name in (
-        "role", "clean_room", "tools", "package",
-    )]
+    order = [
+        sys_text.index(PROMPT_SECTIONS["clean_room"]),
+        sys_text.index(PRINCIPLES),
+        sys_text.index(platform_schema_policy()),
+        sys_text.index(PROMPT_SECTIONS["tools"]),
+        sys_text.index(PROMPT_SECTIONS["role"]),
+        sys_text.index(PROMPT_SECTIONS["package"]),
+    ]
     assert order == sorted(order)
     assert sys_text.count(PRINCIPLES) == 1
-    assert sys_text.index(PRINCIPLES) < sys_text.index(platform_schema_policy())
     assert PROMPT_SECTIONS["package_zero"] not in sys_text
     assert req.prompt.rsplit(_CONTEXT, 1)[1].startswith("{")
     assert PRINCIPLES not in req.prompt and PROMPT_SECTIONS["tools"] not in req.prompt
-    for scene in ("validation_repair", "review_revision", "activation_repair", "runtime_diagnosis"):
+    for scene in ("validation_repair", "activation_repair", "runtime_diagnosis"):
         assert PROMPT_SECTIONS[scene] not in sys_text
         assert PROMPT_SECTIONS[scene] not in req.prompt
 
 
+def test_authoring_and_repair_prompts_include_one_http_guide_and_the_full_help_command():
+    guide = inspect.getdoc(sdk.http)
+    for token in ("http.get(", "http.post(", "http.request(", "FetchedResponse", "HttpResult",
+                  "3–15 s", "delay_seconds", "PG quota", "solver=None", "aisolver.Solver"):
+        assert token in guide
+    for turn in (
+        _prompts(), _prompts(operation="reuse"),
+        _prompts(operation="repair", allow_answer=True),
+        _prompts(operation="repair", allow_resume=True),
+        _prompts(operation="repair", validation_summary={"error": "trial failed"}),
+        _prompts(operation="repair", scene="activation_repair", instruction="prepare failed"),
+        _prompts(operation="repair", target_package_id=0, allow_resume=True),
+    ):
+        assert turn.system_prompt.count(guide) == 1
+        assert 'python3 "$AICHIVER_SITE_AI_AUTHORING_CANDIDATE_TOOL" --api http --detail' in turn.system_prompt
+        assert guide not in turn.prompt
+
+
+def test_history_tool_hint_follows_shared_prefix_only_for_released_package_work():
+    release = {"current_commit_oid": "abc", "operation": "repair"}
+    reuse = _prompts(operation="reuse", current_commit_oid="abc")
+    create = _prompts()
+    assert create.system_prompt == reuse.system_prompt
+    assert reuse.prompt.startswith(create.prompt.partition(_CONTEXT)[0])
+    for turn in (reuse, _prompts(**release, allow_resume=True), _prompts(**release)):
+        assert "changes --help" not in turn.system_prompt
+        prefix, context = turn.prompt.split(_CONTEXT)
+        assert "changes --help" in prefix and json.loads(context)["current_commit_oid"] == "abc"
+    for turn in (
+        create, _prompts(operation="reuse"), _prompts(**release, target_package_id=0),
+        _prompts(**release, validation_summary={"error": "trial failed"}),
+        _prompts(**release, instruction="activation", scene="activation_repair"),
+        _prompts(**release, instruction="question", allow_answer=True),
+    ):
+        assert "changes --help" not in turn.system_prompt + turn.prompt
+    assert "changes --help" not in QUICKSTART.read_text()
+
+
+def test_cross_scene_system_prompts_share_maximal_prefix_for_caching() -> None:
+
+    real_principles = (ROOT / "scripts/site_packages/knowledge/script-design-principles.md").read_text(encoding="utf-8")
+    discovery = discovery_request(
+        SimpleNamespace(apex_domain_id=7, instruction=None, resolution=None),
+        "example.test",
+        subject_term="subject",
+        design_principles=real_principles,
+        package_ids=[],
+        cwd=ROOT,
+    )
+    p0 = authoring_request(
+        cwd=ROOT, design_principles=real_principles,
+        task_context={"apex_domain": "example.test", "apex_domain_id": 7, "target_package_id": 0, "operation": "repair"},
+        allow_resume=True,
+    )
+    create = authoring_request(
+        cwd=ROOT, design_principles=real_principles,
+        task_context={"apex_domain": "example.test", "apex_domain_id": 7, "target_package_id": 9, "operation": "create"},
+    )
+    repair = authoring_request(
+        cwd=ROOT, design_principles=real_principles,
+        task_context={"apex_domain": "example.test", "apex_domain_id": 7, "target_package_id": 9, "operation": "repair"},
+        allow_resume=True,
+    )
+    sys_discovery = discovery.system_prompt or ""
+    assert "changes --help" not in sys_discovery + discovery.prompt
+    sys_p0 = p0.system_prompt or ""
+    sys_create = create.system_prompt or ""
+    sys_repair = repair.system_prompt or ""
+
+    # Level 0: ALL scenes start with CLEAN_ROOM + Principles Intro/Section 1.
+    sec1_cut = real_principles.index("\n## 2.")
+    level0 = (
+        f"{PROMPT_SECTIONS['clean_room']}\n\n"
+        f"SCRIPT DESIGN PRINCIPLES (operator-maintained, authoritative):\n{real_principles[:sec1_cut].rstrip()}"
+    )
+    for text in (sys_discovery, sys_p0, sys_create, sys_repair):
+        assert text.startswith(level0)
+
+    # Level 1: Review + Package 0 + Create + Repair share CLEAN_ROOM + FULL PRINCIPLES + PLATFORM_SCHEMA.
+    level1 = (
+        f"{PROMPT_SECTIONS['clean_room']}\n\n"
+        f"SCRIPT DESIGN PRINCIPLES (operator-maintained, authoritative):\n{real_principles.rstrip()}\n\n"
+        f"{platform_schema_policy()}"
+    )
+    for text in (sys_p0, sys_create, sys_repair):
+        assert text.startswith(level1)
+
+    # Level 2: Package 0 + Create + Repair additionally share TOOLS.
+    level2 = f"{level1}\n\n{PROMPT_SECTIONS['tools']}"
+    for text in (sys_p0, sys_create, sys_repair):
+        assert text.startswith(level2)
+
+    # Level 3: Create + Repair additionally share ROLE, diverging only at the final package section.
+    level3 = f"{level2}\n\n{PROMPT_SECTIONS['role']}"
+    assert sys_create.startswith(level3) and sys_repair.startswith(level3)
+
+    # Inside TOOLS, candidate_tool comes after evidence_tool and proxy_tool.
+    tools = PROMPT_SECTIONS["tools"]
+    assert tools.index("AICHIVER_SITE_AI_AUTHORING_EVIDENCE_TOOL") < tools.index("AICHIVER_SITE_AI_AUTHORING_CANDIDATE_TOOL")
+    assert tools.index("AICHIVER_SITE_AI_AUTHORING_PROXY_TOOL") < tools.index("AICHIVER_SITE_AI_AUTHORING_CANDIDATE_TOOL")
+
+
 @pytest.mark.parametrize(("options", "scene"), [
     ({"validation_summary": {"type": "ValueError", "message": "m"}}, "validation_repair"),
-    ({"review_instruction": "Keep the captions."}, "review_revision"),
-    ({"review_instruction": "prepare() failed on production", "scene": "activation_repair"}, "activation_repair"),
+    ({"instruction": "prepare() failed on production", "scene": "activation_repair"}, "activation_repair"),
     ({"runtime_error": {"type": "KeyError"}, "allow_resume": True}, "runtime_diagnosis"),
 ])
 def test_stage_prompt_carries_only_its_scene_terminal_and_context(options, scene) -> None:
@@ -90,15 +198,33 @@ def test_terminal_policy_names_exactly_the_schema_actions() -> None:
 
 @pytest.mark.parametrize(("operation", "binds"), [("create", True), ("reuse", True), ("repair", False)])
 def test_only_creation_and_reuse_may_bind_apexes(operation: str, binds: bool) -> None:
-    assert ("bind_apexes is always empty" in _prompts(operation=operation).prompt) is not binds
+    req = _prompts(operation=operation)
+    assert ("bind_apexes is always empty" in req.prompt) is not binds
+    if operation == "repair":
+        assert PROMPT_SECTIONS["package_repair"] in (req.system_prompt or "")
+        assert PROMPT_SECTIONS["package"] not in (req.system_prompt or "")
+    else:
+        assert PROMPT_SECTIONS["package"] in (req.system_prompt or "")
+        assert PROMPT_SECTIONS["package_repair"] not in (req.system_prompt or "")
+
+
+def test_repair_turns_share_identical_system_prompt_for_session_resumption() -> None:
+    diagnosis = _prompts(operation="repair", runtime_error={"type": "KeyError"}, allow_resume=True)
+    validation = _prompts(operation="repair", validation_summary={"type": "ValueError", "message": "m"})
+    review = _prompts(operation="repair", instruction="Keep existing parser.")
+    assert diagnosis.system_prompt == validation.system_prompt == review.system_prompt
+    assert PROMPT_SECTIONS["package_repair"] in (diagnosis.system_prompt or "")
+    assert "--init-ui" not in (diagnosis.system_prompt or "")
+    assert "bind_apexes" not in (diagnosis.system_prompt or "")
 
 
 def test_package_zero_repair_keeps_its_shared_scope() -> None:
     req = _prompts(target_package_id=0, operation="repair", runtime_error={"type": "RuntimeFailureBatch"},
                    allow_resume=True)
     assert req.system_prompt is not None
-    assert req.system_prompt.startswith(PROMPT_SECTIONS["package_zero"])
-    for generic in ("role", "package"):
+    assert req.system_prompt.startswith(PROMPT_SECTIONS["clean_room"])
+    assert req.system_prompt.endswith(PROMPT_SECTIONS["package_zero"])
+    for generic in ("role", "package", "package_repair"):
         assert PROMPT_SECTIONS[generic] not in req.system_prompt
     assert "bind_apexes is always empty" in req.prompt
     assert req.system_prompt.count(PRINCIPLES) == 1
@@ -106,11 +232,11 @@ def test_package_zero_repair_keeps_its_shared_scope() -> None:
 
 
 def test_target_context_is_the_untrusted_json_tail() -> None:
-    full = _prompts(review_instruction='repair the "parser"\n保留内容', discovery_reason="media host").prompt
+    full = _prompts(instruction='repair the "parser"\n保留内容', discovery_reason="media host").prompt
     payload = json.loads(full.rsplit(_CONTEXT, 1)[1])
     assert payload == {
         "apex_domain": "example.test", "apex_domain_id": 7, "target_package_id": 9, "operation": "create",
-        "review_instruction": 'repair the "parser"\n保留内容', "discovery_reason": "media host",
+        "instruction": 'repair the "parser"\n保留内容', "discovery_reason": "media host",
     }
 
 
@@ -131,7 +257,7 @@ def test_platform_protection_tracks_metadata(package_id: int) -> None:
 
 def _model_texts() -> dict[str, str]:
     discovery = discovery_request(
-        SimpleNamespace(review_instruction=None, resolution=None), "example.test",
+        SimpleNamespace(instruction=None, resolution=None), "example.test",
         subject_term="subject", design_principles=PRINCIPLES, package_ids=[], cwd=ROOT,
     )
     return {
@@ -170,9 +296,11 @@ def test_model_facing_texts_name_only_real_environment_variables(tmp_path: Path)
         evidence_tool_path=tmp_path / "evidence.py",
     )
     provided = set(capabilities.environment(tmp_path / "candidate", tmp_path / "evidence", package_id=9))
+    discovery_provided = set(capabilities.environment())
     for name, text in _model_texts().items():
+        allowed = discovery_provided if name == "discovery" else provided
         for variable in re.findall(r"\b(?:AICHIVER_[A-Z_]+|DATABASE_URL|PYTHONDONTWRITEBYTECODE)\b", text):
-            assert variable in provided, f"{name}: {variable}"
+            assert variable in allowed, f"{name}: {variable}"
 
 
 def test_quickstart_python_blocks_compile_and_import_real_names() -> None:

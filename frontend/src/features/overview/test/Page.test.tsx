@@ -18,7 +18,7 @@ const operatorPayload = (): OperatorPayload => ({
     runs: [{ run_id: 'run-7', package_id: 3, entry: 'router', function_name: 'process_url',
       url: 'https://example.com/', state: 'running', pid: 42 }],
   }, learning: { state: 'ready', model: {
-    labels: 260, reference_pages: 2000, keyword_weight: 1.25,
+    labels: 260, reference_pages: 2000, target_counts: { direct: 260, strong_given_direct: 48, discovery: 253 },
     census: [
       { first_label: 1, labels: 200, missed_positives: 4, false_alarms: 6, unbiased_labels: 80, unbiased_log_loss: 0.4123, verify_labels: 30, verify_precision: 0.8 },
       { first_label: 201, labels: 60, missed_positives: 1, false_alarms: 0, unbiased_labels: 0, unbiased_log_loss: null, verify_labels: 12, verify_precision: 1 },
@@ -133,15 +133,13 @@ describe('shared Runtime', () => {
     payload.runtime.learning.model = {
       ...payload.runtime.learning.model!,
       sparse_active: true,
-      meta_model: 'lgbm',
-      calib_shift: -1.25,
     };
     payload.runtime.learning.sampling = { rate: 0.01, min_rate: 0.001, current_rate: 0.0035, warm_selected: 80, warm_labels: 80 };
     vi.spyOn(overviewApi, 'operator').mockResolvedValue(payload);
     renderOverview();
     expect(await screen.findByText('Labels learned')).toBeVisible();
-    expect(rowValue('Labels learned')).toBe('260 · 2000 reference pages · keyword weight 1.25');
-    expect(rowValue('Dual-view status')).toBe('dense + sparse (lgbm) · calib shift -1.25 · label rate 0.35%');
+    expect(rowValue('Labels learned')).toBe('260 relevance · 48 strength · 253 discovery');
+    expect(rowValue('Page model')).toBe('Independent logistic regressions · 2000 reference pages · dense + sparse sampling · label rate 0.35%');
     expect(rowValue('Labels 1–200')).toBe('log loss 0.412 (80) · verify precision 0.800 (30) · missed 4 · false alarms 6');
     expect(rowValue('Labels 201–260')).toBe('log loss n/a (0) · verify precision 1.000 (12) · missed 1 · false alarms 0');
   });

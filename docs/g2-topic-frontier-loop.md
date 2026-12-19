@@ -12,8 +12,8 @@ resident coordinator 调度已准入的 GET URL。未处理 URL 按 rank 与 ID 
 服务运行时可在另一个终端执行：
 
 ```bash
-rtk proxy make local-topic-summary
-rtk proxy make local-run-topic ARGS="--max-iterations 15 --max-seconds 240"
+make local-topic-summary
+make local-run-topic ARGS="--max-iterations 15 --max-seconds 240"
 ```
 
 `seed-topic`、`periodic-run`、`run-topic` 分别调用 `/api/operator/topic/seed`、
@@ -83,7 +83,35 @@ completed/failed 的 apex 计数与自动 authoring 阈值判断共用调用方�
 
 默认发现把同一页面的链接按 DOM 顺序一次提交。宿主按 canonical URL 去重、按目标 package 批量判断准入，再按来源页是否可信及其参照分位、锚文本或 URL 关键词、可信页之后的免费一跳和随机探索判断主题准入。可信来源的网页优先首抓；资源与附件须分别满足其来源参照分位门槛。新到的父页面可改善最佳分位、准入和队列 rank。收到不同类型的实际响应时重新核对资格。
 
-页面学习使用静态多语种编码器和在线 Bayesian logistic 模型，以固定的无标注参照样本为标尺，输出 value、percentile 和 verify。宿主提交页面观察后，可用的分类样本由 warm-up、value、random、audit 抽样并进入后台 FIFO。派发前核对当前 Capture、学习资格及已有人工标签；结果写入时再次核对证据和人工优先级。SDK 提供只读预测与 lineage。模型不可用时网页链接直接准入，复抓调度仍可运行。
+页面模型使用三个独立的正则逻辑回归，分别学习直接相关、已相关时的强相关概率和链接发现价值。
+`value` 是直接相关概率 D。来源可信度、参照分位和 `verify` 都依据 D。强相关概率与发现价值用于人工复核排序。
+
+宿主提交页面观察后，warm-up、value、random、audit 四个渠道共用有界优先队列。定向选择沿用
+`0.40 × Fisher 信息量 + 0.35 × 视图分歧 + 0.25 × √D`。稠密和词法视图只提供采样信号。
+送标比例随有效直接标签数和权重变化衰减，预热后的定向、随机、审计预算仍为 60%、30%、10%。
+派发前核对当前 Capture、学习资格及已有人工标签，写入时再次核对证据和人工优先级。
+SDK 提供只读预测与 lineage。模型不可用时网页链接直接准入，复抓调度仍可运行。
+
+### 页面模型的初始权重和续训
+
+同一主题和编码器先恢复学习目录的 `page-model-v5.npz`。首次启动自动读取
+[`config/topic-page-model.npz`](../config/topic-page-model.npz)。主题定义或编码器指纹与初始模型不匹配时从策略先验开始。
+旧版 `page-model.npz` 不参与加载。模型只持久化数值特征、标签、主域与 Capture 标识和学习状态，不写入原始页面或 URL。
+同一 Capture 在最近 4,000 条训练样本内改标时替换旧样本。词表仍按首次持久化结果学习。
+
+初始模型来自 1,628 个近期去重页面、1,241 个主域。旧标注由 LLM 给出，其中 28 个无关标签经定向复看在训练副本中改为弱相关。
+1,622 条直接判断里有 86 个相关页，其中 11 个强相关。1,601 条发现判断里有 78 个有用入口。
+按主域隔离的五折预测中，直接相关、强相关、发现价值的 AP 分别为 0.8583、0.3842、0.8658。
+在 0.5 复核阈值下命中 71 个、漏报 15 个、误报 11 个。历史主动选样和有限复看会影响这些数字，不能据此推断整网准确率。
+
+重新训练时准备按时间排序、正文去重的 JSONL 或 JSONL.gz，每行包含
+`capture_id`、`apex_key`、`readable_text`、`label_text`、`template_noise_ratio`、`direct`、`discovery`。
+使用当前主题配置和编码器即可离线训练，不连接数据库，也不向外部模型发送请求。
+
+```bash
+PYTHONPATH=src OPENBLAS_NUM_THREADS=1 python3 scripts/train_page_model.py \
+  work/training.jsonl.gz work/topic-page-model.npz --reference config/topic-reference-sample.npz
+```
 
 具体参数、持久化边界与模型行为见[运行合同](site-ai-package-runtime-contract.md#urldiscoverylearning-与-frontier)。
 

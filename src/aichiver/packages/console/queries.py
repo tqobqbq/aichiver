@@ -8,7 +8,7 @@ from typing import Generic, TypeVar
 from sqlalchemy import false, func, select
 from sqlalchemy.orm import Session
 
-from aichiver.authoring.state import OP_REPAIR, UNFINISHED_JOB_STATES
+from aichiver.authoring.state import OP_REPAIR, ACTIVE_JOB_STATES
 from aichiver.db.list_search import SearchMode, hostname_predicate, numeric_id
 from aichiver.db.models.console import AuthoringWorkflow
 from aichiver.db.models.site_ai import ApexDomain, SiteAiPackage
@@ -46,7 +46,7 @@ def _package_records(db: Session, rows) -> list[PackageRecord]:
     ).group_by(ApexDomain.site_ai_package_id).all())
     pending_counts = dict(db.query(AuthoringWorkflow.target_package_id, func.count(AuthoringWorkflow.id)).filter(
         AuthoringWorkflow.target_package_id.in_(package_ids), AuthoringWorkflow.operation != OP_REPAIR,
-        AuthoringWorkflow.state.in_(UNFINISHED_JOB_STATES),
+        AuthoringWorkflow.state.in_(ACTIVE_JOB_STATES),
     ).group_by(AuthoringWorkflow.target_package_id).all())
     return [
         PackageRecord(
@@ -115,9 +115,8 @@ def list_job_rows(
         query = query.filter(AuthoringWorkflow.id < before_id)
     if q:
         identity = numeric_id(q)
-        if search_by in {"package", "conversation"}:
-            column = AuthoringWorkflow.target_package_id if search_by == "package" else AuthoringWorkflow.conversation_id
-            predicate = column == identity if identity is not None else false()
+        if search_by == "package":
+            predicate = AuthoringWorkflow.target_package_id == identity if identity is not None else false()
         elif match == "exact" and identity is not None:
             predicate = (AuthoringWorkflow.apex_domain_id if search_by == "apex" else AuthoringWorkflow.id) == identity
         else:

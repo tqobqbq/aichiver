@@ -6,6 +6,7 @@ from migagent import (
     DEFAULT_REGISTRY,
     AdapterResult,
     AgentRequest,
+    BaseHook,
     CallOverride,
     ErrorInfo,
     UpstreamPolicy,
@@ -37,7 +38,7 @@ def policy_with_fallback(*, upstream_enabled: bool = False):
     policy = default_execution_policy(upstream=UpstreamPolicy(enabled=upstream_enabled))
     policy.configuration.profiles.append(
         default_profile("claude").model_copy(
-            update={"id": "second", "name": "备用", "model": "fallback-model"}
+            update={"id": "second", "model": "fallback-model"}
         )
     )
     policy.configuration.scenes[Scene.INITIAL_GENERATION.value].profiles.append("second")
@@ -158,8 +159,8 @@ def test_nonretryable_failure_advances_immediately(category, tmp_path, backoff):
         AdapterContext({}, authoring_cgroup_root=tmp_path),
     )
     assert [profile.adapter for _, profile, _ in calls] == ["codex", "claude"]
-    assert result.metrics.input_tokens == 12
-    assert result.metrics.attempt_count == 2
+    assert result.metrics().input_tokens == 12
+    assert result.metrics().attempt_count == 2
     assert backoff[1] == []
 
 
@@ -230,8 +231,8 @@ def test_retry_resumes_partial_work_and_combines_usage_once(tmp_path, backoff, c
     result = SceneExecutor(lambda: policy, adapter_factory=make_factory(handler)).run(
         ObjectOutput, request(tmp_path), AdapterContext({}),
     )
-    assert result.metrics.input_tokens == 12 and result.metrics.cached_input_tokens == 3
-    assert result.metrics.attempt_count == 2 and result.metrics.usage_status == "partial"
+    assert result.metrics().input_tokens == 12 and result.metrics().cached_input_tokens == 3
+    assert result.metrics().attempt_count == 2 and result.metrics().usage_status == "partial"
     assert [profile.adapter for _, profile, _ in calls] == ["codex", "codex"]
     assert backoff[1] == [60]
 
@@ -264,7 +265,7 @@ def test_fallback_resumes_current_flow_regardless_of_entry_policy(
     assert calls[0][2] is None
     assert all(session_id == "current-flow" for _, _, session_id in calls[1:])
     assert calls[-1][1].model == "second-model"
-    assert result.continuation == "current-flow"
+    assert result.session_id == "current-flow"
 
 
 @pytest.mark.parametrize(("changes", "session"), [
@@ -332,7 +333,7 @@ def test_persisted_scene_retry_settings_control_migagent_fallback(tmp_path, back
     )
     assert calls == ["codex", "codex", "claude"]
     assert backoff[1] == [7]
-    assert result.metrics.attempt_count == 3
+    assert result.metrics().attempt_count == 3
 
 
 def test_deadline_during_backoff_keeps_recoverable_error_and_usage(tmp_path, backoff):
@@ -456,8 +457,8 @@ def test_retry_keeps_current_candidate_and_reads_its_latest_configuration(tmp_pa
     [
         ("resume", "codex", "codex", "previous"),
         ("new", "codex", "codex", None),
-        ("resume", "claude", "claude1", None),
-        ("resume", "codex", "/other/codex", None),
+        ("resume", "claude", "claude1", "session_unavailable"),
+        ("resume", "codex", "/other/codex", "session_unavailable"),
     ],
 )
 def test_session_policy_only_resumes_a_compatible_cli(
@@ -474,12 +475,20 @@ def test_session_policy_only_resumes_a_compatible_cli(
         calls.append(session_id)
         return ok()
 
-    SceneExecutor(lambda: policy, adapter_factory=make_factory(handler)).run(
-        ObjectOutput,
-        request(tmp_path, Scene.INITIAL_GENERATION, session_id="previous", previous_profile=default_profile("codex", model="old", effort="high")),
-        AdapterContext({}),
+    executor = SceneExecutor(lambda: policy, adapter_factory=make_factory(handler))
+    req = request(
+        tmp_path,
+        Scene.INITIAL_GENERATION,
+        session_id="previous",
+        previous_profile=default_profile("codex", model="old", effort="high"),
     )
-    assert calls[0] == expected
+    if expected == "session_unavailable":
+        with pytest.raises(LLMError, match="cannot send to the original session"):
+            executor.run(ObjectOutput, req, AdapterContext({}))
+        assert calls == []
+    else:
+        executor.run(ObjectOutput, req, AdapterContext({}))
+        assert calls[0] == expected
 
 
 @pytest.mark.parametrize(
@@ -489,8 +498,7 @@ def test_session_policy_only_resumes_a_compatible_cli(
         "missing_profile",
         "duplicate_profile",
         "protocol_override",
-        "claude_safe_mode",
-        "claude_settings",
+        "claude_output_format",
         "invalid_effort",
         "long_profile_id",
     ],
@@ -499,21 +507,17 @@ def test_policy_rejects_invalid_references_and_protocol_overrides(edit):
     payload = default_execution_policy().model_dump(mode="json")
     cfg = payload["configuration"]
     if edit == "missing_scene":
-        del cfg["scenes"]["review"]
+        del cfg["scenes"]["initial_generation"]
     elif edit == "missing_profile":
         cfg["scenes"]["discovery"]["profiles"] = ["deleted"]
     elif edit == "duplicate_profile":
         cfg["scenes"]["discovery"]["profiles"] = ["default", "default"]
-    elif edit == "claude_safe_mode":
-        claude = default_profile("claude").model_dump(mode="json")
-        claude["id"], claude["extra_args"] = "cl", ["--safe-mode"]
-        cfg["profiles"].append(claude)
-    elif edit == "claude_settings":
-        claude = default_profile("claude").model_dump(mode="json")
-        claude["id"], claude["extra_args"] = "cl", ["--settings", "{}"]
+    elif edit == "claude_output_format":
+        claude = default_profile("claude", id="cl").model_dump(mode="json")
+        claude["extra_args"] = ["--output-format", "text"]
         cfg["profiles"].append(claude)
     elif edit == "invalid_effort":
-        cfg["profiles"][0]["effort"] = "bogus"
+        cfg["profiles"][1]["effort"] = "high"  # skip cannot set effort
     elif edit == "long_profile_id":
         cfg["profiles"][0]["id"] = "x" * 121
     else:
@@ -549,7 +553,6 @@ def test_preview_uses_actual_command_builders_and_keeps_arguments_literal(adapte
 
 @pytest.mark.parametrize(("session_mode", "expect_system"), [("resume", None), ("new", "SYS")])
 def test_only_a_continued_provider_session_omits_matching_system_prompt(session_mode, expect_system, tmp_path):
-    from migagent import system_prompt_digest
 
     policy = default_execution_policy()
     policy.configuration.scenes[Scene.VALIDATION_REPAIR.value].session_mode = session_mode
@@ -564,7 +567,6 @@ def test_only_a_continued_provider_session_omits_matching_system_prompt(session_
         session_id="thread",
         scene=Scene.VALIDATION_REPAIR,
         system_prompt="SYS",
-        previous_system_prompt_hash=system_prompt_digest("SYS"),
         previous_profile=default_profile("codex", model="default", effort="max"),
     )
     SceneExecutor(lambda: policy, adapter_factory=make_factory(handler)).run(
@@ -576,11 +578,14 @@ def test_only_a_continued_provider_session_omits_matching_system_prompt(session_
 
 
 def test_attempt_callback_observes_the_actual_delta_and_fallback_request(tmp_path):
-    from migagent import system_prompt_digest
 
     policy = policy_with_fallback()
     policy.configuration.scenes[Scene.INITIAL_GENERATION.value].session_mode = "resume"
     sent, recorded = [], []
+
+    class RecordAttempt(BaseHook):
+        def before_attempt(self, attempt):
+            recorded.append(attempt)
 
     def handler(req, profile, session_id, on_event):
         assert recorded[-1].turn_request.prompt == req.prompt
@@ -591,23 +596,36 @@ def test_attempt_callback_observes_the_actual_delta_and_fallback_request(tmp_pat
             return fail("output_invalid", "invalid output")
         return ok()
 
+    # A strict session send only runs on a profile that can resume the session and never falls back to claude.
+    with pytest.raises(LLMError, match="invalid output"):
+        SceneExecutor(lambda: policy, adapter_factory=make_factory(handler)).run(
+            ObjectOutput,
+            request(
+                tmp_path,
+                Scene.INITIAL_GENERATION,
+                session_id="previous-thread",
+                system_prompt="SYS",
+                previous_profile=default_profile("codex", model="old", effort="max"),
+            ),
+            AdapterContext({}),
+            hooks=[RecordAttempt()],
+        )
+    assert len(recorded) == len(sent) == 1
+    assert sent[0] == (None, "original task", "previous-thread")
+
+    # A new session still falls back across providers and before_attempt observes both attempts.
+    sent.clear()
+    recorded.clear()
+    policy.configuration.scenes[Scene.INITIAL_GENERATION.value].session_mode = "new"
     SceneExecutor(lambda: policy, adapter_factory=make_factory(handler)).run(
         ObjectOutput,
-        request(
-            tmp_path,
-            Scene.INITIAL_GENERATION,
-            session_id="previous-thread",
-            system_prompt="SYS",
-            previous_system_prompt_hash=system_prompt_digest("SYS"),
-            previous_profile=default_profile("codex", model="old", effort="max"),
-        ),
+        request(tmp_path, Scene.INITIAL_GENERATION, system_prompt="SYS"),
         AdapterContext({}),
-        on_attempt=recorded.append,
+        hooks=[RecordAttempt()],
     )
     assert len(recorded) == len(sent) == 2
-    assert sent[0] == (None, "original task", "previous-thread")
-    assert sent[1][0] == "SYS" and sent[1][1].startswith("original task") and sent[1][2] is None
-    assert "Earlier provider conversation history is unavailable" in sent[1][1]
+    assert sent[0] == ("SYS", "original task", None)
+    assert sent[1] == ("SYS", "original task", None)
 
 
 def test_migagent_hooks_upstream_default_shared_pool_and_call_overrides(tmp_path, backoff):
@@ -617,10 +635,8 @@ def test_migagent_hooks_upstream_default_shared_pool_and_call_overrides(tmp_path
 
     assert {
         "discovery",
-        "review",
         "initial_generation",
         "validation_repair",
-        "review_revision",
         "activation_repair",
         "manual_repair",
         "runtime_diagnosis",
@@ -677,9 +693,6 @@ def test_migagent_hooks_upstream_default_shared_pool_and_call_overrides(tmp_path
     policy_with_override.configuration.calls["discovery"] = CallOverride(
         system_editable={"instructions": "Custom discovery instructions."}
     )
-    policy_with_override.configuration.calls["review"] = CallOverride(
-        system_editable={"instructions": "Custom review instructions."}
-    )
     policy_with_override.configuration.calls["aichiver.page_label"] = CallOverride(
         editable={"instructions": "Shared label instructions."}
     )
@@ -691,7 +704,7 @@ def test_migagent_hooks_upstream_default_shared_pool_and_call_overrides(tmp_path
         policy=live_cfg,
     )
     assert rendered_authoring.metadata["migagent_call"]["name"] == "initial_generation"
-    assert (rendered_authoring.system_prompt or "").startswith("Custom operator role.")
+    assert "\n\nCustom operator role.\n\n" in (rendered_authoring.system_prompt or "")
     rendered_validation = authoring_prompts.authoring_request(
         cwd=tmp_path,
         design_principles="P",
@@ -700,7 +713,7 @@ def test_migagent_hooks_upstream_default_shared_pool_and_call_overrides(tmp_path
         policy=live_cfg,
     )
     assert rendered_validation.metadata["migagent_call"]["name"] == "validation_repair"
-    assert (rendered_validation.system_prompt or "").startswith("Custom operator role.")
+    assert "\n\nCustom operator role.\n\n" in (rendered_validation.system_prompt or "")
     assert rendered_validation.prompt.startswith("Custom validation repair rule.")
     rendered_p0 = authoring_prompts.authoring_request(
         cwd=tmp_path,
@@ -712,14 +725,10 @@ def test_migagent_hooks_upstream_default_shared_pool_and_call_overrides(tmp_path
     assert rendered_p0.metadata["migagent_call"]["name"] == "package_zero"
     assert rendered_p0.prompt.startswith("Custom validation repair rule.")
     rendered_discovery = target_catalog.discovery_request(
-        SimpleNamespace(review_instruction=None, resolution=None), "a.test", cwd=tmp_path,
+        SimpleNamespace(instruction=None, resolution=None), "a.test", cwd=tmp_path,
         subject_term="t", design_principles="P", package_ids=[], policy=live_cfg,
     )
-    assert (rendered_discovery.system_prompt or "").startswith("Custom discovery instructions.")
-    rendered_review = authoring_prompts.review_request(
-        cwd=tmp_path, design_principles="P", facts={"ok": True}, package_zero=False, policy=live_cfg
-    )
-    assert (rendered_review.system_prompt or "").startswith("Custom review instructions.")
+    assert (rendered_discovery.system_prompt or "").endswith("Custom discovery instructions.")
     assert llm_labels.MANUAL_LABELS_CALL.render(live_cfg, values={"payload": "{}"})["system_prompt"] == "Shared label instructions."
     assert llm_labels.MANUAL_LABELS_CALL.render(live_cfg, values={"payload": "{}"})["prompt"] == "{}"
     assert llm_labels.AUTO_LABELS_CALL.render(live_cfg, values={"payload": "{}"})["system_prompt"] == "Shared label instructions."
@@ -779,10 +788,8 @@ def test_tripped_upstream_zero_attempt_failure_remains_retryable(tmp_path):
     assert second.value.retryable is True
 
 
-def test_scene_executor_supports_skip_default_output_and_propagates_human_pause(tmp_path):
-    from migagent import RunAwaitingHuman
-
-    from aichiver.authoring.generation.terminal import DiscoveryEnvelope, ReviewEnvelope
+def test_scene_executor_supports_skip_default_output_without_invoking_an_adapter(tmp_path):
+    from aichiver.authoring.generation.terminal import DiscoveryEnvelope
 
     # 1. Skip on discovery returns validated DiscoveryEnvelope with zero adapter calls.
     policy = default_execution_policy()
@@ -795,20 +802,9 @@ def test_scene_executor_supports_skip_default_output_and_propagates_human_pause(
         AdapterContext({}),
     )
     assert invoked == []
-    assert res.value.action == "create"
-    assert res.metrics.adapter == "skip"
-    assert res.metrics.model_invoked is False
-
-    # 2. Human on review propagates RunAwaitingHuman cleanly (not wrapped in LLMError).
-    assert policy.review_is_human() is True
-    with pytest.raises(RunAwaitingHuman) as paused:
-        executor.run(
-            ReviewEnvelope,
-            request(tmp_path, Scene.REVIEW, model=ReviewEnvelope, prompt="review candidate"),
-            AdapterContext({}),
-        )
-    assert paused.value.scene == "review"
-    assert paused.value.revision == 1
+    assert res.validated_output.action == "create"
+    assert res.metrics().adapter == "skip"
+    assert res.metrics().model_invoked is False
 
 
 def test_bind_run_root_syncs_storage_mode_and_stdio_log_policy(tmp_path):
@@ -854,9 +850,28 @@ def test_forked_executor_closes_and_drains_without_closing_parent_runner(tmp_pat
             assert not closing.done()
         finally:
             release.set()
-        assert in_flight.result(timeout=3).value.model_dump() == {}
+        assert in_flight.result(timeout=3).validated_output.model_dump() == {}
         assert closing.result(timeout=3) is True
 
     with pytest.raises(RuntimeError, match="closed"):
         child.run(ObjectOutput, request(tmp_path), AdapterContext({}))
-    assert parent.run(ObjectOutput, request(tmp_path), AdapterContext({})).value.model_dump() == {}
+    assert parent.run(ObjectOutput, request(tmp_path), AdapterContext({})).validated_output.model_dump() == {}
+
+
+@pytest.mark.parametrize("scene", [Scene.DISCOVERY, Scene.INITIAL_GENERATION, Scene.MANUAL_LABELS])
+def test_scenes_cannot_route_to_the_human_adapter(scene):
+    document = default_execution_policy().model_dump(mode="json")
+    document["configuration"]["profiles"].append(default_profile("human", id="human").model_dump(mode="json"))
+    document["configuration"]["scenes"][scene.value]["profiles"] = ["human"]
+    with pytest.raises(ValidationError, match=f"{scene.value}: human profile 'human' is not allowed"):
+        ExecutionPolicy.model_validate(document)
+
+
+@pytest.mark.parametrize("scene", list(Scene))
+def test_every_scene_starts_an_independent_session(scene):
+    policy = default_execution_policy()
+    assert policy.configuration.scenes[scene.value].session_mode == "new"
+    document = policy.model_dump(mode="json")
+    document["configuration"]["scenes"][scene.value]["session_mode"] = "resume"
+    with pytest.raises(ValidationError, match="starts an independent session"):
+        ExecutionPolicy.model_validate(document)

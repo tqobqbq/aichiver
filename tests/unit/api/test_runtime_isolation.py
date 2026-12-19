@@ -32,19 +32,12 @@ def test_package_reads_remain_available_without_authoring() -> None:
     }
 
 
-def test_non_generation_review_remains_available_without_authoring() -> None:
-    service = MagicMock()
-    service.review_job.return_value = {"state": "rejected"}
+def test_candidate_approval_and_interactive_preview_routes_are_absent() -> None:
+    from aichiver.api.inventory import route_inventory
 
-    with _client(service) as client:
-        response = client.post(
-            "/api/site-ai/jobs/7/review",
-            json={
-                "action": "reject",
-                "expected_review_epoch": 2,
-                "expected_candidate_commit_oid": "a" * 40,
-            },
-        )
-
-    assert response.status_code == 202
-    assert response.json() == {"state": "rejected"}
+    inventory = route_inventory(create_app())
+    assert "/jobs/{job_id}/review" not in inventory
+    assert "/jobs/{job_id}/candidate/preview" not in inventory
+    with _client(MagicMock()) as client:
+        path = "/api/site-ai/jobs/7/candidate/preview/" + "a" * 40 + "/"
+        assert client.get(path, headers={"Origin": "null"}).status_code == 403

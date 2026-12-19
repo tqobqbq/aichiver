@@ -132,16 +132,16 @@ package 提交与宿主后续结算之间允许崩溃，系统接受至少一次
 额外连接及持久 `current.resources()` 不随数据库事务回滚。
 
 Package 0 首次修复发布前使用主项目源码和 `deployment` revision，之后使用数据库记录的 Git OID，不配置或计算源码摘要。发布源码使用共享 bare `packages.git`；数据库
-`site_ai_packages.current_commit_oid` 是 current source 唯一事实。candidate、review、activation 绑定 exact commit，
+`site_ai_packages.current_commit_oid` 是 current source 唯一事实。candidate、validation、activation 绑定 exact commit，
 Git refs 只维持对象可达性，commit export 可由 Git 重建。Frontend bytes 在发布时物化；当前请求路径不自动重建丢失文件，
 只保留 current 文件，更新期间仍保留原 current，见[发布流程](rollout.md)。
 
-validation 在一次性 Cell 执行 `prepare → trial → ROLLBACK`。人工接受后，activation 对 exact reviewed commit 执行
+最终验证在可写快照内执行并提交 `prepare → trial`。验证通过后自动对同一 commit 执行正式
 `prepare`，并与 current source、package/apex/job、frontend 和 prepare 注册的 periodic facts 同一 COMMIT。
 
 已有 package 的 authoring/update、activation 和删除共用 `runtime.drain(package_id)`：退回未开始调用，等待已开始调用完成清理，
 再退役 Cell 并保持 blocked；等待写调用期间的只读入口例外见 [Runtime 合同](site-ai-package-runtime-contract.md#drain更新和取消)。
-路由状态由持久 job 阶段与运行故障暂停派生；普通更新的 reject/cancel 释放 writer，但不解除故障暂停。
+路由状态由持久 job 阶段与运行故障暂停派生；普通更新的 失败或取消 释放 writer，但不解除故障暂停。
 activation 切换新 current 并解除故障暂停；退出 drain 后新调用才加载数据库指定的 current。
 停止排队中的调用直接移出队列；运行中先协作取消调用与宿主操作，无响应时再结束 Cell。未提交事务回滚及清理完成后才报告停止，
 已经提交的阶段保留。提交与取消裁决、清理和同 Cell 其他任务的影响统一遵循上述 Runtime 合同。
@@ -157,7 +157,11 @@ URL 通过目标 package 的 exact `True` admission 后才进入 Frontier。未�
 
 默认发现按来源页是否可信及其在参照样本中的分位决定网页的优先层与准入。其余网页仍可由 URL/锚文本关键词、可信页之后的一次免费一跳或随机抽样准入；学习未启用时网页链接直接准入。资源和附件各有最低来源参照分位。明确提交的业务 URL 使用目标准入。重复发现仅改善已有 URL 的最佳来源分位、优先层和准入事实；响应类型纠正时另行检查资格。
 
-宿主唯一持有静态多语言编码器和在线 Bayesian logistic 页面模型。已抓取网页提供正文和词表信号。模型输出相关概率及其在固定参照样本中的分位，不输出逐页不确定性；学习进度由按标注区块统计的模型级指标给出。包的 `learning` 接口只读。自动标注按 warm-up、value、random、audit 选样，有界 FIFO 按实际并发派发。人工与模型判断按 URL 保存当前的 direct/discovery、Capture 和来源；相同 Capture 的人工判断优先。strong 和 weak 作为相关训练目标，irrelevant 作为无关目标。模型不可用时仍可抓取，网页链接直接准入。
+宿主唯一持有静态多语言编码器和页面模型。三个独立逻辑回归分别学习直接相关性、相关页中的强弱和链接发现价值。
+直接相关概率及其参照分位决定主题准入，强相关和发现概率用于复核排序。包的 `learning` 接口只读。
+自动标注按 warm-up、value、random、audit 选样，通过有界优先队列派发。
+人工与模型判断按 URL 保存当前的 direct/discovery、Capture 和来源，同一 Capture 的人工判断优先。
+每个训练目标跳过自己的未知值。模型不可用时仍可抓取，网页链接直接准入。
 
 [运行合同](site-ai-package-runtime-contract.md#urldiscoverylearning-与-frontier)及[当前策略](../config/topic-learning-policy.json)定义运行参数。早期单队列、链接模型及 Gate A–E 方案保存在[历史设计](learning-link-value-and-adaptive-frontier-design.md)中。模型效果仍需真实数据评估。
 
@@ -208,7 +212,7 @@ Authoring。充分证据表明整个主域无帮助时输出 blacklist：宿主�
 自动 authoring 使用 apex 成功/失败计数，默认分数 `5 * success + failure` 和阈值 `50,200,500`。
 阈值持久化为 PostgreSQL `INTEGER[]`，API 使用严格整数数组，`[]` 关闭阈值自动生成；界面可继续使用逗号分隔编辑。
 计数事务在 apex 行锁下判断阈值，每次最多创建一个 job；已有未完成 job 时不重复创建。只有自动创建消耗 automatic count，
-失败/reject 不返还；人工 job 不受自动次数限制。空阈值关闭自动创建，修改策略不全表扫描。
+失败或取消 不返还；人工 job 不受自动次数限制。空阈值关闭自动创建，修改策略不全表扫描。
 
 LLM 名额按严格优先级分配：运行故障修复（Package 0 最先）、已有候选的返修与人工修复、Discovery、新生成；同级按任务 ID。
 
@@ -225,14 +229,14 @@ TARGET CONTEXT，新会话总是收到完整 prompt。非 Package 0 候选根目
 
 创建或复用 package 的 submit 可在 `bind_apexes` 声明同一业务的其他注册域。宿主在提交时按当前归属生成计划并保存到
 `llm_jobs.apex_bindings`，每项仅保存 `apex_domain_id` 与 `from_package_id`，域名在响应时从主域表投影。
-新域名在规划时独立登记为默认 Package 0 身份，Reject/Cancel 不删除该身份，路由迁移仍只在 activation 原子提交。
+新域名在规划时独立登记为默认 Package 0 身份，失败或取消 不删除该身份，路由迁移仍只在 activation 原子提交。
 规范化后重复、本 job 自己的 apex 和已经属于目标包的项忽略，
 黑名单、有进行中生成任务或所在包有未完成 writer 的主域退回模型。activation 在同一事务中逐项核对：
-归属未变的绑定到本包，同时结束该主域排队或等待中的 Discovery；已变化的项跳过并记入 resolution。从其他生成包迁移主域只能经人工审核，
+归属未变的绑定到本包，同时结束该主域排队或等待中的 Discovery；已变化的项跳过并记入 resolution。从其他生成包迁移主域也走自动发布流程。
 迁出的包停用该主域的定时任务，不再绑定任何主域时一并停用包级定时任务；其业务表数据不迁移也不删除。
 
 正式 GLOBAL_NOTES 是唯一共享文件，无应用层大小上限、SHA、manifest 或版本历史，并且不进入 package source。
-默认 AUTO 在 LLM turn 后直接替换，不等待 validation 或 package review；MANUAL 只提供独立文本 diff 和 approve/reject。
+默认 AUTO 在 LLM turn 后直接替换，不等待 validation 或 package 发布；MANUAL 只提供独立文本 diff 和 approve/reject。
 复杂的跨轮实验分析不得进入生产 authoring。
 
 ## 主线三实验约束
@@ -257,7 +261,7 @@ Luna 不使用 ultra，实验起点为 Luna/max。同一 round 在入口冻结�
 下一 round 才更改。实验完成、项目正式上线前，依据真实质量、稳定性、时延与成本选择产品默认，当前代码默认不构成产品决定。
 
 实验 Generator 只编辑 round-local GLOBAL_NOTES；每轮结束后由**实验对话控制 LLM**读取本轮最终笔记，对比初始值，
-依据完整证据记录并剔除不泛化内容、保留合格新增经验，将审核后的完整笔记写回源码作为下一轮唯一共享 baseline。当前实验不经过人工笔记审核、显式 promotion 或 package Accept 联动；原始 round notes 不自动继承，
+依据完整证据记录并剔除不泛化内容、保留合格新增经验，将审核后的完整笔记写回源码作为下一轮唯一共享 baseline。当前实验不经过人工笔记审核、显式 promotion 或 package 发布 联动；原始 round notes 不自动继承，
 Owner 可直接覆盖控制 LLM 的判断。控制器只位于 `local_experiments/`，站点坐标、candidate 答案、评价结果、模型排名和
 轮次叙事不得进入共享笔记。
 

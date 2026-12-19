@@ -5,26 +5,23 @@ from __future__ import annotations
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Request
-from migagent import Configuration
 from migagent.web import create_router
 from sqlalchemy.orm import Session
 
-from aichiver.api.authoring.conversations import conversations_bridge
 from aichiver.api.deps import db_session
 from aichiver.authoring.execution import aichiver_adapter_options
 from aichiver.authoring.execution_policy import (
-    SCENE_LABELS,
     SCENE_META,
     SCOPE_LABELS,
     ExecutionPolicy,
     ExecutionPolicyRepository,
-    Scene,
 )
 from aichiver.authoring.generation import prompts as _authoring_prompts  # noqa: F401
 from aichiver.authoring.generation import (
     target_catalog as _target_catalog,  # noqa: F401
 )
 from aichiver.crawl.learning import llm_labels as _llm_labels  # noqa: F401
+from migagent import Configuration, RuntimeGroup
 
 
 class _PolicyBridge:
@@ -33,11 +30,11 @@ class _PolicyBridge:
         self._db = db
 
     def read_state(self) -> tuple[Configuration, dict[str, dict[str, Any]]]:
-        return self._state(lock=self._request.method in {"PUT", "DELETE"})
+        return self._state(lock=self._request.method in {"PATCH", "PUT", "DELETE"})
 
     def _state(self, *, lock: bool) -> tuple[Configuration, dict[str, dict[str, Any]]]:
         policy = ExecutionPolicyRepository().read(self._db, lock=lock)
-        return policy.configuration, policy.scene_extras.model_dump(mode="json")
+        return policy.configuration, policy.scene_extras
 
     def save_state(
         self,
@@ -50,17 +47,28 @@ class _PolicyBridge:
         validated = ExecutionPolicy.model_validate({"configuration": configuration, "scene_extras": scene_extras})
         saved = repo.save(self._db, validated)
         self._db.commit()
-        return saved.configuration, saved.scene_extras.model_dump(mode="json")
+        return saved.configuration, saved.scene_extras
 
     def get_capacity(self) -> Any:
         resources = getattr(self._request.app.state, "resources", None)
         authoring = getattr(resources, "authoring", None)
         return None if authoring is None else authoring.executor.capacity
 
-    def get_runner(self) -> Any:
+    def get_runner(self):
         resources = getattr(self._request.app.state, "resources", None)
         authoring = getattr(resources, "authoring", None)
-        return None if authoring is None else authoring.executor.runner
+        return authoring.executor.runner if authoring is not None else None
+
+    def get_runtime(self):
+        resources = self._request.app.state.resources
+        workflow = getattr(resources, "workflow", None)
+        if workflow is None:
+            return None
+        labels = getattr(resources, "topic_page_label_provider", None)
+        runtimes = [workflow.engine]
+        if getattr(labels, "runtime", None):
+            runtimes.append(labels.runtime)
+        return RuntimeGroup(runtimes, read_only=resources.console_only)
 
 
 def _bridge(request: Request, db: Annotated[Session, Depends(db_session)]) -> _PolicyBridge:
@@ -72,12 +80,11 @@ router.include_router(
     create_router(
         bridge_dependency=_bridge,
         adapter_options=aichiver_adapter_options,
-        scenes={scene.value: SCENE_LABELS[scene] for scene in Scene},
         scopes=SCOPE_LABELS,
         scene_meta=SCENE_META,
-        show_jobs=False,
+        show_jobs=True,
+        allow_submit=False,
         show_runs=True,
-        conversations_bridge_dependency=conversations_bridge,
         show_total_concurrency=False,
     ),
     prefix="/llm-config",

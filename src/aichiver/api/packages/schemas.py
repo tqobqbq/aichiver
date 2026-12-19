@@ -10,7 +10,6 @@ from aichiver.packages.console.contracts import (
 )
 
 StartOperation = Literal["select", "repair"]
-ReviewAction = Literal["modify", "reject", "accept"]
 RequestApexId = Annotated[
     int, Field(strict=True, ge=SIGNED_INT32_MIN, le=SIGNED_INT32_MAX)
 ]
@@ -54,20 +53,4 @@ class StartJobRequest(BaseModel):
             raise ValueError("select chooses its package inside the LLM workflow")
         if self.operation == "repair" and self.target_package_id is None:
             raise ValueError("repair requires a target package")
-        return self
-
-
-class ReviewRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    action: ReviewAction
-    expected_review_epoch: int = Field(strict=True, gt=0)
-    expected_candidate_commit_oid: str = Field(min_length=1, max_length=64)
-    instruction: Instruction | None = None
-
-    @model_validator(mode="after")
-    def validate_instruction(self) -> ReviewRequest:
-        if (self.action == "modify") != (self.instruction is not None):
-            raise ValueError("an instruction is required for, and only for, modify")
-        if self.instruction is not None and not self.instruction.strip():
-            raise ValueError("review instruction is required")
         return self

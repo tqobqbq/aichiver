@@ -13,7 +13,7 @@
 
 ```bash
 sudo apt-get install libicu-dev pkg-config g++
-python3 -m pip install --break-system-packages -e ../migagent -e ".[dev,playwright]"
+python3 -m pip install --break-system-packages -e ../aisolver -e ../migagent -e ".[dev,playwright]"
 python3 -m playwright install chromium
 ```
 

@@ -26,7 +26,7 @@ from aichiver.packages.contracts import (
     PackageSettlementFailed,
     PackageUnavailable,
 )
-from aichiver.authoring.state import STATE_AWAITING_REVIEW, STATE_DRAINING, STATE_PUBLISHING, STATE_QUEUED
+from aichiver.authoring.state import STATE_DRAINING, STATE_PUBLISHING, STATE_QUEUED
 
 
 class Db:
@@ -125,7 +125,7 @@ def test_periodic_run_uses_the_resident_runner_and_excludes_already_run_tasks(se
 
 
 @pytest.mark.parametrize("initial_state", [STATE_QUEUED, STATE_DRAINING])
-def test_run_topic_only_advances_jobs_created_by_this_slice_and_stops_at_review(
+def test_run_topic_only_advances_jobs_created_by_this_slice_and_stops_before_publication(
     setup_operator, monkeypatch: pytest.MonkeyPatch, initial_state,
 ) -> None:
     resources, _, client = setup_operator
@@ -150,7 +150,7 @@ def test_run_topic_only_advances_jobs_created_by_this_slice_and_stops_at_review(
         assert resources.coordinator.control_lock.locked()
         assert job_id == 42
         calls.append(("authoring", deadline_monotonic))
-        state = STATE_AWAITING_REVIEW
+        state = STATE_PUBLISHING
         return True
 
     resources.frontier_runner = SimpleNamespace(run_next=run_next, flush=flush)
@@ -164,7 +164,7 @@ def test_run_topic_only_advances_jobs_created_by_this_slice_and_stops_at_review(
 
     assert response.status_code == 200
     result = response.json()
-    assert result["phases"]["authoring"] == [{"job_id": 42, "state": "awaiting_review"}]
+    assert result["phases"]["authoring"] == [{"job_id": 42, "state": "publishing"}]
     assert [call[0] for call in calls] == ["crawl", "flush", "authoring"]
     assert calls[0][1] == calls[-1][1]
     assert "totals" not in result

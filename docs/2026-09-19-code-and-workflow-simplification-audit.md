@@ -412,11 +412,11 @@ Missing required empty directories: ['data', 'settings']
 主要命令：
 
 ```bash
-rtk proxy env -u AICHIVER_CODEX_PROVIDER_ID python3 -m pytest
+env -u AICHIVER_CODEX_PROVIDER_ID python3 -m pytest
 # 以下两条在 frontend 目录运行
-rtk proxy npm run test
-rtk proxy npm run build
-rtk proxy python3 -m pyflakes src scripts benchmarks
+npm run test
+npm run build
+python3 -m pyflakes src scripts benchmarks
 ```
 
 本地日志位于 /tmp/aichiver-audit-unit-20260919.log、/tmp/aichiver-audit-frontend-20260919.log、/tmp/aichiver-audit-build-20260919.log 和 /tmp/aichiver-audit-pyflakes-20260919.log，属于本次环境的临时证据。

@@ -5,12 +5,18 @@ from __future__ import annotations
 import difflib
 import os
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import StrEnum
+from hashlib import sha256
 from pathlib import Path
 from threading import Lock
+from typing import TYPE_CHECKING, Any
 
 from aichiver.infra.durable_fs import atomic_replace_bytes
+
+if TYPE_CHECKING:
+    from migagent import Runner
 
 GLOBAL_NOTES_FILENAME = "GLOBAL_NOTES.md"
 SHARED_GLOBAL_NOTES_FILENAME = "global-notes.md"
@@ -43,6 +49,54 @@ class GlobalNotesTurn:
     before: str
 
 
+def _digest(text: str) -> str:
+    return sha256(text.encode("utf-8")).hexdigest()
+
+
+def _observed_text(path: Path) -> str | None:
+    """Missing evidence or an unavailable shared file must not prevent rejection."""
+    try:
+        return read_global_notes(path)
+    except (OSError, GlobalNotesError):
+        return None
+
+
+@dataclass(slots=True)
+class GlobalNotesAudit:
+    """Keep the original proposal even when a conflict changes the review baseline."""
+
+    runner: Runner
+    run_id: str
+    job_id: int
+    turn_id: str
+    _edit: dict[str, Any] = field(init=False, repr=False)
+
+    def capture(self, review: GlobalNotesReview, mode: GlobalNotesMode) -> None:
+        evidence = _observed_text(self.runner.artifact_dir(self.run_id, "evidence") / "global-notes.md")
+        self._edit = {
+            "job_id": self.job_id, "run_id": self.run_id, "turn_id": self.turn_id, "mode": mode,
+            "before": review.before, "before_sha256": _digest(review.before),
+            "after": review.after, "after_sha256": _digest(review.after),
+            "diff": review.diff,
+            "evidence": {"path": "evidence/global-notes.md", "sha256": _digest(evidence)} if evidence else None,
+            "history": [],
+        }
+
+    def record(
+        self, action: str, review: GlobalNotesReview, shared: str | None = None, *, changed: bool = False,
+    ) -> None:
+        if shared is None:
+            shared = _observed_text(review.shared_root / SHARED_GLOBAL_NOTES_FILENAME)
+        entry = {
+            "at": datetime.now(UTC).isoformat(), "action": action, "revision": review.revision,
+            "changed": changed, "shared_sha256": _digest(shared) if shared is not None else None,
+        }
+        if shared is not None and shared not in (self._edit["before"], self._edit["after"]):
+            entry["shared"] = shared
+        self._edit["history"].append(entry)
+        self.runner.save_artifact(self.run_id, "global-notes-change.json", self._edit)
+
+
 @dataclass(slots=True)
 class GlobalNotesReview:
     """One pending text edit, independent of package review and validation."""
@@ -52,6 +106,7 @@ class GlobalNotesReview:
     after: str
     conflicted: bool = False
     revision: int = 0
+    audit: GlobalNotesAudit | None = None
 
     @property
     def diff(self) -> str:
@@ -65,15 +120,28 @@ class GlobalNotesReview:
             )
         )
 
-    def approve(self) -> bool:
+    def approve(self, *, automatic: bool = False) -> bool:
         try:
             changed = replace_shared_global_notes(self.shared_root, self.after, expected=self.before)
         except GlobalNotesConflict as exc:
             self.before = exc.current
             self.conflicted = True
-            self.revision += 1
+            if not automatic:
+                self.revision += 1
+            if self.audit:
+                self.audit.record("conflict", self, exc.current)
             raise
+        except (OSError, GlobalNotesError):
+            if self.audit:
+                self.audit.record("write_failed", self)
+            raise
+        if self.audit:
+            self.audit.record("auto" if automatic else "approved", self, self.after, changed=changed)
         return changed
+
+    def reject(self) -> None:
+        if self.audit:
+            self.audit.record("rejected", self)
 
 
 def prepare_global_notes_turn(
@@ -101,6 +169,8 @@ def prepare_global_notes_turn(
 def finish_global_notes_turn(
     turn: GlobalNotesTurn,
     mode: GlobalNotesMode = GlobalNotesMode.AUTO,
+    *,
+    audit: GlobalNotesAudit | None = None,
 ) -> GlobalNotesReview | None:
     """Apply an uncontested AUTO edit; retain concurrent edits for review."""
 
@@ -108,13 +178,18 @@ def finish_global_notes_turn(
     after = read_global_notes(turn.path)
     if after == turn.before:
         return None
-    if mode is GlobalNotesMode.AUTO:
-        try:
-            replace_shared_global_notes(turn.shared_root, after, expected=turn.before)
-            return None
-        except GlobalNotesConflict as exc:
-            return GlobalNotesReview(turn.shared_root, exc.current, after, conflicted=True)
-    return GlobalNotesReview(turn.shared_root, turn.before, after)
+    review = GlobalNotesReview(turn.shared_root, turn.before, after, audit=audit)
+    if audit:
+        audit.capture(review, mode)
+    if mode is GlobalNotesMode.MANUAL:
+        if audit:
+            audit.record("pending", review)
+        return review
+    try:
+        review.approve(automatic=True)
+    except GlobalNotesConflict:
+        return review
+    return None
 
 
 def read_global_notes(path: str | os.PathLike[str]) -> str:
@@ -151,6 +226,7 @@ def replace_shared_global_notes(
 __all__ = [
     "GLOBAL_NOTES_FILENAME",
     "SHARED_GLOBAL_NOTES_FILENAME",
+    "GlobalNotesAudit",
     "GlobalNotesError",
     "GlobalNotesConflict",
     "GlobalNotesMode",

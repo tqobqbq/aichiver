@@ -8,9 +8,9 @@
 先按[本地部署指南](setup-local.md)完成依赖、环境和 fresh database 初始化：
 
 ```bash
-rtk proxy make local-bootstrap
-rtk proxy make local-gate
-rtk proxy make local-serve
+make local-bootstrap
+make local-gate
+make local-serve
 ```
 
 `local-serve` 在当前终端运行。它先取得 deployment 的 coordinator leadership，再创建唯一 `AppResources`、
@@ -26,13 +26,13 @@ rtk proxy make local-serve
 在另一个终端调用已启动的服务：
 
 ```bash
-rtk proxy make local-run-topic ARGS="--max-seconds 600 --max-iterations 100"
+make local-run-topic ARGS="--max-seconds 600 --max-iterations 100"
 ```
 
 Makefile 从 `.env.local` 加载部署配置。`AICHIVER_APP_ORIGIN` 必须是服务的应用 origin；认证沿用
 `AICHIVER_OPERATOR_AUTHORIZATION` 和统一 Operator API。
 CLI 不获取另一份 leadership，也不创建 Runtime、Cell 或常驻 coordinator。
-参数以 `rtk proxy python3 -m aichiver.main run-topic --help` 为准。
+参数以 `python3 -m aichiver.main run-topic --help` 为准。
 
 | 参数 | 作用 |
 |---|---|
@@ -56,24 +56,22 @@ Frontier 共享常驻协调器的首抓和复抓队列；首抓按 rank 与 ID �
 默认网页发现按页批量处理链接；新 URL 由首抓队列选取。队列、提交和失败语义见
 [Frontier 文档](g2-topic-frontier-loop.md)与[Runtime 合同](site-ai-package-runtime-contract.md)。
 
-## Authoring 与审核
+## Authoring 与发布
 
 是否自动创建 job 由当前 authoring policy 和 apex 计数决定。普通工作流运行真实 Discovery，即使可复用 catalog 为空；
 显式 repair 直接针对已知 package。
 
 ```text
-generating → exact candidate commit → validating → awaiting_review
-人工接受 → publishing → lifecycle.prepare + 原子 activation → succeeded
+generating → exact candidate commit → validating → publishing → lifecycle.prepare + 原子 activation → succeeded
 ```
 
-Validation 在一次性 Cell 中真实导入固定入口，执行 `prepare()`、`trial()`，随后回滚 root transaction。
-该事务负责业务事实；中性主域身份登记与已预约 HTTP 配额使用独立短事务，不随业务回滚撤销。
+最终验证在可写快照内导入固定入口，执行 `prepare()` 和 `trial()`，将结果写入副本。
 它失败时可以把反馈交回 authoring，或结束为 `failed`。服务存活期间，更新已有 package 持续持有同一
 `runtime.drain(package_id)` 直到工作流终态（包括失败）。排队写调用退回调用端；已运行调用完成并清理后退役旧 Cell。
 等待写调用结束期间，只读入口仍可使用旧 Cell；退役后不允许冷启动旧代码。
 关停释放进程内 drain；重启后的路由仍按持久 job 阶段及故障暂停事实阻止更新中的旧代码启动。
 
-`run-topic` 不代替人工审核。响应里的 `awaiting_review` 不意味着已接受、已执行正式 prepare 或 package 已上线。
+`run-topic` 返回 `publishing` 时，后台会自动继续执行正式发布。应以发布事务提交后的 current 版本为准。
 Package 0 是默认 current package；工作流状态和共享 GLOBAL_NOTES 审核各自独立。
 
 ## 响应与故障

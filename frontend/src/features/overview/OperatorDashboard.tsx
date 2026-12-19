@@ -63,19 +63,18 @@ const Dashboard = ({ data, busy, onRecompute }: { data: OperatorPayload; busy: b
   ];
   const model = data.runtime.learning.model;
   const sampling = data.runtime.learning.sampling;
-  const modelMeta = model && (model.meta_model !== undefined || model.calib_shift !== undefined || sampling?.current_rate !== undefined)
-    ? [{
-      primary: 'Dual-view status',
-      secondary: [
-        model.sparse_active ? `dense + sparse (${model.meta_model ?? 'linear'})` : `dense (${model.meta_model ?? 'linear'})`,
-        model.calib_shift !== undefined ? `calib shift ${model.calib_shift.toFixed(2)}` : null,
-        sampling?.current_rate !== undefined ? `label rate ${(sampling.current_rate * 100).toFixed(2)}%` : null,
-      ].filter(Boolean).join(' · '),
-    }]
-    : [];
   const modelRows = model ? [
-    { primary: 'Labels learned', secondary: `${model.labels} · ${model.reference_pages} reference pages · keyword weight ${model.keyword_weight.toFixed(2)}` },
-    ...modelMeta,
+    { primary: 'Labels learned', secondary: [
+      `${model.target_counts.direct} relevance`,
+      `${model.target_counts.strong_given_direct} strength`,
+      `${model.target_counts.discovery} discovery`,
+    ].join(' · ') },
+    { primary: 'Page model', secondary: [
+      'Independent logistic regressions',
+      `${model.reference_pages} reference pages`,
+      model.sparse_active ? 'dense + sparse sampling' : 'dense sampling',
+      sampling?.current_rate !== undefined ? `label rate ${(sampling.current_rate * 100).toFixed(2)}%` : null,
+    ].filter(Boolean).join(' · ') },
     ...model.census.filter((block) => block.labels).slice(-CENSUS_ROWS).reverse().map(censusRow),
   ] : [];
   const countsFooter = <div className="section-actions"><CountsStamp computedAt={counts.computed_at} busy={busy} onRecompute={onRecompute} /></div>;
@@ -94,7 +93,7 @@ const Dashboard = ({ data, busy, onRecompute }: { data: OperatorPayload; busy: b
       </PageSection>
       <PageSection title="Page Model" actions={<StatusBadge status={data.runtime.learning.state} />}>
         <KeyValueList rows={modelRows} emptyLabel="Page model unavailable" />
-        <p className="hint">Per block of labels, newest first. Log loss is measured on random and audit labels; while it still falls the model is learning, and a level that stays is what the page features cannot express.</p>
+        <p className="hint">Totals include the initial training set. Blocks show online relevance predictions before feedback, newest first. Log loss uses random samples weighted by inverse selection probability.</p>
       </PageSection>
       <PageSection title="Frontier Queue" actions={<StatusBadge tone="info">{estimatedUrlCount(frontier.estimated_total)}</StatusBadge>}>
         <KeyValueList rows={frontierRows} emptyLabel="Frontier data unavailable" />

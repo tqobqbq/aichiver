@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-import re
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 
@@ -32,8 +31,20 @@ DIST_INDEX = DIST_DIR / "index.html"
 
 # These operations only save settings, format a command or clear cooldown state; none starts work.
 def _is_console_config_write(method: str, path: str) -> bool:
-    normalized = path.rstrip("/")
-    return method in {"PUT", "POST", "DELETE"} and normalized.startswith("/api/site-ai/llm-config/api/")
+    base = "/api/site-ai/llm-config/api/"
+    if not path.startswith(base):
+        return False
+    parts = path[len(base):].rstrip("/").split("/")
+    match method, parts:
+        case "PUT", ["config"] | ["calls", _]:
+            return True
+        case "PATCH", ["calls", _]:
+            return True
+        case "POST", ["preview"] | ["upstreams", "reset"] | ["calls", _, "preview"]:
+            return True
+        case "DELETE", ["calls", _, "override"]:
+            return True
+    return False
 
 _FRONTEND_NOT_BUILT_PAGE = """<!doctype html>
 <html lang="en">
@@ -82,12 +93,11 @@ def create_app(
     @app.middleware("http")
     async def enforce_origin_boundaries(request, call_next):
         archive_payload = request.url.path.startswith(("/replay/render/", "/package-render/"))
-        preview_payload = re.fullmatch(r"/api/site-ai/jobs/-?\d+/candidate/preview/[0-9a-f]{40}(?:[0-9a-f]{24})?/.*", request.url.path) is not None
         # A sandboxed document has Origin: null. It can read archive payloads,
         # but cannot issue credentialed console actions, even with Host checks off.
-        if request.headers.get("origin") == "null" and not (archive_payload or preview_payload):
+        if request.headers.get("origin") == "null" and not archive_payload:
             return JSONResponse({"detail": "archive sandbox cannot access console routes"}, status_code=403)
-        if (archive_payload or preview_payload) and request.method == "OPTIONS":
+        if archive_payload and request.method == "OPTIONS":
             # Archived scripts send their own headers (X-Requested-With, ...); none of them select data.
             return JSONResponse({}, headers={
                 "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
@@ -111,7 +121,6 @@ def create_app(
             settings.enforce_write_origin
             and request.method not in {"GET", "HEAD", "OPTIONS"}
             and not request.url.path.startswith("/replay/render/")
-            and not preview_payload
             and not same_origin(request.headers.get("origin", ""), settings.app_origin)
         ):
             detail = (
@@ -122,10 +131,7 @@ def create_app(
             return JSONResponse(
                 {"detail": detail}, status_code=403, headers={"Cache-Control": "no-store"},
             )
-        response = await call_next(request)
-        if preview_payload:
-            response.headers["Access-Control-Allow-Origin"] = "*"
-        return response
+        return await call_next(request)
 
     app.mount("/assets", StaticFiles(directory=str(DIST_DIR / "assets"), check_dir=False), name="assets")
 

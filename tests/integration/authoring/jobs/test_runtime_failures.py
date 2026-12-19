@@ -114,7 +114,7 @@ def runtime_workflow(postgres_session_factory, tmp_path):
     generator = SimpleNamespace(executor=workflow_executor(tmp_path / "runs"), design_principles=lambda: "test principles",
                                 generation_conversation=lambda *a, **kw: nullcontext(), requests=[],
                                 record_submission=lambda commit, submission: None,
-                                record_validation=lambda commit, outcome: None)
+                                record_validation=lambda commit, outcome, *, run_id=None: None)
 
     def repair(request):
         generator.requests.append(request)
@@ -172,12 +172,10 @@ def test_real_call_preserves_committed_stages_and_resumes_only_after_resolution(
     flow.service.run_once(job.job_id)
     if resolution == 'repair':
         candidate = flow.job()
-        assert candidate.state == 'awaiting_review'
+        assert candidate.state == 'publishing'
         assert json.loads(flow.generator.requests[0].job.runtime_error) == evidence
         assert flow.effects() == ['item']  # validation rolled back; live stage retained
         assert flow.call() == CallDeferred("modifying")
-        flow.service.accept(job.job_id, expected_commit_oid=candidate.candidate_commit_oid,
-                            expected_review_epoch=candidate.claim_epoch)
         flow.service.run_once(job.job_id)
         assert flow.effects() == ['item', 'prepare']
 
@@ -227,11 +225,9 @@ def test_package_zero_periodic_failure_batches_then_repairs_and_publishes_in_pla
     assert json.loads(job.runtime_error)['event_count'] == 2
     flow.service.run_once(job.job_id)
     candidate = flow.job()
-    assert candidate.state == 'awaiting_review'
+    assert candidate.state == 'publishing'
     assert flow.effects() == ['item', 'item']
     assert flow.call(0) == CallDeferred("modifying")
-    flow.service.accept(job.job_id, expected_commit_oid=candidate.candidate_commit_oid,
-                        expected_review_epoch=candidate.claim_epoch)
     flow.service.run_once(job.job_id)
     assert flow.job().state == 'succeeded'
     assert flow.effects() == ['item', 'item', 'prepare']

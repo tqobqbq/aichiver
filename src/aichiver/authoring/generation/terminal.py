@@ -95,26 +95,9 @@ class DiscoveryEnvelope(BaseModel):
         return self
 
 
-class ReviewEnvelope(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    action: Literal["accept", "modify", "reject"] = Field(
-        title="审核结论",
-        json_schema_extra={
-            "x-enum-labels": {
-                "accept": "接受并发布 (accept)",
-                "modify": "要求修改 (modify)",
-                "reject": "拒绝候选 (reject)",
-            }
-        },
-    )
-    reason: str = Field(min_length=1, pattern=r"\S", title="说明")
-
-
 __all__ = [
     "ControlEnvelope",
     "ConversationEnvelope",
     "DiscoveryEnvelope",
-    "ReviewEnvelope",
     "RuntimeRepairEnvelope",
 ]

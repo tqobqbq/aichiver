@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from sqlalchemy import and_, case, or_, select
 from sqlalchemy.orm import Session
 
-from aichiver.authoring.state import OP_REPAIR, UNFINISHED_JOB_STATES, WRITING_JOB_STATES
+from aichiver.authoring.state import OP_REPAIR, ACTIVE_JOB_STATES, WRITING_JOB_STATES
 from aichiver.db.enums import ApexDomainStatus
 from aichiver.db.batching import sql_batches
 from aichiver.db.models import ApexBlacklistEntry, ApexDomain, AuthoringWorkflow, SiteAiPackage
@@ -15,8 +15,8 @@ from aichiver.packages.contracts import Invocation, RouteState
 from aichiver.url_identity import extract_apex_domain
 
 APEX_JOB = (AuthoringWorkflow.apex_domain_id == ApexDomain.id, AuthoringWorkflow.operation != OP_REPAIR,
-            AuthoringWorkflow.state.in_(UNFINISHED_JOB_STATES))
-PACKAGE_JOB = (AuthoringWorkflow.target_package_id == SiteAiPackage.id, AuthoringWorkflow.state.in_(UNFINISHED_JOB_STATES))
+            AuthoringWorkflow.state.in_(ACTIVE_JOB_STATES))
+PACKAGE_JOB = (AuthoringWorkflow.target_package_id == SiteAiPackage.id, AuthoringWorkflow.state.in_(ACTIVE_JOB_STATES))
 APEX_WAITING = select(AuthoringWorkflow.id).where(*APEX_JOB).correlate(ApexDomain).exists()
 APEX_PENDING_PACKAGE = select(AuthoringWorkflow.target_package_id).where(*APEX_JOB).correlate(ApexDomain).scalar_subquery()
 APEX_MODIFYING = select(AuthoringWorkflow.id).where(
